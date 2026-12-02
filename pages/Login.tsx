@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { toast } from 'sonner';
 
@@ -8,10 +8,12 @@ export const Login: React.FC = () => {
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
     const [loading, setLoading] = useState(false);
-    const { login } = useAuth();
+    const { login, isAuthenticated, isLoading } = useAuth();
     const navigate = useNavigate();
     const location = useLocation();
-    const from = location.state?.from?.pathname || '/admin';
+    const fromState = (location.state as any)?.from;
+    const rawFrom = fromState?.pathname ? `${fromState.pathname}${fromState.search || ''}` : '/admin';
+    const from = rawFrom && rawFrom !== '/login' ? rawFrom : '/admin';
 
     // Forgot password state
     const [fpPhase, setFpPhase] = useState<'none'|'email'|'otp'|'newpass'>('none');
@@ -95,6 +97,18 @@ export const Login: React.FC = () => {
     const handleOtpKeyDown = (idx: number, e: React.KeyboardEvent) => {
         if (e.key === 'Backspace' && !fpOtp[idx] && idx > 0) otpRefs.current[idx - 1]?.focus();
     };
+
+    if (isLoading) {
+        return (
+            <div className="min-h-screen flex items-center justify-center bg-[#FBF7F0] dark:bg-background-dark">
+                <div className="size-10 border-4 border-primary/30 border-t-primary rounded-full animate-spin" />
+            </div>
+        );
+    }
+
+    if (isAuthenticated) {
+        return <Navigate to={from} replace />;
+    }
 
     return (
         <div className="min-h-screen flex">

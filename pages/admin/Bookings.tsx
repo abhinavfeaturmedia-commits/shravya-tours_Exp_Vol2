@@ -532,6 +532,54 @@ export const Bookings: React.FC = () => {
         }
     }, [location.state]);
 
+    // Consume sessionStorage handoff from Itinerary Builder ("Convert to Booking")
+    useEffect(() => {
+        const raw = sessionStorage.getItem('booking_quick_create');
+        if (!raw) return;
+        sessionStorage.removeItem('booking_quick_create');
+        try {
+            const payload = JSON.parse(raw);
+            const parsedPax = parsePaxString(payload.guests);
+            const a = Number(payload.adults) || parsedPax.adults || 2;
+            const c = Number(payload.children) || parsedPax.children || 0;
+            const inf = parsedPax.infants || 0;
+            const matchedPkg = payload.packageId ? packages?.find(p => String(p.id) === String(payload.packageId)) : undefined;
+            const startDate = payload.date || today;
+            const endDate = matchedPkg?.days
+                ? (addDaysToDateStr(startDate, Math.max(0, matchedPkg.days - 1)) || startDate)
+                : startDate;
+
+            setFormData(prev => ({
+                ...prev,
+                id: '',
+                customerId: payload.clientId || '',
+                customer: payload.clientName || '',
+                email: '',
+                phone: '',
+                type: payload.type || 'Tour',
+                title: payload.title || matchedPkg?.title || '',
+                date: startDate,
+                endDate,
+                durationDays: matchedPkg?.days || null,
+                packageId: payload.packageId || '',
+                amount: payload.amount !== undefined ? String(payload.amount) : '',
+                guests: payload.guests || formatPaxString(a, c, inf),
+                paxAdult: a,
+                paxChild: c,
+                paxInfant: inf,
+                status: BookingStatus.PENDING,
+                payment: 'Pending',
+                assignedTo: currentUser?.id,
+                assignedStaffIds: currentUser?.id ? [currentUser.id] : [],
+            }));
+            setGuestCounts({ adults: a, children: c, infants: inf });
+            setIsEditMode(false);
+            setIsModalOpen(true);
+        } catch (err) {
+            console.warn('[Bookings] Failed to parse booking_quick_create payload:', err);
+        }
+    }, []);
+
     // Check for query params (e.g. from Dashboard)
     useEffect(() => {
         const searchParams = new URLSearchParams(location.search);

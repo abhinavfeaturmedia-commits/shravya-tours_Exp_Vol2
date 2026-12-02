@@ -8,6 +8,9 @@ import { Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Compos
 import { formatPrice, formatPriceCompact } from '../utils/packageUtils';
 import { parseDay, todayDateStr, resolveTourDuration, getTourProgress } from '../utils/tourReadiness';
 import BrandSelect from '../components/ui/BrandSelect';
+import { MorningHuddleCard } from '../components/admin/MorningHuddleCard';
+import { CelebrationsCard } from '../components/admin/CelebrationsCard';
+import { buildFromCustomerLeadState } from '../utils/customerHistoryUtils';
 
 // Timezone-safe local date parser
 const parseLocalDate = (dateStr?: string): Date | null => parseDay(dateStr);
@@ -16,7 +19,7 @@ export const AdminDashboard: React.FC = () => {
     const navigate = useNavigate();
     const {
         bookings: globalBookings, packages, leads: globalLeads, masterLocations, masterHotels, masterActivities,
-        tasks, followUps, customers, getActiveMembershipForCustomer, expenses = [], vendors = []
+        tasks, followUps, updateFollowUp, proposals = [], customers, getActiveMembershipForCustomer, expenses = [], vendors = []
     } = useData() as any;
     const { currentUser, staff, getModuleScope } = useAuth();
     const [greeting, setGreeting] = useState('');
@@ -1167,6 +1170,30 @@ export const AdminDashboard: React.FC = () => {
                     </div>
                 );
             })()}
+
+            {/* ─── 60-Second Morning Huddle & Celebrate/Re-Book Daily Cards ─── */}
+            <MorningHuddleCard
+                leads={leads}
+                bookings={bookings}
+                followUps={followUps || []}
+                proposals={proposals || []}
+                effectiveScope={effectiveScope}
+                currentStaffId={myId}
+                onMarkFollowUpDone={async (fuId) => {
+                    if (!updateFollowUp) return;
+                    await updateFollowUp(fuId, { status: 'Done', completedAt: new Date().toISOString() });
+                    toast.success('Follow-up marked done!');
+                }}
+            />
+
+            <CelebrationsCard
+                customers={customers || []}
+                bookings={globalBookings || []}
+                compact
+                onQuickInquiry={(cust) => navigate('/admin/leads', {
+                    state: { fromCustomer: buildFromCustomerLeadState(cust) }
+                })}
+            />
 
             {/* ─── 2. Interactive KPI Bento Cards with Progress Visualizers ─── */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">

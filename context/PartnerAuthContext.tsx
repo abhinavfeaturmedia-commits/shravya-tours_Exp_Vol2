@@ -1,7 +1,9 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { Partner } from '../types';
+import { decodeJwtPayload, isJwtExpired } from '../src/lib/jwtUtils';
 
 const PARTNER_JWT_KEY = 'shrawello_partner_jwt';
+const PARTNER_PROFILE_CACHE_KEY = 'shrawello_partner_profile_cache';
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
 interface PartnerAuthContextType {
@@ -26,7 +28,9 @@ async function fetchWithPartnerToken(path: string, options: RequestInit = {}) {
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.error || `API Error: ${res.status}`);
+    const err = new Error(errBody.error || `API Error: ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -90,37 +94,91 @@ export const PartnerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const fetchPartnerProfile = useCallback(async () => {
     const data = await fetchWithPartnerToken('/api/partner/me');
-    setPartner(mapPartner(data));
+    const mapped = mapPartner(data);
+    setPartner(mapped);
+    try { localStorage.setItem(PARTNER_PROFILE_CACHE_KEY, JSON.stringify(mapped)); } catch {}
   }, []);
 
   // Initialize from stored JWT
-  useEffect(() => {
-    const init = async () => {
-      try {
-        const token = localStorage.getItem(PARTNER_JWT_KEY);
-        if (!token) { setLoading(false); return; }
-
-        const payload = JSON.parse(atob(token.split('.')[1]));
-        if (payload.exp && payload.exp * 1000 < Date.now()) {
-          localStorage.removeItem(PARTNER_JWT_KEY);
-          setLoading(false);
-          return;
-        }
-        if (payload.role !== 'partner') {
-          localStorage.removeItem(PARTNER_JWT_KEY);
-          setLoading(false);
-          return;
-        }
-        await fetchPartnerProfile();
-      } catch {
-        localStorage.removeItem(PARTNER_JWT_KEY);
+  const initializePartnerAuth = useCallback(async () => {
+    try {
+      const token = localStorage.getItem(PARTNER_JWT_KEY);
+      if (!token) {
         setPartner(null);
-      } finally {
         setLoading(false);
+        return;
+      }
+
+      const payload = decodeJwtPayload(token);
+      if (!payload || isJwtExpired(payload) || payload.role !== 'partner') {
+        localStorage.removeItem(PARTNER_JWT_KEY);
+        localStorage.removeItem(PARTNER_PROFILE_CACHE_KEY);
+        setPartner(null);
+        setLoading(false);
+        return;
+      }
+
+      try {
+        await fetchPartnerProfile();
+      } catch (err: any) {
+        if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
+          localStorage.removeItem(PARTNER_JWT_KEY);
+          localStorage.removeItem(PARTNER_PROFILE_CACHE_KEY);
+          setPartner(null);
+          return;
+        }
+        // Keep session alive during temporary network/5xx blips
+        try {
+          const cachedRaw = localStorage.getItem(PARTNER_PROFILE_CACHE_KEY);
+          const cached = cachedRaw ? JSON.parse(cachedRaw) : null;
+          if (cached && (!payload.email || cached.email?.toLowerCase() === payload.email.toLowerCase())) {
+            setPartner(cached);
+            return;
+          }
+        } catch {}
+        if (payload.email) {
+          setPartner({
+            id: payload.partnerId || payload.id || 0,
+            name: payload.email.split('@')[0],
+            email: payload.email,
+            phone: '',
+            companyName: '',
+            location: '',
+            status: 'Active',
+            commissionType: 'Percentage',
+            commissionValue: 0,
+            totalEarnings: 0,
+            pendingPayout: 0,
+            totalLeadsSubmitted: 0,
+            totalBookingsConverted: 0,
+            joinedDate: new Date().toISOString(),
+            terms_agreed_at: 'cached',
+          } as any);
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchPartnerProfile]);
+
+  useEffect(() => {
+    initializePartnerAuth();
+  }, [initializePartnerAuth]);
+
+  // Sync partner login/logout across browser tabs
+  useEffect(() => {
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== PARTNER_JWT_KEY) return;
+      if (!e.newValue) {
+        localStorage.removeItem(PARTNER_PROFILE_CACHE_KEY);
+        setPartner(null);
+      } else {
+        initializePartnerAuth();
       }
     };
-    init();
-  }, [fetchPartnerProfile]);
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [initializePartnerAuth]);
 
   const login = useCallback(async (email: string, password: string): Promise<boolean> => {
     const data = await fetchWithPartnerToken('/api/partner/auth/login', {
@@ -128,12 +186,15 @@ export const PartnerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ c
       body: JSON.stringify({ email, password }),
     });
     localStorage.setItem(PARTNER_JWT_KEY, data.token);
-    setPartner(mapPartner(data.partner));
+    const mapped = mapPartner(data.partner);
+    setPartner(mapped);
+    try { localStorage.setItem(PARTNER_PROFILE_CACHE_KEY, JSON.stringify(mapped)); } catch {}
     return true;
   }, []);
 
   const logout = useCallback(() => {
     localStorage.removeItem(PARTNER_JWT_KEY);
+    localStorage.removeItem(PARTNER_PROFILE_CACHE_KEY);
     setPartner(null);
   }, []);
 

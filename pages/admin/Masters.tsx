@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useData } from '../../context/DataContext';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
     MasterLocation,
     MasterHotel,
@@ -252,11 +252,14 @@ const calculateMasterDependencies = (
         safePackages.forEach(p => {
             if (!p) return;
             const builderDays = Array.isArray(p.builderData?.days) ? p.builderData.days : [];
+            const builderItems = Array.isArray(p.builderData?.items) ? p.builderData.items : [];
+            const itineraryItems = Array.isArray(p.itinerary) ? p.itinerary.flatMap((d: any) => Array.isArray(d?.items) ? d.items : []) : [];
             const packageDays = Array.isArray(p.days) ? p.days : [];
             const isUsedInBuilder = builderDays.some((d: any) => d && (String(d.hotelId || '') === id || (name && String(d.hotelName || '').toLowerCase().trim() === name)));
+            const isUsedInV2Items = [...builderItems, ...itineraryItems].some((it: any) => it && it.type === 'hotel' && (String(it.masterId || '') === id || (name && String(it.title || '').toLowerCase().trim() === name)));
             const isUsedInDays = packageDays.some((d: any) => d && typeof d === 'object' && (String(d.hotelId || '') === id || (name && String(d.hotelName || '').toLowerCase().trim() === name)));
 
-            if (String(p.hotelId || '') === id || isUsedInBuilder || isUsedInDays) {
+            if (String(p.hotelId || '') === id || isUsedInBuilder || isUsedInV2Items || isUsedInDays) {
                 matchedPackages.push({ id: String(p.id), title: p.title || 'Tour Package' });
             }
         });
@@ -277,9 +280,12 @@ const calculateMasterDependencies = (
             if (!p) return;
             const actArray = Array.isArray(p.activities) ? p.activities : [];
             const builderDays = Array.isArray(p.builderData?.days) ? p.builderData.days : [];
+            const builderItems = Array.isArray(p.builderData?.items) ? p.builderData.items : [];
+            const itineraryItems = Array.isArray(p.itinerary) ? p.itinerary.flatMap((d: any) => Array.isArray(d?.items) ? d.items : []) : [];
             const isUsedInBuilder = builderDays.some((d: any) => Array.isArray(d?.activities) && d.activities.some((a: any) => String(a?.id || a || '') === id));
+            const isUsedInV2Items = [...builderItems, ...itineraryItems].some((it: any) => it && it.type === 'activity' && (String(it.masterId || '') === id || (name && String(it.title || '').toLowerCase().trim() === name)));
 
-            if (actArray.some((a: any) => String(a || '') === id) || isUsedInBuilder) {
+            if (actArray.some((a: any) => String(a || '') === id) || isUsedInBuilder || isUsedInV2Items) {
                 matchedPackages.push({ id: String(p.id), title: p.title || 'Tour Package' });
             }
         });
@@ -293,8 +299,11 @@ const calculateMasterDependencies = (
         safePackages.forEach(p => {
             if (!p) return;
             const builderDays = Array.isArray(p.builderData?.days) ? p.builderData.days : [];
+            const builderItems = Array.isArray(p.builderData?.items) ? p.builderData.items : [];
+            const itineraryItems = Array.isArray(p.itinerary) ? p.itinerary.flatMap((d: any) => Array.isArray(d?.items) ? d.items : []) : [];
             const isUsedInBuilder = builderDays.some((d: any) => d && String(d.transportId || '') === id);
-            if (String(p.transportId || '') === id || isUsedInBuilder) {
+            const isUsedInV2Items = [...builderItems, ...itineraryItems].some((it: any) => it && it.type === 'transport' && (String(it.masterId || '') === id || (name && String(it.title || '').toLowerCase().trim() === name)));
+            if (String(p.transportId || '') === id || isUsedInBuilder || isUsedInV2Items) {
                 matchedPackages.push({ id: String(p.id), title: p.title || 'Tour Package' });
             }
         });
@@ -1683,9 +1692,26 @@ export const Masters: React.FC = () => {
     } = useData();
 
     const navigate = useNavigate();
+    const [searchParams, setSearchParams] = useSearchParams();
+    const VALID_MASTER_TABS: MasterTab[] = [
+        'analytics', 'countries', 'locations', 'hotels', 'activities',
+        'transports', 'plans', 'room-types', 'meal-plans', 'lead-sources', 'terms', 'organization'
+    ];
+    const urlTabParam = searchParams.get('tab') as MasterTab | null;
 
     // --- State ---
-    const [activeTab, setActiveTab] = useState<MasterTab>('locations');
+    const [activeTab, setActiveTabState] = useState<MasterTab>(() =>
+        urlTabParam && VALID_MASTER_TABS.includes(urlTabParam) ? urlTabParam : 'locations'
+    );
+    const setActiveTab = (tab: MasterTab) => {
+        setActiveTabState(tab);
+        setSearchParams({ tab }, { replace: true });
+    };
+    useEffect(() => {
+        if (urlTabParam && VALID_MASTER_TABS.includes(urlTabParam) && urlTabParam !== activeTab) {
+            setActiveTabState(urlTabParam);
+        }
+    }, [urlTabParam]);
     const [viewMode, setViewMode] = useState<ViewMode>('list');
     const [searchQuery, setSearchQuery] = useState('');
     const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');

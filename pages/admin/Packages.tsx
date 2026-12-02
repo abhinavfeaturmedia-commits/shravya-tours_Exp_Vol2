@@ -611,10 +611,13 @@ export const AdminPackages: React.FC = () => {
                                 <div className="space-y-4">
                                     <div>
                                         <ImageUpload
-                                            label="Cover Image"
+                                            label="Cover Image (Card Thumbnail Only)"
                                             value={editForm.image}
                                             onChange={(val) => setEditForm({ ...editForm, image: val })}
                                         />
+                                        <p className="text-[11px] text-slate-400 mt-1 pl-1">
+                                            Shown only on package listing cards &amp; thumbnails — not inside the Package Details photo gallery.
+                                        </p>
                                     </div>
                                     <div>
                                         <label className="text-xs font-bold text-slate-500 mb-1 block">Short Description</label>

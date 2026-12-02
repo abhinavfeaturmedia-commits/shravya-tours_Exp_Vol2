@@ -7,6 +7,8 @@ import { WhatsAppModal } from '../booking/WhatsAppModal';
 import { SuggestPopup, isDismissed, isSnoozed, dismissSuggestion, snoozeSuggestion } from '../ui/SuggestPopup';
 import { PaymentLogos } from '../ui/PaymentLogos';
 import { useCustomerAuth } from '../../context/CustomerAuthContext';
+import { usePartnerAuth } from '../../context/PartnerAuthContext';
+import { useAuth } from '../../context/AuthContext';
 import { useData } from '../../context/DataContext';
 import { PublicChatbot } from '../ui/PublicChatbot';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
@@ -15,8 +17,11 @@ import { toast } from 'sonner';
 export const PublicLayout: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  const isItineraryPage = location.pathname.startsWith('/itinerary/');
   const [isWhatsAppOpen, setIsWhatsAppOpen] = useState(false);
-  const { isAuthenticated } = useCustomerAuth();
+  const { isAuthenticated: isCustomerAuthenticated } = useCustomerAuth();
+  const { isAuthenticated: isPartnerAuthenticated } = usePartnerAuth();
+  const { isAuthenticated: isStaffAuthenticated } = useAuth();
   const { packages, masterLocations, trendingDestinations } = useData();
 
   // Smart popup state
@@ -50,8 +55,9 @@ export const PublicLayout: React.FC = () => {
     }
   }, [location.search, location.pathname]);
 
-  // Exit-intent detector (desktop: mouse leaves viewport top)
+  // Exit-intent detector (desktop: mouse leaves viewport top; suppressed on personal itinerary proposals)
   useEffect(() => {
+    if (isItineraryPage) return;
     const EI_ID = 'exit-intent-quote';
     if (isDismissed(EI_ID) || isSnoozed(EI_ID)) return;
     let triggered = false;
@@ -63,10 +69,11 @@ export const PublicLayout: React.FC = () => {
     };
     document.addEventListener('mouseleave', handleMouseLeave);
     return () => document.removeEventListener('mouseleave', handleMouseLeave);
-  }, [location.pathname]);
+  }, [location.pathname, isItineraryPage]);
 
-  // Idle nudge: after 45s of no interaction, fire once per page
+  // Idle nudge: after 45s of no interaction, fire once per page (suppressed on personal itinerary proposals)
   useEffect(() => {
+    if (isItineraryPage) return;
     const IDLE_ID = 'idle-nudge';
     if (isDismissed(IDLE_ID) || isSnoozed(IDLE_ID)) return;
     const resetTimer = () => {
@@ -80,7 +87,7 @@ export const PublicLayout: React.FC = () => {
       if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
       events.forEach(e => document.removeEventListener(e, resetTimer));
     };
-  }, []);
+  }, [isItineraryPage]);
 
   const navItems: PillNavItem[] = [
     { label: 'Home', href: '/' },
@@ -92,20 +99,22 @@ export const PublicLayout: React.FC = () => {
       label: 'Portals',
       children: [
         { 
-          label: isAuthenticated ? 'My Account' : 'Customer Login', 
-          href: isAuthenticated ? '/my-account' : '/customer/login',
+          label: isCustomerAuthenticated ? 'My Account' : 'Customer Login', 
+          href: isCustomerAuthenticated ? '/my-account' : '/customer/login',
           icon: 'account_circle',
-          badge: isAuthenticated ? 'Active' : undefined 
+          badge: isCustomerAuthenticated ? 'Active' : undefined 
         },
         { 
-          label: 'Associate Portal', 
-          href: '/partner/login',
-          icon: 'handshake'
+          label: isPartnerAuthenticated ? 'Associate Dashboard' : 'Associate Portal', 
+          href: isPartnerAuthenticated ? '/partner/dashboard' : '/partner/login',
+          icon: 'handshake',
+          badge: isPartnerAuthenticated ? 'Active' : undefined
         },
         { 
-          label: 'Staff Portal', 
-          href: '/login',
-          icon: 'badge'
+          label: isStaffAuthenticated ? 'Admin Panel' : 'Staff Portal', 
+          href: isStaffAuthenticated ? '/admin' : '/login',
+          icon: 'badge',
+          badge: isStaffAuthenticated ? 'Active' : undefined
         },
       ],
     },
@@ -122,9 +131,11 @@ export const PublicLayout: React.FC = () => {
 
   return (
     <div className="flex flex-col min-h-screen font-sans bg-background-light dark:bg-slate-950 selection:bg-primary/30 text-slate-900 dark:text-slate-100">
-      <ErrorBoundary fallbackTitle="Notification error">
-        <UrgencyNotification />
-      </ErrorBoundary>
+      {!isItineraryPage && (
+        <ErrorBoundary fallbackTitle="Notification error">
+          <UrgencyNotification />
+        </ErrorBoundary>
+      )}
 
       <ErrorBoundary fallbackTitle="Modal error">
         <WhatsAppModal isOpen={isWhatsAppOpen} onClose={() => setIsWhatsAppOpen(false)} />
@@ -141,7 +152,9 @@ export const PublicLayout: React.FC = () => {
             packages={packages}
             masterLocations={masterLocations}
             trendingDestinations={trendingDestinations}
-            isCustomerAuthenticated={isAuthenticated}
+            isCustomerAuthenticated={isCustomerAuthenticated}
+            isPartnerAuthenticated={isPartnerAuthenticated}
+            isStaffAuthenticated={isStaffAuthenticated}
           />
         </div>
       </div>
@@ -154,7 +167,7 @@ export const PublicLayout: React.FC = () => {
       </main>
 
       {/* ── Exit-Intent Popup ── */}
-      {showExitIntent && (
+      {!isItineraryPage && showExitIntent && (
         <SuggestPopup
           id="exit-intent-quote"
           variant="modal"
@@ -177,7 +190,7 @@ export const PublicLayout: React.FC = () => {
       )}
 
       {/* ── Idle-Time Nudge Float ── */}
-      {showIdleNudge && (
+      {!isItineraryPage && showIdleNudge && (
         <SuggestPopup
           id="idle-nudge"
           variant="float"
@@ -201,7 +214,7 @@ export const PublicLayout: React.FC = () => {
       )}
 
       {/* ── Seasonal Offer Float (bottom-right above WhatsApp) ── */}
-      {!isDismissed(seasonalId) && !isSnoozed(seasonalId) && (
+      {!isItineraryPage && !isDismissed(seasonalId) && !isSnoozed(seasonalId) && (
         <div className="fixed bottom-24 right-6 z-[90]">
           <SuggestPopup
             id={seasonalId}
@@ -307,17 +320,25 @@ export const PublicLayout: React.FC = () => {
           <div className="border-t border-slate-100 dark:border-slate-800 pt-8 flex flex-col md:flex-row justify-between items-center gap-4 text-xs font-medium text-slate-400">
             <p>© {new Date().getFullYear()} SHRAWELLO Travel Hub and Events LLP. All rights reserved.</p>
             <div className="flex gap-6">
-              <Link to="/customer/login" className="hover:text-slate-900 dark:hover:text-white transition-colors">My Account</Link>
-              <Link to="/partner/login" className="hover:text-slate-900 dark:hover:text-white transition-colors">Associate Portal</Link>
-              <Link to="/admin" className="hover:text-slate-900 dark:hover:text-white transition-colors">Staff Portal</Link>
+              <Link to={isCustomerAuthenticated ? '/my-account' : '/customer/login'} className="hover:text-slate-900 dark:hover:text-white transition-colors">
+                {isCustomerAuthenticated ? 'My Account' : 'Customer Login'}
+              </Link>
+              <Link to={isPartnerAuthenticated ? '/partner/dashboard' : '/partner/login'} className="hover:text-slate-900 dark:hover:text-white transition-colors">
+                {isPartnerAuthenticated ? 'Associate Dashboard' : 'Associate Portal'}
+              </Link>
+              <Link to={isStaffAuthenticated ? '/admin' : '/login'} className="hover:text-slate-900 dark:hover:text-white transition-colors">
+                {isStaffAuthenticated ? 'Admin Panel' : 'Staff Portal'}
+              </Link>
               <a href="/sitemap.xml" target="_blank" rel="noopener noreferrer" className="hover:text-slate-900 dark:hover:text-white transition-colors">Sitemap</a>
             </div>
           </div>
         </div>
       </footer>
-      <ErrorBoundary fallbackTitle="Chatbot error">
-        <PublicChatbot />
-      </ErrorBoundary>
+      {!isItineraryPage && (
+        <ErrorBoundary fallbackTitle="Chatbot error">
+          <PublicChatbot />
+        </ErrorBoundary>
+      )}
     </div>
   );
 };

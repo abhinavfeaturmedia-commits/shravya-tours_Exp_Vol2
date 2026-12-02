@@ -3,6 +3,7 @@ import { Package, Booking, Lead, LeadLog, BookingStatus, BookingType, StaffMembe
 import { normalisePhone } from '../../utils/phoneUtils';
 import { parsePaxString, formatPaxString } from '../../utils/paxUtils';
 import { inclusiveDaysBetween, toPlainDateYMD, todayDateStr } from '../../utils/tourReadiness';
+import { parseTimeToMinutes } from '../../utils/timeUtils';
 
 // ─── BASE API URL ───
 // In dev mode, use Vite proxy (empty string) so request goes to the same origin.
@@ -335,11 +336,17 @@ const mapPackage = (row: any): Package => {
             const daysCount = builderData.tripDetails?.days || row.days || 4;
             const days = Array.from({ length: daysCount }, (_, i) => i + 1);
             itinerary = days.map(day => {
-                const dayItems = builderData.items.filter((i: any) => i.day === day);
+                const dayItems = builderData.items
+                    .filter((i: any) => i.day === day)
+                    .sort((a: any, b: any) => {
+                        const orderA = typeof a.order === 'number' ? a.order : 9999;
+                        const orderB = typeof b.order === 'number' ? b.order : 9999;
+                        if (orderA !== orderB) return orderA - orderB;
+                        return parseTimeToMinutes(a.time) - parseTimeToMinutes(b.time);
+                    });
                 const desc = dayItems.length === 0
                     ? 'Leisure day for personal exploration.'
                     : dayItems
-                        .sort((a: any, b: any) => (a.time || '').localeCompare(b.time || ''))
                         .map((item: any) => `• ${item.time ? item.time + ': ' : ''}${item.title}${item.description ? ' - ' + item.description : ''}`)
                         .join('\n');
                 
@@ -404,6 +411,80 @@ const mapPackage = (row: any): Package => {
         videos: parseJsonFieldSafe(row.videos, [])
     };
 };
+
+export interface LeadLookupCustomer {
+    id: string;
+    name: string;
+    email: string;
+    phone: string;
+    altPhone: string;
+    whatsapp: string;
+    isWhatsappSame: boolean;
+    location: string;
+    address: string;
+    officeAddress: string;
+    type: 'New' | 'Returning' | 'VIP' | string;
+    status: string;
+    bookingsCount: number;
+    totalSpent: number;
+    matchSource?: 'phone' | 'altPhone' | 'whatsapp' | 'email' | 'name';
+}
+
+export interface LeadLookupMatchLead {
+    id: string;
+    leadNumber?: number;
+    name: string;
+    destination: string;
+    status: string;
+    phone: string;
+    email: string;
+    customerId?: string;
+    addedOn: string;
+}
+
+export interface LeadCustomerLookupResponse {
+    customers: LeadLookupCustomer[];
+    phoneMatches: LeadLookupCustomer[];
+    nameMatches: LeadLookupCustomer[];
+    leadMatches: LeadLookupMatchLead[];
+}
+
+export function mapCustomerToLookup(
+    c: Customer,
+    matchSource?: LeadLookupCustomer['matchSource']
+): LeadLookupCustomer {
+    return {
+        id: c.id,
+        name: c.name || '',
+        email: c.email || '',
+        phone: c.phone || '',
+        altPhone: c.altPhone || '',
+        whatsapp: c.whatsapp || '',
+        isWhatsappSame: c.isWhatsappSame !== undefined ? c.isWhatsappSame : true,
+        location: c.location || '',
+        address: c.address || '',
+        officeAddress: c.officeAddress || '',
+        type: c.type || 'New',
+        status: c.status || 'Active',
+        bookingsCount: Number(c.bookingsCount) || 0,
+        totalSpent: Number(c.totalSpent) || 0,
+        ...(matchSource ? { matchSource } : {}),
+    };
+}
+
+export function mapLeadToLookupMatch(l: Lead): LeadLookupMatchLead {
+    return {
+        id: l.id,
+        leadNumber: l.leadNumber,
+        name: l.name,
+        destination: l.destination,
+        status: l.status,
+        phone: l.phone,
+        email: l.email,
+        customerId: l.customerId,
+        addedOn: l.addedOn,
+    };
+}
 
 export const api = {
     // --- ORGANIZATION MASTERS (Departments, Designations, Branches) ---
@@ -1248,6 +1329,24 @@ export const api = {
         await crud.remove('lead_logs', logId);
     },
 
+    lookupCustomerForLead: async (params: {
+        q?: string;
+        phone?: string;
+        altPhone?: string;
+        whatsapp?: string;
+        email?: string;
+        name?: string;
+    }): Promise<LeadCustomerLookupResponse> => {
+        const search = new URLSearchParams();
+        if (params.q !== undefined) search.set('q', params.q);
+        if (params.phone) search.set('phone', params.phone);
+        if (params.altPhone) search.set('altPhone', params.altPhone);
+        if (params.whatsapp) search.set('whatsapp', params.whatsapp);
+        if (params.email) search.set('email', params.email);
+        if (params.name) search.set('name', params.name);
+        return await fetchApi(`/api/leads/customer-lookup?${search.toString()}`);
+    },
+
     // --- INVENTORY ---
     getInventory: async (): Promise<Record<string, DailySlot>> => {
         try {
@@ -1864,68 +1963,47 @@ export const api = {
     },
 
     // --- CUSTOMERS ---
+    mapCustomer: (c: any, fallback: Partial<Customer> = {}): Customer => ({
+        id: String(c.id || fallback.id || ''),
+        name: c.name || fallback.name || '',
+        email: c.email || fallback.email || '',
+        phone: c.phone || fallback.phone || '',
+        location: c.location || fallback.location || '',
+        type: c.type || fallback.type || 'New',
+        status: c.status || fallback.status || 'Active',
+        totalSpent: Number(c.computed_total_spent ?? c.total_spent ?? fallback.totalSpent ?? 0),
+        bookingsCount: Number(c.computed_bookings_count ?? c.bookings_count ?? fallback.bookingsCount ?? 0),
+        joinedDate: c.created_at || fallback.joinedDate || new Date().toISOString(),
+        lastActive: c.computed_last_active || fallback.lastActive || undefined,
+        notes: parseJsonFieldSafe(c.notes, fallback.notes || []),
+        tags: parseJsonFieldSafe(c.tags, fallback.tags || []),
+        preferences: parseJsonFieldSafe(c.preferences, fallback.preferences || {}),
+        prefix: c.prefix ?? fallback.prefix ?? '',
+        dob: c.dob ?? fallback.dob ?? '',
+        anniversaryDate: c.anniversary_date ?? c.anniversaryDate ?? fallback.anniversaryDate ?? '',
+        vacationMonth: c.vacation_month ?? c.vacationMonth ?? fallback.vacationMonth ?? '',
+        altPhone: c.alt_phone ?? fallback.altPhone ?? '',
+        whatsapp: c.whatsapp ?? fallback.whatsapp ?? '',
+        isWhatsappSame: c.is_whatsapp_same === 1 || c.is_whatsapp_same === true || !!fallback.isWhatsappSame,
+        address: c.address ?? fallback.address ?? '',
+        officeAddress: c.office_address ?? fallback.officeAddress ?? '',
+        billingAddress: c.billing_address ?? fallback.billingAddress ?? '',
+        gstin: c.gstin ?? fallback.gstin ?? ''
+    }),
+
     getCustomers: async (): Promise<Customer[]> => {
         // Use the dedicated endpoint that computes booking stats server-side
         // (count, spent, lastActive) via customer_id → email → phone matching.
         // This is authoritative and not subject to RBAC scoping.
         const { data } = await fetchApi('/api/customers-with-stats');
-        return (data || []).map((c: any) => ({
-            id: c.id,
-            name: c.name,
-            email: c.email,
-            phone: c.phone,
-            location: c.location,
-            type: c.type,
-            status: c.status,
-            // Use server-computed stats (authoritative), fall back to DB columns
-            totalSpent: c.computed_total_spent ?? c.total_spent ?? 0,
-            bookingsCount: c.computed_bookings_count ?? c.bookings_count ?? 0,
-            joinedDate: c.created_at,
-            lastActive: c.computed_last_active || undefined,
-            notes: parseJsonFieldSafe(c.notes, []),
-            tags: parseJsonFieldSafe(c.tags, []),
-            preferences: parseJsonFieldSafe(c.preferences, {}),
-            prefix: c.prefix || '',
-            dob: c.dob || '',
-            altPhone: c.alt_phone || '',
-            whatsapp: c.whatsapp || '',
-            isWhatsappSame: c.is_whatsapp_same === 1 || c.is_whatsapp_same === true,
-            address: c.address || '',
-            officeAddress: c.office_address || '',
-            billingAddress: c.billing_address || '',
-            gstin: c.gstin || ''
-        }));
+        return (data || []).map((c: any) => api.mapCustomer(c));
     },
 
     // Look up a single customer by email (primary) or phone (fallback) — used for booking auto-sync
     findCustomerByContact: async (email?: string, phone?: string): Promise<Customer | null> => {
-        const mapRow = (c: any): Customer => ({
-            id: c.id,
-            name: c.name,
-            email: c.email,
-            phone: c.phone,
-            location: c.location,
-            type: c.type,
-            status: c.status,
-            totalSpent: c.total_spent,
-            bookingsCount: c.bookings_count,
-            joinedDate: c.created_at,
-            notes: typeof c.notes === 'string' ? JSON.parse(c.notes) : (c.notes || []),
-            tags: typeof c.tags === 'string' ? JSON.parse(c.tags) : (c.tags || []),
-            preferences: typeof c.preferences === 'string' ? JSON.parse(c.preferences) : (c.preferences || {}),
-            prefix: c.prefix || '',
-            dob: c.dob || '',
-            altPhone: c.alt_phone || '',
-            whatsapp: c.whatsapp || '',
-            isWhatsappSame: c.is_whatsapp_same === 1 || c.is_whatsapp_same === true,
-            address: c.address || '',
-            officeAddress: c.office_address || '',
-            billingAddress: c.billing_address || '',
-            gstin: c.gstin || ''
-        });
         if (email && email.trim()) {
             const { data } = await crud.getAll('customers', { filters: { email: email.trim().toLowerCase() } });
-            if (data && data.length > 0) return mapRow(data[0]);
+            if (data && data.length > 0) return api.mapCustomer(data[0]);
         }
         if (phone && phone.trim()) {
             const norm = normalisePhone(phone);
@@ -1935,7 +2013,7 @@ export const api = {
                     const cNorm = normalisePhone(c.phone);
                     return cNorm === norm || (norm.length >= 10 && cNorm.length >= 10 && cNorm.slice(-10) === norm.slice(-10));
                 });
-                if (match) return mapRow(match);
+                if (match) return api.mapCustomer(match);
             }
         }
         return null;
@@ -1957,6 +2035,8 @@ export const api = {
             preferences: customer.preferences ? (typeof customer.preferences === 'string' ? customer.preferences : JSON.stringify(customer.preferences)) : '{}',
             prefix: customer.prefix || null,
             dob: customer.dob || null,
+            anniversary_date: customer.anniversaryDate || null,
+            vacation_month: customer.vacationMonth || null,
             alt_phone: customer.altPhone || null,
             whatsapp: customer.whatsapp || null,
             is_whatsapp_same: customer.isWhatsappSame ? 1 : 0,
@@ -1966,31 +2046,7 @@ export const api = {
             gstin: customer.gstin || null
         };
         const { data } = await crud.create('customers', payload);
-        const row = data || payload;
-        return {
-            id: String(row.id || customer.id || ''),
-            name: row.name || customer.name || '',
-            email: row.email || customer.email || '',
-            phone: row.phone || customer.phone || '',
-            location: row.location || customer.location || '',
-            type: row.type || customer.type || 'New',
-            status: row.status || customer.status || 'Active',
-            totalSpent: Number(row.total_spent ?? customer.totalSpent ?? 0),
-            bookingsCount: Number(row.bookings_count ?? customer.bookingsCount ?? 0),
-            joinedDate: row.created_at || customer.joinedDate || new Date().toISOString(),
-            notes: parseJsonFieldSafe(row.notes, customer.notes || []),
-            tags: parseJsonFieldSafe(row.tags, customer.tags || []),
-            preferences: parseJsonFieldSafe(row.preferences, customer.preferences || {}),
-            prefix: row.prefix ?? customer.prefix ?? '',
-            dob: row.dob ?? customer.dob ?? '',
-            altPhone: row.alt_phone ?? customer.altPhone ?? '',
-            whatsapp: row.whatsapp ?? customer.whatsapp ?? '',
-            isWhatsappSame: row.is_whatsapp_same === 1 || row.is_whatsapp_same === true || !!customer.isWhatsappSame,
-            address: row.address ?? customer.address ?? '',
-            officeAddress: row.office_address ?? customer.officeAddress ?? '',
-            billingAddress: row.billing_address ?? customer.billingAddress ?? '',
-            gstin: row.gstin ?? customer.gstin ?? ''
-        };
+        return api.mapCustomer(data || payload, customer);
     },
 
     updateCustomer: async (id: string, updates: Partial<Customer>) => {
@@ -2008,6 +2064,8 @@ export const api = {
         if (updates.preferences !== undefined) dbUpdates.preferences = typeof updates.preferences === 'string' ? updates.preferences : JSON.stringify(updates.preferences);
         if (updates.prefix !== undefined) dbUpdates.prefix = updates.prefix || null;
         if (updates.dob !== undefined) dbUpdates.dob = updates.dob || null;
+        if (updates.anniversaryDate !== undefined) dbUpdates.anniversary_date = updates.anniversaryDate || null;
+        if (updates.vacationMonth !== undefined) dbUpdates.vacation_month = updates.vacationMonth || null;
         if (updates.altPhone !== undefined) dbUpdates.alt_phone = updates.altPhone || null;
         if (updates.whatsapp !== undefined) dbUpdates.whatsapp = updates.whatsapp || null;
         if (updates.isWhatsappSame !== undefined) dbUpdates.is_whatsapp_same = updates.isWhatsappSame ? 1 : 0;
@@ -2302,14 +2360,18 @@ export const api = {
     getMasterTransports: async (): Promise<MasterTransport[]> => {
         const { data } = await crud.getAll('master_transports', { order: 'created_at', asc: false });
         return (data || []).map((r: any) => ({
-            ...r, baseRate: Number(r.base_rate) || 0
+            ...r,
+            baseRate: Number(r.base_rate ?? r.base_price) || 0,
+            rateType: (r.rate_type === 'per_km' || r.unit === 'per_km') ? 'per_km' : 'per_day',
         })) as MasterTransport[];
     },
     createMasterTransport: async (item: Partial<MasterTransport>) => { 
         await crud.create('master_transports', {
             id: item.id,
             name: item.name, type: item.type, capacity: item.capacity,
-            base_rate: item.baseRate, image: item.image, status: item.status || 'Active'
+            base_rate: item.baseRate, unit: item.rateType || 'per_day',
+            rate_type: item.rateType || 'per_day',
+            image: item.image, status: item.status || 'Active'
         }); 
     },
     updateMasterTransport: async (id: string, updates: Partial<MasterTransport>) => { 
@@ -2318,6 +2380,10 @@ export const api = {
         if (updates.type !== undefined) dbItem.type = updates.type;
         if (updates.capacity !== undefined) dbItem.capacity = updates.capacity;
         if (updates.baseRate !== undefined) dbItem.base_rate = updates.baseRate;
+        if (updates.rateType !== undefined) {
+            dbItem.unit = updates.rateType;
+            dbItem.rate_type = updates.rateType;
+        }
         if (updates.image !== undefined) dbItem.image = updates.image;
         if (updates.status !== undefined) dbItem.status = updates.status;
         await crud.update('master_transports', id, dbItem); 
@@ -2557,29 +2623,30 @@ export const api = {
     },
     deleteFollowUp: async (id: string) => { await crud.remove('follow_ups', id); },
 
+    mapProposal: (r: any): Proposal => {
+        let parsedContent: any = {};
+        if (r.content) {
+            try {
+                parsedContent = typeof r.content === 'string' ? JSON.parse(r.content) : r.content;
+            } catch {
+                parsedContent = {};
+            }
+        }
+        return {
+            ...r,
+            leadId: r.lead_id || r.leadId || '',
+            validUntil: r.valid_until || r.validUntil,
+            createdAt: r.created_at || r.createdAt || new Date().toISOString(),
+            options: parsedContent.options || r.options || [],
+            version: parsedContent.version || r.version || 'v1',
+            revisionNumber: parsedContent.revisionNumber || r.revision_number || r.revisionNumber || 1,
+            parentId: parsedContent.parentId || r.parent_id || r.parentId || null,
+            revisionNote: parsedContent.revisionNote || r.revision_note || r.revisionNote || ''
+        };
+    },
     getProposals: async (): Promise<Proposal[]> => {
         const { data } = await crud.getAll('proposals', { order: 'created_at', asc: false });
-        return (data || []).map((r: any) => {
-            let parsedContent: any = {};
-            if (r.content) {
-                try {
-                    parsedContent = typeof r.content === 'string' ? JSON.parse(r.content) : r.content;
-                } catch {
-                    parsedContent = {};
-                }
-            }
-            return {
-                ...r,
-                leadId: r.lead_id,
-                validUntil: r.valid_until,
-                createdAt: r.created_at,
-                options: parsedContent.options || r.options || [],
-                version: parsedContent.version || r.version || 'v1',
-                revisionNumber: parsedContent.revisionNumber || r.revision_number || 1,
-                parentId: parsedContent.parentId || r.parent_id || null,
-                revisionNote: parsedContent.revisionNote || r.revision_note || ''
-            };
-        });
+        return (data || []).map((r: any) => api.mapProposal(r));
     },
     createProposal: async (item: Partial<Proposal>) => {
         const payload: any = {
@@ -4191,6 +4258,101 @@ export const api = {
         return fetchApi(`/api/public/trip-details/${encodeURIComponent(token)}/submit`, {
             method: 'POST',
             body: JSON.stringify(payload)
+        });
+    },
+
+    // ─── Public Interactive Itinerary Endpoints ───
+    getPublicItineraryCoupons: async (
+        id: string,
+        opts?: { code?: string; basePrice?: number }
+    ): Promise<{
+        success: boolean;
+        coupons: any[];
+        validation?: {
+            appliedCouponCode?: string | null;
+            discountAmount: number;
+            finalAmount: number;
+            invalidReason?: string;
+        };
+    }> => {
+        const params = new URLSearchParams();
+        if (opts?.code) params.set('code', opts.code);
+        if (typeof opts?.basePrice === 'number') params.set('basePrice', String(opts.basePrice));
+        const qs = params.toString();
+        return fetchApi(`/api/public/itinerary/${encodeURIComponent(id)}/coupons${qs ? `?${qs}` : ''}`);
+    },
+
+    trackItineraryView: async (id: string): Promise<{ success: boolean; proposalStatus?: string }> => {
+        return fetchApi(`/api/public/itinerary/${encodeURIComponent(id)}/view`, {
+            method: 'POST',
+        });
+    },
+
+    submitItineraryResponse: async (
+        id: string,
+        payload: {
+            action: 'approve' | 'request_changes';
+            customerName?: string;
+            customerPhone?: string;
+            customerEmail?: string;
+            whatsapp?: string;
+            isWhatsappSame?: boolean;
+            preferredDate?: string;
+            adults?: number;
+            children?: number;
+            infants?: number;
+            couponCode?: string;
+            changeCategories?: string[];
+            feedbackText?: string;
+            notes?: string;
+            partnerId?: string;
+        }
+    ): Promise<{
+        success: boolean;
+        proposalStatus: string;
+        leadId: string;
+        leadNumber?: number;
+        formattedLeadNumber?: string;
+        appliedCouponCode?: string | null;
+        discountAmount?: number;
+        finalAmount?: number;
+        paymentInfo?: any;
+    }> => {
+        return fetchApi(`/api/public/itinerary/${encodeURIComponent(id)}/respond`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        });
+    },
+
+    // ─── Unified Backend AI Proxy ───
+    aiComplete: async (payload: {
+        prompt: string;
+        systemPrompt?: string;
+        model?: string;
+        jsonMode?: boolean;
+        temperature?: number;
+        maxTokens?: number;
+        imageBase64?: string;
+        mimeType?: string;
+        timeoutMs?: number;
+    }): Promise<{ text: string; model?: string; provider?: string }> => {
+        return fetchApi('/api/ai/complete', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        });
+    },
+
+    aiPackingChecklist: async (payload: {
+        destination: string;
+        days: number;
+        weather: string;
+        activityLevel: string;
+        category: string;
+        model?: string;
+    }): Promise<{ text: string; model?: string; provider?: string }> => {
+        return fetchApi('/api/public/ai/packing-checklist', {
+            method: 'POST',
+            body: JSON.stringify(payload),
         });
     },
 

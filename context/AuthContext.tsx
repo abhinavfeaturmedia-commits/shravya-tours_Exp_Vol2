@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { StaffMember, StaffPermissions } from '../types';
 import { api } from '../src/lib/api';
 import { activityTracker } from '../src/lib/activityTracker';
+import { decodeJwtPayload, isJwtExpired } from '../src/lib/jwtUtils';
 
 // Helper for localStorage
 const STORAGE_KEY = 'shravya_auth_data';
@@ -192,26 +193,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Consolidated Initialization
     const initializeAuth = useCallback(async () => {
         try {
-            // 0. Check for 5-minute inactivity / closed website timeout
-            const lastActiveTs = Number(localStorage.getItem('shrawello_last_active_ts') || 0);
-            if (lastActiveTs > 0 && Date.now() - lastActiveTs >= 5 * 60 * 1000) {
-                console.log('[Auth] User away for > 5 mins, auto-clearing session');
-                localStorage.removeItem(JWT_KEY);
-                localStorage.removeItem('shrawello_last_active_ts');
-                setCurrentUser(null);
-                setLoading(false);
-                return;
-            }
-
-            // 1. Check for JWT Token
+            // 1. Check for JWT Token (honors the real server JWT expiry instead of a short inactivity wipe)
             const token = localStorage.getItem(JWT_KEY);
             if (token) {
                 try {
-                    // Decode JWT payload (without verification — server will verify on API calls)
-                    const payload = JSON.parse(atob(token.split('.')[1]));
+                    const payload = decodeJwtPayload(token);
 
-                    // Check if token is expired
-                    if (payload.exp && payload.exp * 1000 < Date.now()) {
+                    // Check if token is malformed or expired
+                    if (!payload || isJwtExpired(payload)) {
                         localStorage.removeItem(JWT_KEY);
                         localStorage.removeItem('shrawello_last_active_ts');
                         setCurrentUser(null);
@@ -238,10 +227,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                         } else {
                             try {
                                 await loadUserProfile(payload.email, payload.role === 'admin');
-                            } catch (profileErr) {
+                            } catch (profileErr: any) {
+                                if (profileErr?.status === 401) {
+                                    localStorage.removeItem(JWT_KEY);
+                                    localStorage.removeItem('shrawello_last_active_ts');
+                                    setCurrentUser(null);
+                                    return;
+                                }
                                 console.warn('Could not load staff profile on init, using basic info:', profileErr);
                                 setCurrentUser({
-                                    id: payload.id,
+                                    id: Number(payload.staffId || payload.id || 0),
                                     name: payload.email.split('@')[0],
                                     email: payload.email,
                                     role: payload.role === 'admin' ? 'Administrator' : 'Agent',
@@ -257,6 +252,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                                 });
                             }
                         }
+                    } else {
+                        localStorage.removeItem(JWT_KEY);
+                        localStorage.removeItem('shrawello_last_active_ts');
+                        setCurrentUser(null);
                     }
                 } catch (e) {
                     console.error('JWT decode failed:', e);
@@ -287,6 +286,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     useEffect(() => {
         initializeAuth();
+    }, [initializeAuth]);
+
+    // Sync staff login/logout across browser tabs (e.g. opening homepage in a new tab)
+    useEffect(() => {
+        const handleStorage = (e: StorageEvent) => {
+            if (e.key !== JWT_KEY) return;
+            if (!e.newValue) {
+                setCurrentUser(null);
+            } else {
+                initializeAuth();
+            }
+        };
+        window.addEventListener('storage', handleStorage);
+        return () => window.removeEventListener('storage', handleStorage);
     }, [initializeAuth]);
 
     const logAuthAction = useCallback(async (action: string, module: string, details: string, performedBy?: string) => {

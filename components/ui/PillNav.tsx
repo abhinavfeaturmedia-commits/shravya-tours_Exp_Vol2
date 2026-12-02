@@ -34,6 +34,8 @@ export interface PillNavProps {
   masterLocations?: MasterLocation[];
   trendingDestinations?: TrendingDestination[];
   isCustomerAuthenticated?: boolean;
+  isPartnerAuthenticated?: boolean;
+  isStaffAuthenticated?: boolean;
   // Props kept for compatibility
   baseColor?: string;
   pillColor?: string;
@@ -52,6 +54,8 @@ export const PillNav: React.FC<PillNavProps> = ({
   masterLocations = [],
   trendingDestinations = [],
   isCustomerAuthenticated = false,
+  isPartnerAuthenticated = false,
+  isStaffAuthenticated = false,
 }) => {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [mobileExpandedSection, setMobileExpandedSection] = useState<string | null>('customized');
@@ -646,7 +650,7 @@ export const PillNav: React.FC<PillNavProps> = ({
                 aria-controls={`${navId}-account-panel`}
                 onClick={() => handleToggleClick('account')}
                 className={`flex items-center justify-center size-9 rounded-full border transition-all ${
-                  isCustomerAuthenticated
+                  isCustomerAuthenticated || isPartnerAuthenticated || isStaffAuthenticated
                     ? 'bg-accent text-white border-accent'
                     : 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-transparent hover:opacity-90'
                 }`}
@@ -684,24 +688,38 @@ export const PillNav: React.FC<PillNavProps> = ({
                     )}
                   </Link>
                   <Link
-                    to="/partner/login"
+                    to={isPartnerAuthenticated ? '/partner/dashboard' : '/partner/login'}
                     onClick={closeAllMenus}
-                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    className="flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                   >
-                    <span className="material-symbols-outlined text-[18px] text-primary" aria-hidden="true">
-                      handshake
+                    <span className="flex items-center gap-2.5">
+                      <span className="material-symbols-outlined text-[18px] text-primary" aria-hidden="true">
+                        handshake
+                      </span>
+                      <span>{isPartnerAuthenticated ? 'Associate Dashboard' : 'Associate Portal'}</span>
                     </span>
-                    <span>Associate Portal</span>
+                    {isPartnerAuthenticated && (
+                      <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                        Active
+                      </span>
+                    )}
                   </Link>
                   <Link
-                    to="/login"
+                    to={isStaffAuthenticated ? '/admin' : '/login'}
                     onClick={closeAllMenus}
-                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    className="flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                   >
-                    <span className="material-symbols-outlined text-[18px] text-primary" aria-hidden="true">
-                      badge
+                    <span className="flex items-center gap-2.5">
+                      <span className="material-symbols-outlined text-[18px] text-primary" aria-hidden="true">
+                        badge
+                      </span>
+                      <span>{isStaffAuthenticated ? 'Admin Panel' : 'Staff Portal'}</span>
                     </span>
-                    <span>Staff Portal</span>
+                    {isStaffAuthenticated && (
+                      <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                        Active
+                      </span>
+                    )}
                   </Link>
                 </div>
               )}
@@ -1137,27 +1155,27 @@ export const PillNav: React.FC<PillNavProps> = ({
             </div>
 
             {/* Portals */}
-            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
               <Link
                 to={isCustomerAuthenticated ? '/my-account' : '/customer/login'}
                 onClick={closeAllMenus}
-                className="flex-1 text-center py-2 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-slate-700 dark:text-slate-200"
+                className="text-center py-2.5 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-slate-700 dark:text-slate-200"
               >
                 {isCustomerAuthenticated ? 'My Account' : 'Customer Login'}
               </Link>
               <Link
-                to="/partner/login"
+                to={isPartnerAuthenticated ? '/partner/dashboard' : '/partner/login'}
                 onClick={closeAllMenus}
-                className="flex-1 text-center py-2 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-slate-700 dark:text-slate-200"
+                className="text-center py-2.5 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-slate-700 dark:text-slate-200"
               >
-                Partner
+                {isPartnerAuthenticated ? 'Associate Dashboard' : 'Associate Portal'}
               </Link>
               <Link
-                to="/login"
+                to={isStaffAuthenticated ? '/admin' : '/login'}
                 onClick={closeAllMenus}
-                className="flex-1 text-center py-2 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-slate-700 dark:text-slate-200"
+                className="text-center py-2.5 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 font-bold text-slate-700 dark:text-slate-200"
               >
-                Staff
+                {isStaffAuthenticated ? 'Admin Panel' : 'Staff Portal'}
               </Link>
             </div>
 

@@ -3,7 +3,7 @@ import { useData } from '../../context/DataContext';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
     Save, ArrowLeft, Plus, Trash2, Hotel, Calendar,
-    Check, X, FileText, DollarSign, Image as ImageIcon, Copy
+    Check, X, FileText, DollarSign, Image as ImageIcon, Copy, Sparkles, Car, Utensils, Star
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Proposal, ProposalOption, HotelAvailabilityRequest } from '../../types';
@@ -16,6 +16,7 @@ import { ThinkingOrb } from 'thinking-orbs';
 import { confirmAction } from '../../components/ui/ConfirmDialog';
 import BrandSelect from '../../components/ui/BrandSelect';
 import BrandDatePicker from '../../components/ui/BrandDatePicker';
+import { getCustomerPastTripStyle } from '../../utils/customerHistoryUtils';
 
 export const ProposalBuilder: React.FC = () => {
     const { id } = useParams<{ id: string }>(); // If editing
@@ -23,7 +24,7 @@ export const ProposalBuilder: React.FC = () => {
     const {
         proposals, addProposal, updateProposal, leads,
         masterHotels, masterActivities,
-        customers
+        customers, bookings
     } = useData();
 
     // Form State
@@ -97,6 +98,48 @@ export const ProposalBuilder: React.FC = () => {
 
     const activeOption = options.find(o => o.id === activeOptionId);
     const lead = leads.find(l => l.id === leadId);
+
+    const pastTripStyle = useMemo(
+        () => getCustomerPastTripStyle(lead, customers, bookings, leads, proposals, id && id !== 'new' ? id : undefined),
+        [lead, customers, bookings, leads, proposals, id]
+    );
+
+    const handleCopyPastTripStyle = () => {
+        if (!pastTripStyle || !activeOption) return;
+        const nextTier = pastTripStyle.preferredTier || activeOption.tier || 'Standard';
+        const nextStar = pastTripStyle.preferredStarRating || activeOption.hotelStarRating || '3 Star';
+
+        const extraInclusions: string[] = [...pastTripStyle.inclusionsToCopy];
+        if (pastTripStyle.preferredVehicle && !extraInclusions.some(i => i.toLowerCase().includes(pastTripStyle.preferredVehicle!.toLowerCase()))) {
+            extraInclusions.push(`Private ${pastTripStyle.preferredVehicle} for Transfers & Sightseeing`);
+        }
+        if (pastTripStyle.preferredMealPlan && !extraInclusions.some(i => i.toLowerCase().includes(pastTripStyle.preferredMealPlan!.toLowerCase()))) {
+            extraInclusions.push(`Meals: ${pastTripStyle.preferredMealPlan}`);
+        }
+
+        const mergedInclusions = Array.from(new Set([...(activeOption.inclusions || []), ...extraInclusions]));
+        const isGenericName = /^Option\s+\d+$|^Standard\s+\(3★\)$/i.test(activeOption.name || '');
+
+        setOptions(prev =>
+            prev.map(o =>
+                o.id === activeOptionId
+                    ? {
+                          ...o,
+                          tier: nextTier,
+                          hotelStarRating: nextStar,
+                          name: isGenericName ? `${nextTier} (${nextStar})` : o.name,
+                          inclusions: mergedInclusions,
+                      }
+                    : o
+            )
+        );
+
+        const starDigit = nextStar.match(/^([345])\s*Star/);
+        if (starDigit) {
+            setHotelStarFilter(starDigit[1]);
+        }
+        toast.success(`Applied ${lead?.name}'s past style (${nextStar} · ${nextTier}) to ${activeOption.name}!`);
+    };
 
     const handleSave = () => {
         if (!title || !leadId) {
@@ -521,6 +564,92 @@ export const ProposalBuilder: React.FC = () => {
                             />
                         </div>
                     </div>
+
+                    {/* "What They Loved Last Time" — Returning Customer Style Card (Idea #4) */}
+                    {pastTripStyle && (
+                        <div className="bg-gradient-to-r from-amber-50/90 via-purple-50/70 to-indigo-50/70 dark:from-amber-950/30 dark:via-purple-950/25 dark:to-indigo-950/25 rounded-2xl border border-amber-200/80 dark:border-amber-800/50 p-4 sm:p-5 space-y-3 shadow-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div className="flex items-center gap-2.5">
+                                    <div className="size-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+                                        <Sparkles size={18} aria-hidden="true" />
+                                    </div>
+                                    <div>
+                                        <h2 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                                            What They Loved Last Time
+                                            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
+                                                {pastTripStyle.totalPastTrips} Past Trip{pastTripStyle.totalPastTrips !== 1 ? 's' : ''}
+                                            </span>
+                                        </h2>
+                                        <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                                            {pastTripStyle.lastBookingTitle
+                                                ? `Last trip: ${pastTripStyle.lastBookingTitle}${pastTripStyle.lastBookingAmount ? ` (₹${Number(pastTripStyle.lastBookingAmount).toLocaleString('en-IN')})` : ''}`
+                                                : 'Returning profile preferences & prior quote style detected'}
+                                            {pastTripStyle.totalSpent > 0 ? ` · Lifetime Spend ₹${pastTripStyle.totalSpent.toLocaleString('en-IN')}` : ''}
+                                        </p>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={handleCopyPastTripStyle}
+                                    className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-sm flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
+                                >
+                                    <Copy size={14} aria-hidden="true" />
+                                    <span>Copy Past Style to Active Option</span>
+                                </button>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                                <div className="bg-white/80 dark:bg-slate-900/60 rounded-xl px-3 py-2 border border-white/80 dark:border-slate-800">
+                                    <p className="text-[10px] font-bold uppercase text-slate-400 flex items-center gap-1">
+                                        <Star size={11} aria-hidden="true" className="text-amber-500" /> Hotel Style
+                                    </p>
+                                    <p className="text-xs font-black text-slate-800 dark:text-slate-100 mt-0.5">
+                                        {pastTripStyle.preferredStarRating || 'Not recorded'}
+                                    </p>
+                                </div>
+                                <div className="bg-white/80 dark:bg-slate-900/60 rounded-xl px-3 py-2 border border-white/80 dark:border-slate-800">
+                                    <p className="text-[10px] font-bold uppercase text-slate-400 flex items-center gap-1">
+                                        <Hotel size={11} aria-hidden="true" className="text-purple-500" /> Package Tier
+                                    </p>
+                                    <p className="text-xs font-black text-slate-800 dark:text-slate-100 mt-0.5">
+                                        {pastTripStyle.preferredTier || 'Standard'}
+                                    </p>
+                                </div>
+                                <div className="bg-white/80 dark:bg-slate-900/60 rounded-xl px-3 py-2 border border-white/80 dark:border-slate-800">
+                                    <p className="text-[10px] font-bold uppercase text-slate-400 flex items-center gap-1">
+                                        <Car size={11} aria-hidden="true" className="text-sky-500" /> Preferred Cab
+                                    </p>
+                                    <p className="text-xs font-black text-slate-800 dark:text-slate-100 mt-0.5">
+                                        {pastTripStyle.preferredVehicle || 'Any Private Cab'}
+                                    </p>
+                                </div>
+                                <div className="bg-white/80 dark:bg-slate-900/60 rounded-xl px-3 py-2 border border-white/80 dark:border-slate-800">
+                                    <p className="text-[10px] font-bold uppercase text-slate-400 flex items-center gap-1">
+                                        <Utensils size={11} aria-hidden="true" className="text-emerald-500" /> Meal Plan
+                                    </p>
+                                    <p className="text-xs font-black text-slate-800 dark:text-slate-100 mt-0.5">
+                                        {pastTripStyle.preferredMealPlan || 'Breakfast / Standard'}
+                                    </p>
+                                </div>
+                            </div>
+
+                            {pastTripStyle.preferenceTags.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-[10px] font-bold uppercase text-slate-500 dark:text-slate-400 mr-1">
+                                        Saved Tags:
+                                    </span>
+                                    {pastTripStyle.preferenceTags.map(tag => (
+                                        <span
+                                            key={tag}
+                                            className="px-2 py-0.5 rounded-md bg-white/90 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-200"
+                                        >
+                                            {tag}
+                                        </span>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    )}
 
                     {/* Options Builder */}
                     <div className="bg-white dark:bg-[#1A2633] rounded-2xl shadow-sm border border-slate-200 dark:border-slate-800 overflow-hidden">

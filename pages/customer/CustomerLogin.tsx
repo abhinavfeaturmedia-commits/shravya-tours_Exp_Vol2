@@ -1,12 +1,19 @@
-import React, { useState } from 'react';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
+import React, { useRef, useState } from 'react';
+import { Link, Navigate, useNavigate, useLocation } from 'react-router-dom';
+import { toast } from 'sonner';
 import { useCustomerAuth } from '../../context/CustomerAuthContext';
+import { PortalDialog } from '../../components/customer/PortalDialog';
+import { API_BASE } from '../../components/customer/customerPortalTypes';
 
 export const CustomerLogin: React.FC = () => {
-  const { login } = useCustomerAuth();
+  const { login, isAuthenticated, isLoading } = useCustomerAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const from = (location.state as any)?.from?.pathname || '/my-account';
+  const fromState = (location.state as any)?.from;
+  const rawFrom = fromState?.pathname ? `${fromState.pathname}${fromState.search || ''}` : '/my-account';
+  const from = rawFrom && !rawFrom.startsWith('/customer/login') && !rawFrom.startsWith('/customer/register')
+    ? rawFrom
+    : '/my-account';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -14,6 +21,143 @@ export const CustomerLogin: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
+  const [emailTouched, setEmailTouched] = useState(false);
+
+  // Live 3-step OTP Forgot Password state
+  const [showForgotModal, setShowForgotModal] = useState(false);
+  const [fpStep, setFpStep] = useState<'email' | 'otp' | 'reset'>('email');
+  const [fpEmail, setFpEmail] = useState('');
+  const [fpOtp, setFpOtp] = useState('');
+  const [fpResetToken, setFpResetToken] = useState('');
+  const [fpNewPassword, setFpNewPassword] = useState('');
+  const [fpConfirmPassword, setFpConfirmPassword] = useState('');
+  const [fpShowPassword, setFpShowPassword] = useState(false);
+  const [fpLoading, setFpLoading] = useState(false);
+  const [fpError, setFpError] = useState('');
+  const fpHeadingRef = useRef<HTMLHeadingElement>(null);
+
+  const openForgotModal = () => {
+    setError('');
+    setInfoMsg('');
+    setFpError('');
+    setFpEmail(email.trim());
+    setFpOtp('');
+    setFpResetToken('');
+    setFpNewPassword('');
+    setFpConfirmPassword('');
+    setFpStep('email');
+    setShowForgotModal(true);
+  };
+
+  const focusStepHeading = () => {
+    setTimeout(() => fpHeadingRef.current?.focus(), 20);
+  };
+
+  const handleRequestOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFpError('');
+    const targetEmail = fpEmail.trim();
+    if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      setFpError('Please enter a valid registered email address.');
+      return;
+    }
+    setFpLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/customer/auth/forgot-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: targetEmail }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not send reset code.');
+      toast.success('Verification code sent to your email.');
+      setFpStep('otp');
+      focusStepHeading();
+    } catch (err: any) {
+      setFpError(err.message || 'Unable to send OTP.');
+    } finally {
+      setFpLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFpError('');
+    if (!fpOtp.trim() || fpOtp.trim().length < 4) {
+      setFpError('Please enter the verification code from your email.');
+      return;
+    }
+    setFpLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/verify-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: fpEmail.trim(),
+          otp: fpOtp.trim(),
+          portal: 'customer',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.reset_session_token) {
+        throw new Error(data.error || 'Invalid or expired verification code.');
+      }
+      setFpResetToken(data.reset_session_token);
+      setFpStep('reset');
+      focusStepHeading();
+    } catch (err: any) {
+      setFpError(err.message || 'OTP verification failed.');
+    } finally {
+      setFpLoading(false);
+    }
+  };
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFpError('');
+    if (fpNewPassword.length < 6) {
+      setFpError('New password must be at least 6 characters long.');
+      return;
+    }
+    if (fpNewPassword !== fpConfirmPassword) {
+      setFpError('Passwords do not match.');
+      return;
+    }
+    setFpLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reset_session_token: fpResetToken,
+          newPassword: fpNewPassword,
+          portal: 'customer',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not reset password.');
+      setShowForgotModal(false);
+      setEmail(fpEmail.trim());
+      setInfoMsg('Your password has been updated. Sign in with your new password below.');
+      toast.success('Password reset successfully!');
+    } catch (err: any) {
+      setFpError(err.message || 'Password reset failed.');
+    } finally {
+      setFpLoading(false);
+    }
+  };
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#FDFBF7]">
+        <div className="size-10 border-4 border-[#C9732A]/30 border-t-[#C9732A] rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  if (isAuthenticated) {
+    return <Navigate to={from} replace />;
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -158,16 +302,24 @@ export const CustomerLogin: React.FC = () => {
                     name="email"
                     type="email"
                     autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
                     spellCheck={false}
                     enterKeyHint="next"
                     required
                     autoFocus
                     value={email}
                     onChange={e => setEmail(e.target.value)}
+                    onBlur={() => setEmailTouched(true)}
                     placeholder="name@example.com"
                     className="w-full h-12 pl-11 pr-4 rounded-xl text-xs sm:text-sm bg-[#FDFBF7] border border-[#EDE8DF] text-slate-800 outline-none transition-all focus:bg-white focus:border-[#C9732A] focus:ring-2 focus:ring-[#C9732A]/10"
                   />
                 </div>
+                {emailTouched && email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && (
+                  <p className="mt-1.5 text-[11px] font-semibold text-rose-600">
+                    Please enter a valid email address (for example, name@example.com).
+                  </p>
+                )}
               </div>
 
               {/* Password */}
@@ -178,10 +330,7 @@ export const CustomerLogin: React.FC = () => {
                   </label>
                   <button
                     type="button"
-                    onClick={() => {
-                      setError('');
-                      setInfoMsg('To reset your password, contact our 24/7 concierge at hello@shrawellotours.com or reach out via WhatsApp support.');
-                    }}
+                    onClick={openForgotModal}
                     className="text-[11px] font-bold text-[#C9732A] hover:underline"
                   >
                     Forgot password?
@@ -247,6 +396,7 @@ export const CustomerLogin: React.FC = () => {
             {/* Register Action */}
             <Link
               to="/customer/register"
+              state={location.state}
               id="customer-register-link"
               className="w-full h-12 border border-[#EDE8DF] hover:border-[#C9732A] hover:bg-[#C9732A]/5 text-[#C9732A] font-bold rounded-xl text-xs sm:text-sm transition-all flex items-center justify-center gap-2"
             >
@@ -270,6 +420,167 @@ export const CustomerLogin: React.FC = () => {
         </div>
       </div>
 
+      {/* Live 3-Step OTP Forgot Password Modal */}
+      <PortalDialog
+        open={showForgotModal}
+        onClose={() => !fpLoading && setShowForgotModal(false)}
+        title="Reset Your Password"
+        maxWidthClass="max-w-md"
+      >
+        <div className="p-6 space-y-4">
+          <h2
+            ref={fpHeadingRef}
+            tabIndex={-1}
+            className="font-display font-bold text-base text-slate-900 outline-none"
+          >
+            {fpStep === 'email'
+              ? 'Step 1: Enter Your Registered Email'
+              : fpStep === 'otp'
+              ? 'Step 2: Enter Verification Code'
+              : 'Step 3: Choose a New Password'}
+          </h2>
+
+          {fpError && (
+            <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">
+              {fpError}
+            </div>
+          )}
+
+          {fpStep === 'email' && (
+            <form onSubmit={handleRequestOtp} className="space-y-4">
+              <p className="text-xs text-slate-500">
+                We&apos;ll send a 6-digit verification code to your email so you can securely set a new password.
+              </p>
+              <div>
+                <label htmlFor="fp-email" className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Account Email
+                </label>
+                <input
+                  id="fp-email"
+                  type="email"
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  required
+                  value={fpEmail}
+                  onChange={e => setFpEmail(e.target.value)}
+                  placeholder="name@example.com"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#FDFBF7] border border-[#EDE8DF] text-sm text-slate-900 focus:outline-none focus:border-[#C9732A]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={fpLoading}
+                className="w-full h-11 rounded-xl bg-[#C9732A] hover:bg-[#A85E1E] text-white text-xs font-bold disabled:opacity-50"
+              >
+                {fpLoading ? 'Sending Code...' : 'Send Verification Code'}
+              </button>
+            </form>
+          )}
+
+          {fpStep === 'otp' && (
+            <form onSubmit={handleVerifyOtp} className="space-y-4">
+              <p className="text-xs text-slate-500">
+                Enter the code sent to <strong className="text-slate-800">{fpEmail}</strong>.
+              </p>
+              <div>
+                <label htmlFor="fp-otp" className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Verification Code (OTP)
+                </label>
+                <input
+                  id="fp-otp"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  spellCheck={false}
+                  required
+                  value={fpOtp}
+                  onChange={e => setFpOtp(e.target.value)}
+                  placeholder="6-digit code"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#FDFBF7] border border-[#EDE8DF] text-sm font-mono tracking-widest text-slate-900 focus:outline-none focus:border-[#C9732A]"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={fpLoading}
+                  onClick={() => {
+                    setFpStep('email');
+                    focusStepHeading();
+                  }}
+                  className="text-xs font-bold text-slate-500 hover:text-slate-800"
+                >
+                  Change email
+                </button>
+                <button
+                  type="submit"
+                  disabled={fpLoading}
+                  className="px-5 h-11 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold disabled:opacity-50"
+                >
+                  {fpLoading ? 'Verifying...' : 'Verify Code'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {fpStep === 'reset' && (
+            <form onSubmit={handleResetPassword} className="space-y-4">
+              <div>
+                <label htmlFor="fp-new-pass" className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  New Password (min 6 characters)
+                </label>
+                <div className="relative">
+                  <input
+                    id="fp-new-pass"
+                    type={fpShowPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    required
+                    minLength={6}
+                    value={fpNewPassword}
+                    onChange={e => setFpNewPassword(e.target.value)}
+                    placeholder="Enter new password"
+                    className="w-full h-11 px-3.5 pr-10 rounded-xl bg-[#FDFBF7] border border-[#EDE8DF] text-sm text-slate-900 focus:outline-none focus:border-[#C9732A]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFpShowPassword(p => !p)}
+                    aria-label={fpShowPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                      {fpShowPassword ? 'visibility_off' : 'visibility'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label htmlFor="fp-confirm-pass" className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Confirm New Password
+                </label>
+                <input
+                  id="fp-confirm-pass"
+                  type={fpShowPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  value={fpConfirmPassword}
+                  onChange={e => setFpConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[#FDFBF7] border border-[#EDE8DF] text-sm text-slate-900 focus:outline-none focus:border-[#C9732A]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={fpLoading}
+                className="w-full h-11 rounded-xl bg-[#C9732A] hover:bg-[#A85E1E] text-white text-xs font-bold disabled:opacity-50"
+              >
+                {fpLoading ? 'Updating Password...' : 'Save New Password'}
+              </button>
+            </form>
+          )}
+        </div>
+      </PortalDialog>
     </div>
   );
 };

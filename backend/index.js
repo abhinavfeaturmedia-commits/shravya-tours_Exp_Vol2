@@ -13,7 +13,7 @@ import fs from 'fs';
 import Razorpay from 'razorpay';
 import compression from 'compression';
 
-import { initEmailService, sendTestEmail, sendCustomEmail, sendAgentIntroductionEmail, sendProposalEmail, sendInvoiceEmail,
+import { initEmailService, sendEmail, sendTestEmail, sendCustomEmail, sendAgentIntroductionEmail, sendProposalEmail, sendInvoiceEmail,
     sendOTPEmail, sendPartnerKYCVerifiedEmail, sendPartnerKYCRejectedEmail,
     sendPartnerCommissionPaidEmail, sendLoyaltyTierUpgradeEmail, sendPartnerApprovedEmail,
     sendPartnerKYCSubmittedAdminEmail, wrapTemplate, getThemeStyles, getActiveTheme } from './emailService.js';
@@ -121,6 +121,54 @@ app.use('/uploads/kyc', async (req, res, next) => {
     }
 });
 
+// ─── Customer Private Document Privacy Gate (Passports, Visas, Tickets) ───
+// Intercepts /uploads/customer-docs/* before express.static so only the owning customer or authorized staff can access files
+app.use('/uploads/customer-docs', async (req, res, next) => {
+    const filename = path.basename(req.path);
+    if (!filename || filename === '.' || filename === '/') {
+        return res.status(404).json({ error: 'Document not found' });
+    }
+
+    const header = req.headers.authorization;
+    const queryToken = req.query.token || req.query.auth;
+    const rawToken = (header && header.startsWith('Bearer ')) ? header.split(' ')[1] : queryToken;
+
+    if (!rawToken) {
+        return res.status(401).json({ error: 'Unauthorized: Authentication required to view private travel documents.' });
+    }
+
+    try {
+        const decoded = jwt.verify(rawToken, getJwtSecret());
+        const userRole = (decoded.role || '').toLowerCase();
+
+        if (userRole === 'admin' || userRole === 'staff' || userRole === 'editor') {
+            return next();
+        }
+
+        if (userRole === 'customer' && decoded.id) {
+            const [vaultRows] = await pool.query(
+                'SELECT id FROM customer_documents WHERE customer_id = ? AND file_url LIKE ? LIMIT 1',
+                [decoded.id, `%${filename}%`]
+            );
+            if (vaultRows.length > 0) return next();
+
+            const [visaRows] = await pool.query(
+                `SELECT vad.id FROM visa_application_documents vad
+                 JOIN visa_applications va ON vad.visa_application_id = va.id
+                 JOIN bookings b ON va.booking_id = b.id
+                 WHERE vad.file_url LIKE ? AND (b.customer_id = ? OR LOWER(b.customer_email) = LOWER(?))
+                 LIMIT 1`,
+                [`%${filename}%`, String(decoded.id), decoded.email || '']
+            );
+            if (visaRows.length > 0) return next();
+        }
+
+        return res.status(403).json({ error: 'Forbidden: You do not have permission to view this document.' });
+    } catch (e) {
+        return res.status(403).json({ error: 'Forbidden: Invalid or expired token.' });
+    }
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ─── Rate Limiting Guards ───
@@ -128,12 +176,17 @@ app.use('/api/', generalApiLimiter);
 app.use(['/api/auth/login', '/api/customer/auth/login', '/api/partner/auth/login'], authLimiter);
 app.use(['/api/otp/request', '/api/auth/forgot-password', '/api/customer/auth/forgot-password', '/api/partner/auth/forgot-password'], otpLimiter);
 app.use('/api/public/chatbot', chatbotLimiter);
+app.use('/api/ai/complete', chatbotLimiter);
+app.use('/api/public/ai/packing-checklist', chatbotLimiter);
 app.use('/api/public/leads', publicLeadLimiter);
+app.use('/api/public/itinerary/:id/respond', publicLeadLimiter);
 
 
 // ─── File Upload Setup (Multer) ───
 const uploadsDir = path.join(__dirname, 'public', 'uploads');
+const customerDocsDir = path.join(uploadsDir, 'customer-docs');
 if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+if (!fs.existsSync(customerDocsDir)) fs.mkdirSync(customerDocsDir, { recursive: true });
 
 const storage = multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, uploadsDir),
@@ -143,12 +196,29 @@ const storage = multer.diskStorage({
     }
 });
 
+const allowedUploadMimes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf'];
+
 const upload = multer({
     storage,
     limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
     fileFilter: (_req, file, cb) => {
-        const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
-        cb(null, allowed.includes(file.mimetype));
+        cb(null, allowedUploadMimes.includes(file.mimetype));
+    }
+});
+
+const customerDocStorage = multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, customerDocsDir),
+    filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname).toLowerCase() || '.pdf';
+        cb(null, `custdoc-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);
+    }
+});
+
+const customerDocUpload = multer({
+    storage: customerDocStorage,
+    limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
+    fileFilter: (_req, file, cb) => {
+        cb(null, allowedUploadMimes.includes(file.mimetype));
     }
 });
 
@@ -397,6 +467,35 @@ async function syncLocalUploadsToDb() {
             }
         }
 
+        // Scan uploads/customer-docs subdirectory
+        if (fs.existsSync(customerDocsDir)) {
+            const custFiles = fs.readdirSync(customerDocsDir);
+            for (const file of custFiles) {
+                const filePath = path.join(customerDocsDir, file);
+                const stat = fs.statSync(filePath);
+                if (!stat.isFile()) continue;
+
+                const [rows] = await pool.query('SELECT id FROM uploaded_files WHERE filename = ?', [file]);
+                if (rows.length === 0) {
+                    const fileData = fs.readFileSync(filePath);
+                    const id = crypto.randomBytes(16).toString('hex');
+                    const ext = path.extname(file).toLowerCase();
+                    let mimeType = 'image/jpeg';
+                    if (ext === '.png') mimeType = 'image/png';
+                    else if (ext === '.webp') mimeType = 'image/webp';
+                    else if (ext === '.gif') mimeType = 'image/gif';
+                    else if (ext === '.svg') mimeType = 'image/svg+xml';
+                    else if (ext === '.pdf') mimeType = 'application/pdf';
+
+                    await pool.query(
+                        'INSERT INTO uploaded_files (id, filename, mime_type, data) VALUES (?, ?, ?, ?)',
+                        [id, file, mimeType, fileData]
+                    );
+                    syncedCount++;
+                }
+            }
+        }
+
         if (syncedCount > 0) {
             console.log(`[Uploads Sync] Successfully synced ${syncedCount} new local files to database.`);
         } else {
@@ -421,7 +520,8 @@ async function syncDbUploadsToLocal() {
         let restoredCount = 0;
         for (const row of rows) {
             const isKyc = row.filename.startsWith('kyc-');
-            const targetDir = isKyc ? path.join(uploadsDir, 'kyc') : uploadsDir;
+            const isCustDoc = row.filename.startsWith('custdoc-');
+            const targetDir = isKyc ? path.join(uploadsDir, 'kyc') : (isCustDoc ? customerDocsDir : uploadsDir);
             const filePath = path.join(targetDir, row.filename);
 
             // Only fetch binary BLOB if the file is physically missing on disk!
@@ -563,7 +663,11 @@ async function migratePackagesColumns() {
         "ALTER TABLE packages ADD COLUMN IF NOT EXISTS partner_commission_type VARCHAR(50) DEFAULT NULL",
         "ALTER TABLE packages ADD COLUMN IF NOT EXISTS partner_commission_value DECIMAL(10,2) DEFAULT NULL",
         "ALTER TABLE packages ADD COLUMN IF NOT EXISTS gallery LONGTEXT DEFAULT NULL",
-        "ALTER TABLE packages ADD COLUMN IF NOT EXISTS videos LONGTEXT DEFAULT NULL"
+        "ALTER TABLE packages ADD COLUMN IF NOT EXISTS videos LONGTEXT DEFAULT NULL",
+        "ALTER TABLE packages ADD COLUMN IF NOT EXISTS proposal_status VARCHAR(50) DEFAULT NULL",
+        "ALTER TABLE packages ADD COLUMN IF NOT EXISTS proposal_viewed_at DATETIME DEFAULT NULL",
+        "ALTER TABLE packages ADD COLUMN IF NOT EXISTS proposal_responded_at DATETIME DEFAULT NULL",
+        "ALTER TABLE packages ADD COLUMN IF NOT EXISTS proposal_feedback TEXT DEFAULT NULL"
     ];
     for (const sql of alterations) {
         try {
@@ -601,7 +705,9 @@ async function migrateCustomersColumns() {
         { col: 'whatsapp', sql: "ALTER TABLE customers ADD COLUMN whatsapp VARCHAR(50) DEFAULT NULL" },
         { col: 'is_whatsapp_same', sql: "ALTER TABLE customers ADD COLUMN is_whatsapp_same BOOLEAN DEFAULT FALSE" },
         { col: 'address', sql: "ALTER TABLE customers ADD COLUMN address TEXT DEFAULT NULL" },
-        { col: 'office_address', sql: "ALTER TABLE customers ADD COLUMN office_address TEXT DEFAULT NULL" }
+        { col: 'office_address', sql: "ALTER TABLE customers ADD COLUMN office_address TEXT DEFAULT NULL" },
+        { col: 'anniversary_date', sql: "ALTER TABLE customers ADD COLUMN anniversary_date VARCHAR(50) DEFAULT NULL" },
+        { col: 'vacation_month', sql: "ALTER TABLE customers ADD COLUMN vacation_month VARCHAR(30) DEFAULT NULL" }
     ];
     for (const alt of alterations) {
         try {
@@ -1108,6 +1214,163 @@ async function callOpenRouterAI(messages, systemPrompt) {
     throw lastError || new Error("All AI models in the queue failed.");
 }
 
+// Unified server-side AI completion helper for Itinerary Builder, Marketing, Invoices & CRM
+// Keeps OpenRouter / Gemini API keys strictly on the backend.
+async function callAiCompletion({
+    prompt,
+    systemPrompt = '',
+    model = '',
+    jsonMode = false,
+    temperature,
+    maxTokens = 3500,
+    imageBase64 = '',
+    mimeType = 'image/jpeg',
+    timeoutMs = 25000,
+}) {
+    const config = await getOpenRouterConfig();
+    const apiKey = String(config.apiKey || process.env.OPENROUTER_API_KEY || '').trim();
+    const defaultModel = String(config.defaultModel || 'openrouter/free').trim() || 'openrouter/free';
+    const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 25000, 5000), 60000);
+    const hasImage = Boolean(imageBase64);
+
+    let lastError = null;
+    if (apiKey && (config.enabled || Boolean(process.env.OPENROUTER_API_KEY) || Boolean(model))) {
+        const visionDefaults = [
+            'google/gemini-2.0-flash-exp:free',
+            'nvidia/nemotron-3.5-super-vl:free',
+            'openrouter/free',
+        ];
+        const textDefaults = [
+            defaultModel,
+            'openrouter/free',
+            'nvidia/nemotron-3.5-lightning:free',
+            'google/gemma-4-26b-a4b-it:free',
+            'google/gemma-4-31b-it:free',
+            'meta-llama/llama-3.3-70b-instruct:free',
+        ];
+        const requested = String(model || '').trim();
+        const candidateModels = Array.from(new Set([
+            ...(requested && requested !== 'gemini-direct' ? [requested] : []),
+            ...(hasImage ? visionDefaults : textDefaults),
+        ].filter(Boolean)));
+
+        const cleanBase64 = hasImage ? (String(imageBase64).split(',')[1] || String(imageBase64)) : '';
+        const detectedMime = hasImage
+            ? (String(imageBase64).match(/data:([^;]+);/)?.[1] || mimeType || 'image/jpeg')
+            : mimeType;
+
+        const apiMessages = [];
+        if (systemPrompt) {
+            apiMessages.push({ role: 'system', content: systemPrompt });
+        }
+        apiMessages.push({
+            role: 'user',
+            content: hasImage
+                ? [
+                    { type: 'text', text: prompt },
+                    { type: 'image_url', image_url: { url: `data:${detectedMime};base64,${cleanBase64}` } }
+                ]
+                : prompt,
+        });
+
+        for (const m of candidateModels) {
+            const controller = new AbortController();
+            const timerId = setTimeout(() => controller.abort(), clampedTimeout);
+            try {
+                const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+                    method: 'POST',
+                    signal: controller.signal,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${apiKey}`,
+                        'HTTP-Referer': 'https://shrawello.com',
+                        'X-Title': 'Shrawello Travel Hub AI',
+                    },
+                    body: JSON.stringify({
+                        model: m,
+                        messages: apiMessages,
+                        temperature: temperature ?? (jsonMode ? 0.2 : 0.7),
+                        max_tokens: maxTokens,
+                    }),
+                });
+                clearTimeout(timerId);
+
+                if (!response.ok) {
+                    const errText = await response.text().catch(() => '');
+                    throw new Error(`OpenRouter (${response.status}): ${errText.slice(0, 200)}`);
+                }
+
+                const data = await response.json();
+                const rawContent = data?.choices?.[0]?.message?.content || data?.choices?.[0]?.text || '';
+                const text = jsonMode
+                    ? String(rawContent).replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+                    : cleanAIOutput(rawContent);
+
+                if (text) {
+                    return { text, model: m, provider: 'openrouter' };
+                }
+                throw new Error('Empty response from OpenRouter');
+            } catch (err) {
+                clearTimeout(timerId);
+                lastError = err;
+                console.warn(`[AI Proxy] Model ${m} failed:`, err?.message || err);
+            }
+        }
+    }
+
+    // Fallback to server-side Google Gemini API key (never exposed to browser)
+    const geminiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '';
+    if (geminiKey) {
+        const cleanBase64 = hasImage ? (String(imageBase64).split(',')[1] || String(imageBase64)) : '';
+        const detectedMime = hasImage
+            ? (String(imageBase64).match(/data:([^;]+);/)?.[1] || mimeType || 'image/jpeg')
+            : mimeType;
+
+        for (const gm of ['gemini-2.0-flash', 'gemini-1.5-flash']) {
+            const controller = new AbortController();
+            const timerId = setTimeout(() => controller.abort(), clampedTimeout);
+            try {
+                const parts = [{ text: systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt }];
+                if (hasImage && cleanBase64) {
+                    parts.push({ inline_data: { mime_type: detectedMime, data: cleanBase64 } });
+                }
+                const response = await fetch(
+                    `https://generativelanguage.googleapis.com/v1beta/models/${gm}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+                    {
+                        method: 'POST',
+                        signal: controller.signal,
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            contents: [{ parts }],
+                            generationConfig: {
+                                temperature: temperature ?? (jsonMode ? 0.2 : 0.7),
+                                ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+                            },
+                        }),
+                    }
+                );
+                clearTimeout(timerId);
+                if (response.ok) {
+                    const data = await response.json();
+                    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                    const text = jsonMode
+                        ? String(rawText).replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+                        : cleanAIOutput(rawText);
+                    if (text) {
+                        return { text, model: gm, provider: 'gemini' };
+                    }
+                }
+            } catch (geminiErr) {
+                clearTimeout(timerId);
+                lastError = geminiErr;
+                console.warn(`[AI Proxy] Gemini fallback (${gm}) failed:`, geminiErr?.message || geminiErr);
+            }
+        }
+    }
+
+    throw lastError || new Error('AI service is not configured. Configure OpenRouter in Admin > Settings or set GEMINI_API_KEY on the server.');
+}
+
 
 
 // ─── Migrate Staff Permissions (adds new permission keys to existing records) ───
@@ -1205,6 +1468,8 @@ async function ensureLiveOpsSchema() {
         "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS applied_coupon_code VARCHAR(100) DEFAULT NULL",
         "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS coupon_discount_amount DECIMAL(10,2) DEFAULT 0.00",
         "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS original_price DECIMAL(10,2) DEFAULT NULL",
+        "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS loyalty_points_redeemed INT DEFAULT 0",
+        "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS loyalty_discount_amount DECIMAL(10,2) DEFAULT 0.00",
         // Customer linkage — backfilled by sync endpoint; set on new bookings going forward
         "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS customer_id VARCHAR(255) DEFAULT NULL"
     ];
@@ -2993,6 +3258,14 @@ function normalisePhone(phone) {
     return digits.length >= 10 ? digits.slice(-10) : digits;
 }
 
+function sqlStripPhone(col) {
+    return `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(IFNULL(${col}, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '')`;
+}
+
+function sqlNormalisePhone10(col) {
+    return `RIGHT(${sqlStripPhone(col)}, 10)`;
+}
+
 /**
  * Searches the customers table for a record whose phone / alt_phone / whatsapp
  * matches the normalised input. Returns the first match or null.
@@ -3005,9 +3278,9 @@ async function findMatchingCustomer(normPhone) {
             SELECT id, name, type, bookings_count
             FROM customers
             WHERE
-                RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '()', ''), 10) = ?
-                OR RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(alt_phone, ' ', ''), '-', ''), '+', ''), '()', ''), 10) = ?
-                OR RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(whatsapp, ' ', ''), '-', ''), '+', ''), '()', ''), 10) = ?
+                ${sqlNormalisePhone10('phone')} = ?
+                OR ${sqlNormalisePhone10('alt_phone')} = ?
+                OR ${sqlNormalisePhone10('whatsapp')} = ?
             LIMIT 1
         `, [normPhone, normPhone, normPhone]);
         return rows.length > 0 ? rows[0] : null;
@@ -3196,6 +3469,9 @@ app.get('/api/audit-trail', authMiddleware, async (req, res) => {
         try {
             await pool.query("ALTER TABLE customer_users ADD COLUMN loyalty_points INT DEFAULT 0");
         } catch (e) { /* ignore duplicate column */ }
+        try {
+            await pool.query("ALTER TABLE customer_users ADD COLUMN referred_by_customer_id INT DEFAULT NULL");
+        } catch (e) { /* ignore duplicate column */ }
 
         // Seed referral code for existing users if any
         await pool.query("UPDATE customer_users SET referral_code = CONCAT('REF-', UPPER(SUBSTRING(MD5(RAND()), 1, 6))) WHERE referral_code IS NULL");
@@ -3316,6 +3592,24 @@ app.get('/api/audit-trail', authMiddleware, async (req, res) => {
             await pool.query(sql);
         }
 
+        // Defensive migrations for co-travelers and customer requests
+        const extraPortalAlterations = [
+            "ALTER TABLE customer_co_travelers ADD COLUMN passport_expiry DATE DEFAULT NULL",
+            "ALTER TABLE customer_co_travelers ADD COLUMN nationality VARCHAR(100) DEFAULT NULL",
+            "ALTER TABLE customer_co_travelers ADD COLUMN gender VARCHAR(30) DEFAULT NULL",
+            "ALTER TABLE customer_co_travelers ADD COLUMN meal_preference VARCHAR(100) DEFAULT NULL",
+            "ALTER TABLE customer_co_travelers ADD COLUMN emergency_contact VARCHAR(100) DEFAULT NULL",
+            "ALTER TABLE customer_cancellation_requests ADD COLUMN admin_note TEXT DEFAULT NULL",
+            "ALTER TABLE customer_cancellation_requests ADD COLUMN resolved_by VARCHAR(255) DEFAULT NULL",
+            "ALTER TABLE customer_cancellation_requests ADD COLUMN resolved_at TIMESTAMP NULL DEFAULT NULL",
+            "ALTER TABLE customer_reschedule_requests ADD COLUMN admin_note TEXT DEFAULT NULL",
+            "ALTER TABLE customer_reschedule_requests ADD COLUMN resolved_by VARCHAR(255) DEFAULT NULL",
+            "ALTER TABLE customer_reschedule_requests ADD COLUMN resolved_at TIMESTAMP NULL DEFAULT NULL"
+        ];
+        for (const sql of extraPortalAlterations) {
+            try { await pool.query(sql); } catch (e) { /* ignore duplicate column */ }
+        }
+
         // Defensive migrations for chat tables
         try {
             await pool.query("ALTER TABLE customer_chat_messages ADD COLUMN is_read BOOLEAN DEFAULT false");
@@ -3425,7 +3719,7 @@ app.get('/api/audit-trail', authMiddleware, async (req, res) => {
 
 // Customer Register
 app.post('/api/customer/auth/register', async (req, res) => {
-    const { name, email, password, phone, whatsapp } = req.body || {};
+    const { name, email, password, phone, whatsapp, referralCode, referral_code } = req.body || {};
     if (!name || !email || !password) {
         return res.status(400).json({ error: 'Name, email, and password are required.' });
     }
@@ -3440,13 +3734,41 @@ app.post('/api/customer/auth/register', async (req, res) => {
         }
         const hash = await bcrypt.hash(password, 10);
         const refCode = 'REF-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+        const incomingRefCode = (referralCode || referral_code || '').trim().toUpperCase();
+
+        let referrerId = null;
+        if (incomingRefCode) {
+            const [refRows] = await pool.query(
+                'SELECT id, email FROM customer_users WHERE UPPER(referral_code) = ? LIMIT 1',
+                [incomingRefCode]
+            );
+            if (refRows.length > 0 && refRows[0].email?.toLowerCase() !== trimmedEmail) {
+                referrerId = refRows[0].id;
+            }
+        }
         
-        await pool.query(
-            'INSERT INTO customer_users (name, email, phone, whatsapp, password_hash, referral_code) VALUES (?, ?, ?, ?, ?, ?)',
-            [name.trim(), trimmedEmail, phone || null, whatsapp || phone || null, hash, refCode]
+        const [insertRes] = await pool.query(
+            'INSERT INTO customer_users (name, email, phone, whatsapp, password_hash, referral_code, referred_by_customer_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [name.trim(), trimmedEmail, phone || null, whatsapp || phone || null, hash, refCode, referrerId]
         );
-        console.log(`[Customer Auth] New customer registered: ${trimmedEmail}`);
-        return res.json({ message: 'Account created successfully!' });
+
+        if (referrerId) {
+            const [existingInv] = await pool.query(
+                'SELECT id FROM customer_referrals WHERE customer_id = ? AND LOWER(referred_email) = ? LIMIT 1',
+                [referrerId, trimmedEmail]
+            );
+            if (existingInv.length > 0) {
+                await pool.query("UPDATE customer_referrals SET status = 'Registered' WHERE id = ?", [existingInv[0].id]);
+            } else {
+                await pool.query(
+                    "INSERT INTO customer_referrals (customer_id, referral_code, referred_email, status) VALUES (?, ?, ?, 'Registered')",
+                    [referrerId, incomingRefCode, trimmedEmail]
+                );
+            }
+        }
+
+        console.log(`[Customer Auth] New customer registered: ${trimmedEmail}${referrerId ? ` (referred by #${referrerId})` : ''}`);
+        return res.json({ message: 'Account created successfully!', customerId: insertRes.insertId });
     } catch (err) {
         console.error('[Customer Auth] Register error:', err.message);
         return res.status(500).json({ error: 'Registration failed. Please try again.' });
@@ -3474,7 +3796,7 @@ app.post('/api/customer/auth/login', async (req, res) => {
             return res.status(401).json({ error: 'Incorrect password. Please try again.' });
         }
         const token = jwt.sign(
-            { id: user.id, email: user.email, role: 'customer' },
+            { id: user.id, email: user.email, name: user.name, phone: user.phone || '', role: 'customer' },
             JWT_SECRET,
             { expiresIn: '30d' }
         );
@@ -3494,8 +3816,8 @@ app.post('/api/customer/auth/login', async (req, res) => {
     }
 });
 
-// Customer auth middleware
-function customerAuthMiddleware(req, res, next) {
+// Customer auth middleware (hydrates name/phone from DB if missing from older JWTs)
+async function customerAuthMiddleware(req, res, next) {
     const header = req.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) {
         return res.status(401).json({ error: 'Unauthorized' });
@@ -3504,6 +3826,15 @@ function customerAuthMiddleware(req, res, next) {
         const decoded = jwt.verify(header.split(' ')[1], JWT_SECRET);
         if (decoded.role !== 'customer') {
             return res.status(403).json({ error: 'Access denied. Customer token required.' });
+        }
+        if (!decoded.name && decoded.id) {
+            try {
+                const [uRows] = await pool.query('SELECT name, phone FROM customer_users WHERE id = ? LIMIT 1', [decoded.id]);
+                if (uRows.length > 0) {
+                    decoded.name = uRows[0].name;
+                    decoded.phone = uRows[0].phone || '';
+                }
+            } catch { /* non-fatal */ }
         }
         req.customer = decoded;
         next();
@@ -3527,17 +3858,101 @@ app.get('/api/customer/me', customerAuthMiddleware, async (req, res) => {
     }
 });
 
-// Get customer bookings (matches bookings by email)
+// Helper: safely verify booking ownership via email OR CRM customer linked to that email
+const BOOKING_OWNERSHIP_SQL = `(LOWER(b.customer_email) = LOWER(?) OR b.customer_id IN (SELECT id FROM customers WHERE LOWER(email) = LOWER(?)))`;
+
+// Helper: award loyalty points (10 pts per Rs 1,000 verified payment) & 500 referral bonus on first verified payment
+async function awardLoyaltyAndReferralPointsForBooking(bookingId, newlyVerifiedRupees) {
+    try {
+        const amount = Number(newlyVerifiedRupees || 0);
+        if (!bookingId || amount <= 0) return;
+
+        const [[booking]] = await pool.query(
+            'SELECT id, title, customer_email, customer_id FROM bookings WHERE id = ?',
+            [bookingId]
+        );
+        if (!booking) return;
+
+        let targetEmail = booking.customer_email || '';
+        if (!targetEmail && booking.customer_id) {
+            const [[crmCust]] = await pool.query('SELECT email FROM customers WHERE id = ? LIMIT 1', [booking.customer_id]);
+            targetEmail = crmCust?.email || '';
+        }
+        if (!targetEmail) return;
+
+        const [[custUser]] = await pool.query(
+            'SELECT id, name, email, referred_by_customer_id FROM customer_users WHERE LOWER(email) = LOWER(?) LIMIT 1',
+            [targetEmail]
+        );
+        if (!custUser) return;
+
+        const pointsEarned = Math.floor(amount / 1000) * 10;
+        if (pointsEarned > 0) {
+            await pool.query('UPDATE customer_users SET loyalty_points = COALESCE(loyalty_points, 0) + ? WHERE id = ?', [pointsEarned, custUser.id]);
+            await pool.query(
+                `INSERT INTO customer_loyalty_points (customer_id, points, transaction_type, description) VALUES (?, ?, 'Earned', ?)`,
+                [custUser.id, pointsEarned, `Earned ${pointsEarned} pts from ₹${amount.toLocaleString('en-IN')} payment on ${booking.title || 'Booking #' + booking.id}`]
+            );
+        }
+
+        // Check first-booking referral bonus (500 pts each)
+        const [refRows] = await pool.query(
+            `SELECT id, customer_id FROM customer_referrals WHERE LOWER(referred_email) = LOWER(?) AND status != 'Rewarded' LIMIT 1`,
+            [custUser.email]
+        );
+        const referrerId = refRows[0]?.customer_id || custUser.referred_by_customer_id;
+        if (referrerId && referrerId !== custUser.id) {
+            const [alreadyRewarded] = await pool.query(
+                `SELECT id FROM customer_loyalty_points WHERE customer_id = ? AND transaction_type = 'Referral Bonus' LIMIT 1`,
+                [custUser.id]
+            );
+            if (alreadyRewarded.length === 0) {
+                const BONUS = 500;
+                await pool.query('UPDATE customer_users SET loyalty_points = COALESCE(loyalty_points, 0) + ? WHERE id = ?', [BONUS, referrerId]);
+                await pool.query('UPDATE customer_users SET loyalty_points = COALESCE(loyalty_points, 0) + ? WHERE id = ?', [BONUS, custUser.id]);
+                await pool.query(
+                    `INSERT INTO customer_loyalty_points (customer_id, points, transaction_type, description) VALUES (?, ?, 'Referral Bonus', ?)`,
+                    [referrerId, BONUS, `500 bonus points: ${custUser.name || custUser.email} completed their first trip payment!`]
+                );
+                await pool.query(
+                    `INSERT INTO customer_loyalty_points (customer_id, points, transaction_type, description) VALUES (?, ?, 'Referral Bonus', ?)`,
+                    [custUser.id, BONUS, `Welcome referral bonus: 500 points unlocked on your first booking!`]
+                );
+                if (refRows[0]) {
+                    await pool.query(`UPDATE customer_referrals SET status = 'Rewarded' WHERE id = ?`, [refRows[0].id]);
+                } else {
+                    await pool.query(`INSERT INTO customer_referrals (customer_id, referral_code, referred_email, status) VALUES (?, 'DIRECT', ?, 'Rewarded')`, [referrerId, custUser.email]);
+                }
+                await pool.query(
+                    `INSERT INTO customer_notifications (customer_id, type, title, message, link, is_read) VALUES (?, 'loyalty_bonus', ?, ?, '/my-account?tab=membership', 0)`,
+                    [referrerId, '🎁 +500 Referral Bonus Points!', `Your friend ${custUser.name || custUser.email} just booked their first trip! You earned 500 loyalty points.`]
+                ).catch(() => {});
+            }
+        }
+    } catch (err) {
+        console.warn('[Loyalty Award] Non-fatal error:', err.message);
+    }
+}
+
+// Get customer bookings (matches bookings by email or linked CRM customer email)
 app.get('/api/customer/bookings', customerAuthMiddleware, async (req, res) => {
     try {
         const [rows] = await pool.query(`
-            SELECT id, title AS package_name, title AS destination, booking_date AS travel_date,
-                   end_date, total_price, payment_status, status, pax_count, pax_adult, pax_child, created_at
-            FROM bookings
-            WHERE LOWER(customer_email) = ?
-            ORDER BY created_at DESC
+            SELECT b.id, b.package_id,
+                   COALESCE(NULLIF(b.title, ''), p.title) AS package_name,
+                   COALESCE(NULLIF(p.location, ''), b.title) AS destination,
+                   b.booking_date AS travel_date, b.end_date,
+                   b.total_price, b.original_price, b.applied_coupon_code, b.coupon_discount_amount,
+                   b.loyalty_points_redeemed, b.loyalty_discount_amount,
+                   b.payment_status, b.status, b.pax_count, b.pax_adult, b.pax_child, b.pax_infant,
+                   b.duration_days, b.whatsapp_group_url, b.created_at,
+                   p.image AS image, p.days AS package_days
+            FROM bookings b
+            LEFT JOIN packages p ON p.id = b.package_id
+            WHERE ${BOOKING_OWNERSHIP_SQL}
+            ORDER BY b.created_at DESC
             LIMIT 50
-        `, [req.customer.email]);
+        `, [req.customer.email, req.customer.email]);
         return res.json(rows);
     } catch (err) {
         console.warn('[Customer Auth] Bookings query warning:', err.message);
@@ -3548,10 +3963,20 @@ app.get('/api/customer/bookings', customerAuthMiddleware, async (req, res) => {
 // Get specific booking details
 app.get('/api/customer/bookings/:id', customerAuthMiddleware, async (req, res) => {
     try {
-        const [bookingRows] = await pool.query(
-            'SELECT * FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, req.customer.email]
-        );
+        const [bookingRows] = await pool.query(`
+            SELECT b.*,
+                   COALESCE(NULLIF(b.title, ''), p.title) AS package_name,
+                   COALESCE(NULLIF(p.location, ''), b.title) AS destination,
+                   b.booking_date AS travel_date,
+                   p.image AS image,
+                   COALESCE(p.overview, p.description) AS overview,
+                   p.included AS package_included,
+                   p.not_included AS package_not_included,
+                   p.addons AS package_addons
+            FROM bookings b
+            LEFT JOIN packages p ON p.id = b.package_id
+            WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}
+        `, [req.params.id, req.customer.email, req.customer.email]);
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
         const booking = bookingRows[0];
 
@@ -3565,9 +3990,20 @@ app.get('/api/customer/bookings/:id', customerAuthMiddleware, async (req, res) =
             WHERE sb.booking_id = ?
         `, [booking.id]);
 
+        // Fetch any customer requests for this booking
+        const [cancellations] = await pool.query(
+            `SELECT id, reason, status, admin_note, created_at, resolved_at FROM customer_cancellation_requests WHERE booking_id = ? AND customer_id = ? ORDER BY created_at DESC`,
+            [booking.id, req.customer.id]
+        );
+        const [reschedules] = await pool.query(
+            `SELECT id, requested_date, reason, status, admin_note, created_at, resolved_at FROM customer_reschedule_requests WHERE booking_id = ? AND customer_id = ? ORDER BY created_at DESC`,
+            [booking.id, req.customer.id]
+        );
+
         return res.json({
             booking,
-            suppliers
+            suppliers,
+            requests: { cancellations, reschedules }
         });
     } catch (err) {
         console.error('[Customer Booking Detail] Get error:', err.message);
@@ -3579,8 +4015,8 @@ app.get('/api/customer/bookings/:id', customerAuthMiddleware, async (req, res) =
 app.get('/api/customer/bookings/:id/transactions', customerAuthMiddleware, async (req, res) => {
     try {
         const [bookingRows] = await pool.query(
-            'SELECT 1 FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, req.customer.email]
+            `SELECT 1 FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -3599,8 +4035,8 @@ app.get('/api/customer/bookings/:id/transactions', customerAuthMiddleware, async
 app.get('/api/customer/bookings/:id/itinerary', customerAuthMiddleware, async (req, res) => {
     try {
         const [bookingRows] = await pool.query(
-            'SELECT 1 FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, req.customer.email]
+            `SELECT b.id, b.package_id FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -3620,6 +4056,43 @@ app.get('/api/customer/bookings/:id/itinerary', customerAuthMiddleware, async (r
                     item.route_polyline = JSON.parse(item.route_polyline);
                 } catch {
                     // keep as raw string
+                }
+            }
+        }
+
+        // Fall back to linked package's itinerary when custom booking_itineraries rows aren't created yet
+        if (itineraries.length === 0 && bookingRows[0].package_id) {
+            const [pkgRows] = await pool.query(
+                'SELECT itinerary, builder_data, days FROM packages WHERE id = ? LIMIT 1',
+                [bookingRows[0].package_id]
+            );
+            if (pkgRows.length > 0) {
+                const pkg = pkgRows[0];
+                let rawItin = [];
+                try { rawItin = typeof pkg.itinerary === 'string' ? JSON.parse(pkg.itinerary || '[]') : (pkg.itinerary || []); } catch {}
+                if (Array.isArray(rawItin) && rawItin.length > 0) {
+                    return res.json(rawItin.map((d, idx) => ({
+                        id: `pkg-day-${d.day || idx + 1}`,
+                        day_number: d.day || idx + 1,
+                        title: d.title || `Day ${d.day || idx + 1}`,
+                        description: d.desc || d.description || '',
+                        markers: [],
+                        route_polyline: null,
+                        from_package: true
+                    })));
+                }
+                let builder = null;
+                try { builder = typeof pkg.builder_data === 'string' ? JSON.parse(pkg.builder_data || 'null') : pkg.builder_data; } catch {}
+                if (builder?.days && Array.isArray(builder.days) && builder.days.length > 0) {
+                    return res.json(builder.days.map((d, idx) => ({
+                        id: `pkg-bday-${d.day || idx + 1}`,
+                        day_number: d.day || idx + 1,
+                        title: d.title || `Day ${d.day || idx + 1}`,
+                        description: d.description || (Array.isArray(d.activities) ? d.activities.map(a => typeof a === 'string' ? a : (a.name || a.title || '')).filter(Boolean).join('\n') : ''),
+                        markers: [],
+                        route_polyline: null,
+                        from_package: true
+                    })));
                 }
             }
         }
@@ -3654,8 +4127,8 @@ app.get('/api/customer/bookings/:id/invoice/print', async (req, res) => {
 
     try {
         const [bookingRows] = await pool.query(
-            'SELECT * FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, cust.email]
+            `SELECT * FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, cust.email, cust.email]
         );
         if (bookingRows.length === 0) return res.status(404).send('<h1>Booking not found.</h1>');
         const booking = bookingRows[0];
@@ -3835,8 +4308,8 @@ app.get('/api/customer/bookings/:id/receipt/print', async (req, res) => {
 
     try {
         const [bookingRows] = await pool.query(
-            'SELECT * FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, cust.email]
+            `SELECT * FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, cust.email, cust.email]
         );
         if (bookingRows.length === 0) return res.status(404).send('<h1>Booking not found.</h1>');
         const booking = bookingRows[0];
@@ -3930,8 +4403,8 @@ app.get('/api/customer/bookings/:id/visa-letter/print', async (req, res) => {
 
     try {
         const [bookingRows] = await pool.query(
-            'SELECT * FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, cust.email]
+            `SELECT * FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, cust.email, cust.email]
         );
         if (bookingRows.length === 0) return res.status(404).send('<h1>Booking not found.</h1>');
         const booking = bookingRows[0];
@@ -3981,8 +4454,8 @@ app.get('/api/customer/bookings/:id/visa-letter/print', async (req, res) => {
                     <div class="recipient">
                         To,<br>
                         The Visa Officer / Consulate General<br>
-                        Embassy of Switzerland<br>
-                        New Delhi, India
+                        Embassy / Consulate of ${booking.destination || booking.package_name || booking.title || 'Destination Country'}<br>
+                        New Delhi / Mumbai, India
                     </div>
 
                     <div class="subject">Subject: Travel Confirmation for Visa Application - ${booking.customer_name}</div>
@@ -4049,8 +4522,8 @@ app.get('/api/customer/visa-status', customerAuthMiddleware, async (req, res) =>
 
     try {
         const [bookingRows] = await pool.query(
-            'SELECT destination, title FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [bookingId, req.customer.email]
+            `SELECT COALESCE(p.location, b.title) AS destination, b.title FROM bookings b LEFT JOIN packages p ON p.id = b.package_id WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [bookingId, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
         const booking = bookingRows[0];
@@ -4096,21 +4569,21 @@ app.get('/api/customer/visa-status', customerAuthMiddleware, async (req, res) =>
 });
 
 // ── CUSTOMER PORTAL VISA DOCUMENT UPLOAD ──
-app.post('/api/customer/visa-documents', customerAuthMiddleware, upload.single('file'), async (req, res) => {
+app.post('/api/customer/visa-documents', customerAuthMiddleware, customerDocUpload.single('file'), async (req, res) => {
     const { visaApplicationId, documentName } = req.body || {};
     if (!visaApplicationId || !documentName) {
         return res.status(400).json({ error: 'visaApplicationId and documentName are required.' });
     }
-    if (!req.file) return res.status(400).json({ error: 'No document file uploaded.' });
+    if (!req.file) return res.status(400).json({ error: 'No document file uploaded (allowed: PDF, JPG, PNG, WEBP).' });
 
     try {
         const [appRows] = await pool.query(
-            'SELECT va.id FROM visa_applications va JOIN bookings b ON va.booking_id = b.id WHERE va.id = ? AND LOWER(b.customer_email) = ?',
-            [visaApplicationId, req.customer.email]
+            `SELECT va.id FROM visa_applications va JOIN bookings b ON va.booking_id = b.id WHERE va.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [visaApplicationId, req.customer.email, req.customer.email]
         );
         if (appRows.length === 0) return res.status(403).json({ error: 'Access denied or invalid visa application.' });
 
-        const fileUrl = `/uploads/${req.file.filename}`;
+        const fileUrl = `/uploads/customer-docs/${req.file.filename}`;
         await saveUploadedFileToDb(req.file);
 
         await pool.query(`
@@ -4141,8 +4614,8 @@ app.get('/api/customer/driver-location', customerAuthMiddleware, async (req, res
 
     try {
         const [bookingRows] = await pool.query(
-            'SELECT 1 FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [bookingId, req.customer.email]
+            `SELECT b.id, b.booking_date FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [bookingId, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -4152,10 +4625,20 @@ app.get('/api/customer/driver-location', customerAuthMiddleware, async (req, res
         );
 
         if (allocations.length === 0) {
-            return res.json({ activeAllocation: null });
+            return res.json({ activeAllocation: null, allocations: [] });
         }
 
-        const activeAlloc = allocations[0];
+        let currentTripDay = 1;
+        if (bookingRows[0].booking_date) {
+            const start = new Date(bookingRows[0].booking_date);
+            const diffDays = Math.floor((Date.now() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+            if (diffDays > 1) currentTripDay = diffDays;
+        }
+
+        const activeAlloc =
+            allocations.find(a => Number(a.day_number) === currentTripDay) ||
+            allocations.find(a => Number(a.live_tracking_enabled) === 1) ||
+            allocations[0];
         
         const [coords] = await pool.query(
             'SELECT latitude, longitude, updated_at FROM driver_live_locations WHERE allocation_id = ?',
@@ -4165,6 +4648,7 @@ app.get('/api/customer/driver-location', customerAuthMiddleware, async (req, res
         const location = coords[0] || null;
 
         return res.json({
+            allocations,
             activeAllocation: {
                 id: activeAlloc.id,
                 day_number: activeAlloc.day_number,
@@ -4220,8 +4704,8 @@ app.post('/api/customer/bookings/:id/pay', customerAuthMiddleware, upload.single
     }
     try {
         const [bookingRows] = await pool.query(
-            'SELECT package_name FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, req.customer.email]
+            `SELECT b.title FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -4239,7 +4723,7 @@ app.post('/api/customer/bookings/:id/pay', customerAuthMiddleware, upload.single
         await pool.query(`
             INSERT INTO audit_logs (action, module, details, severity, performed_by, timestamp)
             VALUES ('Submit Payment Receipt', 'Bookings', ?, 'Info', ?, DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s'))
-        `, [`Submitted UTR ${reference} for booking ${req.params.id} (${bookingRows[0].package_name})`, req.customer.email]);
+        `, [`Submitted UTR ${reference} for booking ${req.params.id} (${bookingRows[0].title || 'Trip'})`, req.customer.email]);
 
         return res.json({ message: 'Payment receipt submitted successfully! Staff will verify it shortly.' });
     } catch (err) {
@@ -4254,8 +4738,8 @@ app.post('/api/customer/bookings/:id/apply-coupon', customerAuthMiddleware, asyn
     if (!couponCode) return res.status(400).json({ error: 'Coupon code is required.' });
     try {
         const [bookingRows] = await pool.query(
-            'SELECT * FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, req.customer.email]
+            `SELECT * FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
         const booking = bookingRows[0];
@@ -4313,8 +4797,8 @@ app.post('/api/customer/bookings/:id/apply-coupon', customerAuthMiddleware, asyn
 app.get('/api/customer/bookings/:bookingId/packing-checklist', customerAuthMiddleware, async (req, res) => {
     try {
         const [bookingRows] = await pool.query(
-            'SELECT 1 FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.bookingId, req.customer.email]
+            `SELECT 1 FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.bookingId, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -4350,8 +4834,8 @@ app.post('/api/customer/bookings/:bookingId/packing-checklist', customerAuthMidd
     }
     try {
         const [bookingRows] = await pool.query(
-            'SELECT 1 FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.bookingId, req.customer.email]
+            `SELECT 1 FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.bookingId, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -4388,8 +4872,8 @@ app.post('/api/customer/bookings/:bookingId/packing-checklist', customerAuthMidd
 app.get('/api/customer/bookings/:bookingId/purchased-addons', customerAuthMiddleware, async (req, res) => {
     try {
         const [bookingRows] = await pool.query(
-            'SELECT 1 FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.bookingId, req.customer.email]
+            `SELECT 1 FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.bookingId, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -4414,8 +4898,8 @@ app.post('/api/customer/bookings/:bookingId/addons', customerAuthMiddleware, asy
 
     try {
         const [bookingRows] = await pool.query(
-            'SELECT title, total_price, customer_email FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.bookingId, req.customer.email]
+            `SELECT title, total_price, customer_email FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.bookingId, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
         const booking = bookingRows[0];
@@ -4487,6 +4971,105 @@ app.post('/api/customer/bookings/:bookingId/addons', customerAuthMiddleware, asy
     }
 });
 
+// Redeem loyalty points on a booking (1 point = Rs 10 discount)
+app.post('/api/customer/bookings/:id/redeem-points', customerAuthMiddleware, async (req, res) => {
+    const requestedPoints = Math.floor(Number(req.body?.points || 0));
+    if (!requestedPoints || requestedPoints <= 0) {
+        return res.status(400).json({ error: 'Please enter a valid positive number of points to redeem.' });
+    }
+    let conn;
+    try {
+        conn = await pool.getConnection();
+        await conn.beginTransaction();
+
+        const [bookingRows] = await conn.query(
+            `SELECT b.* FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL} FOR UPDATE`,
+            [req.params.id, req.customer.email, req.customer.email]
+        );
+        if (bookingRows.length === 0) {
+            await conn.rollback();
+            return res.status(404).json({ error: 'Booking not found.' });
+        }
+        const booking = bookingRows[0];
+
+        const [custRows] = await conn.query(
+            'SELECT id, loyalty_points FROM customer_users WHERE id = ? FOR UPDATE',
+            [req.customer.id]
+        );
+        if (custRows.length === 0) {
+            await conn.rollback();
+            return res.status(404).json({ error: 'Customer account not found.' });
+        }
+        const availablePoints = Number(custRows[0].loyalty_points || 0);
+        if (requestedPoints > availablePoints) {
+            await conn.rollback();
+            return res.status(400).json({ error: `You only have ${availablePoints} loyalty points available.` });
+        }
+
+        const [verifiedTxs] = await conn.query(
+            "SELECT amount, type FROM booking_transactions WHERE booking_id = ? AND status = 'Verified'",
+            [req.params.id]
+        );
+        const netPaid = verifiedTxs.reduce((sum, t) => sum + (t.type === 'Payment' ? Number(t.amount) : t.type === 'Refund' ? -Number(t.amount) : 0), 0);
+        const currentTotal = Number(booking.total_price || 0);
+        const balanceDue = Math.max(0, currentTotal - netPaid);
+        if (balanceDue <= 0) {
+            await conn.rollback();
+            return res.status(400).json({ error: 'This booking has no remaining balance due.' });
+        }
+
+        const maxRedeemablePoints = Math.floor(balanceDue / 10);
+        const pointsToRedeem = Math.min(requestedPoints, maxRedeemablePoints);
+        if (pointsToRedeem <= 0) {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Remaining balance is below ₹10 (minimum 1 point).' });
+        }
+
+        const discountRupees = pointsToRedeem * 10;
+        const originalPrice = Number(booking.original_price || currentTotal);
+        const newTotalPrice = Math.max(0, currentTotal - discountRupees);
+
+        await conn.query(
+            'UPDATE customer_users SET loyalty_points = loyalty_points - ? WHERE id = ?',
+            [pointsToRedeem, req.customer.id]
+        );
+        await conn.query(
+            `INSERT INTO customer_loyalty_points (customer_id, points, transaction_type, description) VALUES (?, ?, 'Redeemed', ?)`,
+            [req.customer.id, -pointsToRedeem, `Redeemed ${pointsToRedeem} pts (₹${discountRupees.toLocaleString('en-IN')} off) on Booking #${req.params.id}`]
+        );
+
+        let newPaymentStatus = booking.payment_status;
+        if (newTotalPrice <= netPaid) newPaymentStatus = 'paid';
+
+        await conn.query(
+            `UPDATE bookings
+             SET original_price = ?,
+                 total_price = ?,
+                 loyalty_points_redeemed = COALESCE(loyalty_points_redeemed, 0) + ?,
+                 loyalty_discount_amount = COALESCE(loyalty_discount_amount, 0) + ?,
+                 payment_status = ?
+             WHERE id = ?`,
+            [originalPrice, newTotalPrice, pointsToRedeem, discountRupees, newPaymentStatus, req.params.id]
+        );
+
+        await conn.commit();
+        return res.json({
+            success: true,
+            message: `Redeemed ${pointsToRedeem} points for ₹${discountRupees.toLocaleString('en-IN')} instant discount!`,
+            pointsRedeemed: pointsToRedeem,
+            discountRupees,
+            newTotalPrice,
+            remainingPoints: availablePoints - pointsToRedeem
+        });
+    } catch (err) {
+        if (conn) await conn.rollback().catch(() => {});
+        console.error('[Customer Redeem Points] Error:', err.message);
+        return res.status(500).json({ error: 'Failed to redeem loyalty points.' });
+    } finally {
+        if (conn) conn.release();
+    }
+});
+
 // Cancellation Request
 app.post('/api/customer/bookings/:id/cancel', customerAuthMiddleware, async (req, res) => {
     const { reason } = req.body || {};
@@ -4494,8 +5077,8 @@ app.post('/api/customer/bookings/:id/cancel', customerAuthMiddleware, async (req
     const id = crypto.randomBytes(16).toString('hex');
     try {
         const [bookingRows] = await pool.query(
-            'SELECT 1 FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, req.customer.email]
+            `SELECT 1 FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -4520,8 +5103,8 @@ app.post('/api/customer/bookings/:id/reschedule', customerAuthMiddleware, async 
     const id = crypto.randomBytes(16).toString('hex');
     try {
         const [bookingRows] = await pool.query(
-            'SELECT 1 FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [req.params.id, req.customer.email]
+            `SELECT 1 FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [req.params.id, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -4534,6 +5117,111 @@ app.post('/api/customer/bookings/:id/reschedule', customerAuthMiddleware, async 
     } catch (err) {
         console.error('[Customer Booking Reschedule] Post error:', err.message);
         return res.status(500).json({ error: 'Failed to submit reschedule request.' });
+    }
+});
+
+// Get customer's cancellation & reschedule requests
+app.get('/api/customer/requests', customerAuthMiddleware, async (req, res) => {
+    try {
+        const [cancellations] = await pool.query(`
+            SELECT c.*, b.title AS booking_title, b.booking_date AS current_travel_date
+            FROM customer_cancellation_requests c
+            LEFT JOIN bookings b ON b.id = c.booking_id
+            WHERE c.customer_id = ?
+            ORDER BY c.created_at DESC
+        `, [req.customer.id]);
+
+        const [reschedules] = await pool.query(`
+            SELECT r.*, b.title AS booking_title, b.booking_date AS current_travel_date
+            FROM customer_reschedule_requests r
+            LEFT JOIN bookings b ON b.id = r.booking_id
+            WHERE r.customer_id = ?
+            ORDER BY r.created_at DESC
+        `, [req.customer.id]);
+
+        return res.json({ cancellations, reschedules });
+    } catch (err) {
+        console.error('[Customer Requests] Get error:', err.message);
+        return res.status(500).json({ error: 'Failed to fetch requests.' });
+    }
+});
+
+// Admin: Get all customer cancellation & reschedule requests (for Inbox & Approvals Hub)
+app.get('/api/admin/customer-requests', authMiddleware, async (req, res) => {
+    try {
+        const [cancellations] = await pool.query(`
+            SELECT c.*, b.title AS booking_title, b.booking_date, b.total_price,
+                   b.customer_name, b.customer_email, b.customer_phone, 'cancellation' AS request_kind
+            FROM customer_cancellation_requests c
+            LEFT JOIN bookings b ON b.id = c.booking_id
+            ORDER BY c.created_at DESC
+            LIMIT 100
+        `);
+        const [reschedules] = await pool.query(`
+            SELECT r.*, b.title AS booking_title, b.booking_date, b.total_price,
+                   b.customer_name, b.customer_email, b.customer_phone, 'reschedule' AS request_kind
+            FROM customer_reschedule_requests r
+            LEFT JOIN bookings b ON b.id = r.booking_id
+            ORDER BY r.created_at DESC
+            LIMIT 100
+        `);
+        return res.json({ cancellations, reschedules });
+    } catch (err) {
+        console.error('[Admin Customer Requests] Get error:', err.message);
+        return res.status(500).json({ error: 'Failed to fetch customer requests.' });
+    }
+});
+
+// Admin: Approve or reject customer cancellation / reschedule request
+app.post('/api/admin/customer-requests/:kind/:id/resolve', authMiddleware, async (req, res) => {
+    const { kind, id } = req.params;
+    const { action, adminNote } = req.body || {};
+    if (!['cancellation', 'reschedule'].includes(kind)) {
+        return res.status(400).json({ error: 'Invalid request kind.' });
+    }
+    if (!['approve', 'reject'].includes(action)) {
+        return res.status(400).json({ error: 'Action must be approve or reject.' });
+    }
+
+    const table = kind === 'cancellation' ? 'customer_cancellation_requests' : 'customer_reschedule_requests';
+    const nextStatus = action === 'approve' ? 'Approved' : 'Rejected';
+    const staffEmail = req.user?.email || 'Admin';
+
+    try {
+        const [[reqRow]] = await pool.query(`SELECT * FROM \`${table}\` WHERE id = ?`, [id]);
+        if (!reqRow) return res.status(404).json({ error: 'Request not found.' });
+
+        await pool.query(
+            `UPDATE \`${table}\` SET status = ?, admin_note = ?, resolved_by = ?, resolved_at = NOW() WHERE id = ?`,
+            [nextStatus, adminNote || null, staffEmail, id]
+        );
+
+        if (action === 'approve') {
+            if (kind === 'cancellation') {
+                await pool.query(`UPDATE bookings SET status = 'cancelled' WHERE id = ?`, [reqRow.booking_id]);
+            } else if (kind === 'reschedule' && reqRow.requested_date) {
+                await pool.query(`UPDATE bookings SET booking_date = ? WHERE id = ?`, [reqRow.requested_date, reqRow.booking_id]);
+            }
+        }
+
+        // Notify the customer
+        const title = kind === 'cancellation'
+            ? `Cancellation Request ${nextStatus}`
+            : `Date Change Request ${nextStatus}`;
+        const msg = kind === 'cancellation'
+            ? `Your cancellation request for booking #${reqRow.booking_id} was ${nextStatus.toLowerCase()}.${adminNote ? ' Note: ' + adminNote : ''}`
+            : `Your reschedule request for booking #${reqRow.booking_id} was ${nextStatus.toLowerCase()}.${adminNote ? ' Note: ' + adminNote : ''}`;
+
+        await pool.query(
+            `INSERT INTO customer_notifications (customer_id, type, title, message, link, is_read) VALUES (?, ?, ?, ?, ?, 0)`,
+            [reqRow.customer_id, `${kind}_${nextStatus.toLowerCase()}`, title, msg, `/my-account/booking/${reqRow.booking_id}`]
+        ).catch(() => {});
+
+        await auditLog('CustomerRequestResolve', 'Bookings', `${kind} request ${id} ${nextStatus} for booking ${reqRow.booking_id}`, staffEmail);
+        return res.json({ success: true, status: nextStatus });
+    } catch (err) {
+        console.error('[Admin Customer Requests] Resolve error:', err.message);
+        return res.status(500).json({ error: 'Failed to resolve customer request.' });
     }
 });
 
@@ -4577,6 +5265,20 @@ app.post('/api/customer/wishlist/toggle', customerAuthMiddleware, async (req, re
     } catch (err) {
         console.error('[Customer Wishlist] Toggle error:', err.message);
         return res.status(500).json({ error: 'Failed to toggle wishlist.' });
+    }
+});
+
+// Delete wishlist item explicitly
+app.delete('/api/customer/wishlist/:packageId', customerAuthMiddleware, async (req, res) => {
+    try {
+        await pool.query(
+            'DELETE FROM customer_wishlists WHERE customer_id = ? AND package_id = ?',
+            [req.customer.id, req.params.packageId]
+        );
+        return res.json({ added: false, message: 'Removed from wishlist' });
+    } catch (err) {
+        console.error('[Customer Wishlist] Delete error:', err.message);
+        return res.status(500).json({ error: 'Failed to remove from wishlist.' });
     }
 });
 
@@ -4650,13 +5352,13 @@ app.get('/api/customer/co-travelers', customerAuthMiddleware, async (req, res) =
 
 // Add co-traveler
 app.post('/api/customer/co-travelers', customerAuthMiddleware, async (req, res) => {
-    const { name, relation, phone, passport_no, dob } = req.body || {};
+    const { name, relation, phone, passport_no, dob, passport_expiry, nationality, gender, meal_preference, emergency_contact } = req.body || {};
     if (!name) return res.status(400).json({ error: 'Name is required.' });
     try {
         await pool.query(`
-            INSERT INTO customer_co_travelers (customer_id, name, relation, phone, passport_no, dob)
-            VALUES (?, ?, ?, ?, ?, ?)
-        `, [req.customer.id, name, relation || null, phone || null, passport_no || null, dob || null]);
+            INSERT INTO customer_co_travelers (customer_id, name, relation, phone, passport_no, dob, passport_expiry, nationality, gender, meal_preference, emergency_contact)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [req.customer.id, name, relation || null, phone || null, passport_no || null, dob || null, passport_expiry || null, nationality || null, gender || null, meal_preference || null, emergency_contact || null]);
         return res.json({ message: 'Co-traveler added successfully!' });
     } catch (err) {
         console.error('[Customer Co-Travelers] Create error:', err.message);
@@ -4680,14 +5382,15 @@ app.delete('/api/customer/co-travelers/:id', customerAuthMiddleware, async (req,
 // Update co-traveler
 app.put('/api/customer/co-travelers/:id', customerAuthMiddleware, async (req, res) => {
     const { id } = req.params;
-    const { name, relation, phone, passport_no, dob } = req.body || {};
+    const { name, relation, phone, passport_no, dob, passport_expiry, nationality, gender, meal_preference, emergency_contact } = req.body || {};
     if (!name) return res.status(400).json({ error: 'Name is required.' });
     try {
         const [result] = await pool.query(`
             UPDATE customer_co_travelers 
-            SET name = ?, relation = ?, phone = ?, passport_no = ?, dob = ?
+            SET name = ?, relation = ?, phone = ?, passport_no = ?, dob = ?,
+                passport_expiry = ?, nationality = ?, gender = ?, meal_preference = ?, emergency_contact = ?
             WHERE id = ? AND customer_id = ?
-        `, [name, relation || null, phone || null, passport_no || null, dob || null, id, req.customer.id]);
+        `, [name, relation || null, phone || null, passport_no || null, dob || null, passport_expiry || null, nationality || null, gender || null, meal_preference || null, emergency_contact || null, id, req.customer.id]);
         
         if (result.affectedRows === 0) {
             return res.status(404).json({ error: 'Co-traveler not found or unauthorized.' });
@@ -4713,34 +5416,85 @@ app.get('/api/customer/documents', customerAuthMiddleware, async (req, res) => {
     }
 });
 
-// Add document
-app.post('/api/customer/documents', customerAuthMiddleware, upload.single('file'), async (req, res) => {
-    const { docType } = req.body || {};
-    if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
-    const id = crypto.randomBytes(16).toString('hex');
-    const fileUrl = `/uploads/${req.file.filename}`;
-    try {
-        await saveUploadedFileToDb(req.file);
+// Add document (accepts 'file' or 'document' field, PDF or image, stored privately in customer-docs)
+app.post(
+    '/api/customer/documents',
+    customerAuthMiddleware,
+    customerDocUpload.fields([{ name: 'file', maxCount: 1 }, { name: 'document', maxCount: 1 }]),
+    async (req, res) => {
+        const uploadedFile = req.files?.file?.[0] || req.files?.document?.[0] || req.file;
+        const resolvedDocType = req.body?.docType || req.body?.doc_type || 'Other';
+        if (!uploadedFile) {
+            return res.status(400).json({ error: 'No file uploaded or unsupported file format (PDF, JPG, PNG, WEBP allowed).' });
+        }
+        const id = crypto.randomBytes(16).toString('hex');
+        const fileUrl = `/uploads/customer-docs/${uploadedFile.filename}`;
+        try {
+            await saveUploadedFileToDb(uploadedFile);
 
-        await pool.query(`
-            INSERT INTO customer_documents (id, customer_id, doc_type, filename, file_url)
-            VALUES (?, ?, ?, ?, ?)
-        `, [id, req.customer.id, docType || 'Other', req.file.originalname, fileUrl]);
-        
-        return res.json({ message: 'Document uploaded successfully!', document: { id, doc_type: docType, filename: req.file.originalname, file_url: fileUrl } });
+            await pool.query(`
+                INSERT INTO customer_documents (id, customer_id, doc_type, filename, file_url)
+                VALUES (?, ?, ?, ?, ?)
+            `, [id, req.customer.id, resolvedDocType, uploadedFile.originalname, fileUrl]);
+            
+            return res.json({
+                message: 'Document uploaded successfully!',
+                document: { id, doc_type: resolvedDocType, filename: uploadedFile.originalname, file_url: fileUrl }
+            });
+        } catch (err) {
+            console.error('[Customer Documents] Upload error:', err.message);
+            return res.status(500).json({ error: 'Failed to upload document.' });
+        }
+    }
+);
+
+// Authenticated stream/preview endpoint for private Vault documents (supports legacy & private files)
+app.get('/api/customer/documents/:id/file', customerAuthMiddleware, async (req, res) => {
+    try {
+        const [rows] = await pool.query(
+            'SELECT * FROM customer_documents WHERE id = ? AND customer_id = ? LIMIT 1',
+            [req.params.id, req.customer.id]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Document not found.' });
+        const doc = rows[0];
+        const diskFilename = path.basename(doc.file_url || '');
+        const privatePath = path.join(customerDocsDir, diskFilename);
+        const legacyPath = path.join(uploadsDir, diskFilename);
+
+        if (fs.existsSync(privatePath)) return res.sendFile(privatePath);
+        if (fs.existsSync(legacyPath)) return res.sendFile(legacyPath);
+
+        const [dbFiles] = await pool.query(
+            'SELECT mime_type, data FROM uploaded_files WHERE filename = ? LIMIT 1',
+            [diskFilename]
+        );
+        if (dbFiles.length > 0 && dbFiles[0].data) {
+            res.setHeader('Content-Type', dbFiles[0].mime_type || 'application/octet-stream');
+            return res.send(dbFiles[0].data);
+        }
+        return res.status(404).json({ error: 'File content missing.' });
     } catch (err) {
-        console.error('[Customer Documents] Upload error:', err.message);
-        return res.status(500).json({ error: 'Failed to upload document.' });
+        console.error('[Customer Document Stream] Error:', err.message);
+        return res.status(500).json({ error: 'Failed to read document.' });
     }
 });
 
 // Delete document
 app.delete('/api/customer/documents/:id', customerAuthMiddleware, async (req, res) => {
     try {
+        const [rows] = await pool.query(
+            'SELECT file_url FROM customer_documents WHERE id = ? AND customer_id = ? LIMIT 1',
+            [req.params.id, req.customer.id]
+        );
         await pool.query(
             'DELETE FROM customer_documents WHERE id = ? AND customer_id = ?',
             [req.params.id, req.customer.id]
         );
+        if (rows.length > 0 && rows[0].file_url) {
+            const diskFilename = path.basename(rows[0].file_url);
+            const privatePath = path.join(customerDocsDir, diskFilename);
+            if (fs.existsSync(privatePath)) fs.unlink(privatePath, () => {});
+        }
         return res.json({ message: 'Document deleted successfully.' });
     } catch (err) {
         console.error('[Customer Documents] Delete error:', err.message);
@@ -4771,6 +5525,7 @@ app.get('/api/customer/loyalty', customerAuthMiddleware, async (req, res) => {
             points: customerRows[0].loyalty_points || 0,
             referral_code: customerRows[0].referral_code,
             history,
+            logs: history,
             referrals
         });
     } catch (err) {
@@ -4779,23 +5534,75 @@ app.get('/api/customer/loyalty', customerAuthMiddleware, async (req, res) => {
     }
 });
 
-// Add Referral invite
-app.post('/api/customer/referral', customerAuthMiddleware, async (req, res) => {
+// Add Referral invite (supports both /referral and /referral/invite and sends invitation email)
+async function handleReferralInvite(req, res) {
     const { email } = req.body || {};
-    if (!email) return res.status(400).json({ error: 'Email is required.' });
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+        return res.status(400).json({ error: 'A valid friend email address is required.' });
+    }
+    const targetEmail = email.trim().toLowerCase();
+    if (targetEmail === (req.customer.email || '').toLowerCase()) {
+        return res.status(400).json({ error: 'You cannot refer your own email address.' });
+    }
     try {
-        const [customerRows] = await pool.query('SELECT referral_code FROM customer_users WHERE id = ?', [req.customer.id]);
+        const [customerRows] = await pool.query('SELECT name, referral_code FROM customer_users WHERE id = ?', [req.customer.id]);
+        const senderName = customerRows[0]?.name || req.customer.name || 'Your friend';
         const code = customerRows[0]?.referral_code || 'REF';
-        await pool.query(`
-            INSERT INTO customer_referrals (customer_id, referral_code, referred_email, status)
-            VALUES (?, ?, ?, 'Pending')
-        `, [req.customer.id, code, email.trim().toLowerCase()]);
-        return res.json({ message: `Referral invitation logged for ${email}!` });
+
+        const [dup] = await pool.query(
+            'SELECT id FROM customer_referrals WHERE customer_id = ? AND LOWER(referred_email) = ? LIMIT 1',
+            [req.customer.id, targetEmail]
+        );
+        if (dup.length === 0) {
+            await pool.query(`
+                INSERT INTO customer_referrals (customer_id, referral_code, referred_email, status)
+                VALUES (?, ?, ?, 'Pending')
+            `, [req.customer.id, code, targetEmail]);
+        }
+
+        const origin = req.headers.origin || `${req.protocol}://${req.get('host')}` || 'https://shrawello.com';
+        const inviteUrl = `${origin}/customer/register?ref=${encodeURIComponent(code)}`;
+
+        // Best-effort email delivery (still logs invitation even if SMTP isn't enabled locally)
+        let emailSent = false;
+        try {
+            const bodyHtml = `
+                <p style="font-size:15px;line-height:1.6;color:#334155;">Hi there,</p>
+                <p style="font-size:15px;line-height:1.6;color:#334155;">
+                    <strong>${senderName}</strong> has invited you to join <strong>Shrawello Travel Hub</strong>!
+                </p>
+                <p style="font-size:14px;line-height:1.6;color:#475569;">
+                    Create your free account using referral code <strong style="color:#C9732A;">${code}</strong>. When you book your first trip, you both unlock <strong>500 bonus loyalty points</strong> (worth ₹5,000 in travel credits)!
+                </p>
+                <p style="margin:24px 0;">
+                    <a href="${inviteUrl}" style="display:inline-block;padding:12px 24px;background:#C9732A;color:#ffffff;text-decoration:none;border-radius:10px;font-weight:bold;">
+                        Claim Invite & Sign Up
+                    </a>
+                </p>
+            `;
+            const mailRes = await sendEmail({
+                type: 'general',
+                to: targetEmail,
+                subject: `${senderName} invited you to Shrawello Travel Hub (500 Bonus Points!)`,
+                html: wrapTemplate('You Are Invited to Shrawello Luxury Circle', bodyHtml)
+            });
+            emailSent = Boolean(mailRes?.success);
+        } catch (mailErr) {
+            console.warn('[Customer Referral] Email delivery skipped:', mailErr.message);
+        }
+
+        return res.json({
+            message: emailSent
+                ? `Referral invitation email sent to ${targetEmail}!`
+                : `Referral invite logged for ${targetEmail}! Share your code ${code} directly on WhatsApp as well.`
+        });
     } catch (err) {
         console.error('[Customer Referral] Post error:', err.message);
         return res.status(500).json({ error: 'Failed to log referral.' });
     }
-});
+}
+app.post('/api/customer/referral', customerAuthMiddleware, handleReferralInvite);
+app.post('/api/customer/referral/invite', customerAuthMiddleware, handleReferralInvite);
 
 // Get chat
 app.get('/api/customer/chat', customerAuthMiddleware, async (req, res) => {
@@ -4922,8 +5729,8 @@ Available Membership Plans:
 ${plansContext}
 
 OPERATIONAL GUIDELINES:
-1. Tone: Warm, helpful, professional, and personalized. Address them by name (${req.customer.name}).
-2. Linkage: Refer to packages using standard markdown links: [Package Title](#/packages/id) (using hash routing).
+1. Tone: Warm, helpful, professional, and personalized. Address them by name (${req.customer.name || 'Traveler'}).
+2. Linkage: Refer to packages using standard markdown links: [Package Title](/packages/id) (using clean root-relative routes, not hash links).
 3. Human Handover: If the customer asks for a human agent, or if you cannot answer their query, tell them you are connecting them to a human agent. Do NOT output any tags, just politely let them know they are being connected.
 
 Keep your response friendly, clear, and direct.`;
@@ -5215,7 +6022,7 @@ ${testimonialsContext || '- "Shrawello arranged a dedicated Innova Crysta throug
 === OUTPUT & FORMATTING RULES ===
 - Output ONLY your direct reply to the traveler—no internal reasoning or meta-commentary.
 - Keep responses clean, warm, and clutter-free (concise bullets, short paragraphs, easy to scan on mobile).
-- Format package links cleanly as: [Package Title](#/packages/package_id) using real IDs from the catalog above.
+- Format package links cleanly as: [Package Title](/packages/package_id) using real IDs from the catalog above.
 - Lead Capture: If the traveler shares new contact details (phone/email) not already on file, append: [CREATE_LEAD: {"name":"Full Name", "phone":"Phone/WhatsApp", "email":"Email or N/A", "destination":"Destination", "budget":"Budget or TBD", "preferences":"Travel preferences, dates, number of travelers", "score":"Green"}]
 - Quick Suggestions: ALWAYS append 2 to 4 short contextual next-step buttons at the very end:
   [SUGGESTIONS: ["🗓️ Share My Travel Dates", "✨ See 4-Star Option", "💬 Ask an Expert on WhatsApp"]]
@@ -5372,6 +6179,94 @@ ${testimonialsContext || '- "Shrawello arranged a dedicated Innova Crysta throug
     } catch (err) {
         console.error('[Public Chatbot] Error:', err.message, err.stack);
         return res.status(500).json({ error: err.message, stack: err.stack });
+    }
+});
+
+// ─── Authenticated Staff AI Proxy (OpenRouter / Server Gemini) ───
+app.post('/api/ai/complete', authMiddleware, async (req, res) => {
+    try {
+        const {
+            prompt,
+            systemPrompt = '',
+            model = '',
+            jsonMode = false,
+            temperature,
+            maxTokens,
+            imageBase64 = '',
+            mimeType = 'image/jpeg',
+            timeoutMs,
+        } = req.body || {};
+
+        if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+            return res.status(400).json({ error: 'Prompt is required.' });
+        }
+        if (prompt.length > 150000) {
+            return res.status(400).json({ error: 'Prompt exceeds maximum allowed size.' });
+        }
+
+        const result = await callAiCompletion({
+            prompt: prompt.trim(),
+            systemPrompt: typeof systemPrompt === 'string' ? systemPrompt : '',
+            model: typeof model === 'string' ? model : '',
+            jsonMode: Boolean(jsonMode),
+            temperature: typeof temperature === 'number' ? temperature : undefined,
+            maxTokens: typeof maxTokens === 'number' ? maxTokens : 3500,
+            imageBase64: typeof imageBase64 === 'string' ? imageBase64 : '',
+            mimeType: typeof mimeType === 'string' ? mimeType : 'image/jpeg',
+            timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : 25000,
+        });
+
+        return res.json(result);
+    } catch (err) {
+        console.error('[AI Proxy /api/ai/complete] Error:', err?.message || err);
+        return res.status(503).json({
+            error: err?.message || 'AI service unavailable. Please check OpenRouter / Gemini configuration in Settings.',
+        });
+    }
+});
+
+// ─── Public / Customer Portal AI Packing Checklist Proxy ───
+app.post('/api/public/ai/packing-checklist', async (req, res) => {
+    try {
+        const {
+            destination = 'Destination',
+            days = 5,
+            weather = 'Pleasant',
+            activityLevel = 'Sightseeing',
+            category = 'Holiday',
+            model = '',
+        } = req.body || {};
+
+        const safeDays = Math.min(Math.max(Number(days) || 5, 1), 60);
+        const prompt = `You are an expert travel assistant for SHRAWELLO Travel Hub.
+Generate a detailed packing checklist for a trip to "${String(destination).slice(0, 120)}" for ${safeDays} days.
+The weather will be: ${String(weather).slice(0, 80)}.
+The planned activity level is: ${String(activityLevel).slice(0, 80)}.
+The trip/itinerary category is: ${String(category).slice(0, 80)}.
+
+Return ONLY valid raw JSON (no markdown fences):
+{
+  "reasoning": "A concise 2-sentence explanation tailored to climate and duration.",
+  "items": [
+    {
+      "category": "Clothing",
+      "items": [{ "name": "Light cotton t-shirts", "qty": "4", "checked": false }]
+    }
+  ]
+}`;
+
+        const result = await callAiCompletion({
+            prompt,
+            model: typeof model === 'string' ? model : '',
+            jsonMode: true,
+            maxTokens: 1800,
+            timeoutMs: 20000,
+        });
+
+        return res.json(result);
+    } catch (err) {
+        console.warn('[AI Proxy /api/public/ai/packing-checklist] Error:', err?.message || err);
+        return res.status(503).json({ error: err?.message || 'AI packing checklist temporarily unavailable.' });
     }
 });
 
@@ -5553,6 +6448,318 @@ app.post('/api/public/leads', async (req, res) => {
     } catch (err) {
         console.error('[Public Leads] Create error:', err.stack || err.message);
         return res.status(500).json({ error: err.message || 'Failed to create lead.' });
+    }
+});
+
+// ═══════════════════════════════════════════
+// PUBLIC INTERACTIVE ITINERARY PROPOSAL ENDPOINTS
+// Allows unauthenticated guests opening /itinerary/:id to view deals,
+// log first-view status, lock a quote/booking, or submit customization notes.
+// ═══════════════════════════════════════════
+
+// Helper: compute valid coupon discount for a package quote
+async function resolvePublicCouponDiscount(couponCode, basePrice) {
+    const cleanCode = String(couponCode || '').trim().toUpperCase();
+    if (!cleanCode || basePrice <= 0) {
+        return { appliedCouponCode: null, discountAmount: 0, finalAmount: Math.max(0, Math.round(basePrice)) };
+    }
+
+    const [rows] = await pool.query(
+        `SELECT id, code, type, discount_type, discount_value, min_booking_amount, valid_to, status
+         FROM coupons
+         WHERE UPPER(code) = ? AND status = 'Active'
+           AND (valid_to IS NULL OR valid_to >= CURDATE())
+         LIMIT 1`,
+        [cleanCode]
+    );
+
+    let coupon = rows?.[0];
+
+    // Match the default public promo codes shown when no DB rows override them
+    if (!coupon && (cleanCode === 'TOUR15' || cleanCode === 'SHRAVELLO015')) {
+        coupon = { code: cleanCode, discount_type: 'Percentage', discount_value: 15, min_booking_amount: 0 };
+    }
+
+    if (!coupon) {
+        return { appliedCouponCode: null, discountAmount: 0, finalAmount: Math.max(0, Math.round(basePrice)), invalidReason: 'Coupon is invalid or expired.' };
+    }
+
+    const minAmount = Number(coupon.min_booking_amount) || 0;
+    if (basePrice < minAmount) {
+        return { appliedCouponCode: null, discountAmount: 0, finalAmount: Math.max(0, Math.round(basePrice)), invalidReason: `Minimum quote of ₹${minAmount.toLocaleString('en-IN')} required.` };
+    }
+
+    const rawVal = Number(coupon.discount_value) || 0;
+    const isPercent = String(coupon.discount_type || '').toLowerCase() === 'percentage';
+    const rawDiscount = isPercent ? (basePrice * rawVal) / 100 : rawVal;
+    const discountAmount = Math.min(Math.round(basePrice), Math.max(0, Math.round(rawDiscount)));
+    return {
+        appliedCouponCode: coupon.code,
+        discountAmount,
+        finalAmount: Math.max(0, Math.round(basePrice - discountAmount))
+    };
+}
+
+// GET active public deals / validate a coupon code for an itinerary page
+app.get('/api/public/itinerary/:id/coupons', async (req, res) => {
+    try {
+        const { code, basePrice } = req.query || {};
+        const [rows] = await pool.query(
+            `SELECT id, code, type, discount_type, discount_value, min_booking_amount, valid_to
+             FROM coupons
+             WHERE status = 'Active'
+               AND (valid_to IS NULL OR valid_to >= CURDATE())
+               AND type IN ('ToursOnly', 'MultiCategory')
+             ORDER BY discount_value DESC
+             LIMIT 10`
+        );
+
+        const coupons = (rows || []).map((c) => ({
+            id: c.id,
+            code: c.code,
+            type: c.type,
+            discountType: c.discount_type,
+            discountValue: Number(c.discount_value) || 0,
+            minBookingAmount: Number(c.min_booking_amount) || 0,
+            validTo: c.valid_to ? (c.valid_to.toISOString ? c.valid_to.toISOString().split('T')[0] : String(c.valid_to).split('T')[0]) : '2026-12-31'
+        }));
+
+        if (code) {
+            const numericBase = Number(basePrice) || 0;
+            const validation = await resolvePublicCouponDiscount(String(code), numericBase);
+            return res.json({ success: true, coupons, validation });
+        }
+
+        return res.json({ success: true, coupons });
+    } catch (err) {
+        console.error('[Public Itinerary Coupons] Error:', err.message);
+        return res.status(500).json({ error: 'Failed to load offers.' });
+    }
+});
+
+// POST quietly record first proposal view (no auth required)
+app.post('/api/public/itinerary/:id/view', async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!id) return res.status(400).json({ error: 'Itinerary ID is required' });
+
+        const [rows] = await pool.query(
+            'SELECT id, proposal_status, proposal_viewed_at FROM packages WHERE id = ? LIMIT 1',
+            [id]
+        );
+        if (!rows || rows.length === 0) {
+            return res.status(404).json({ error: 'Itinerary not found' });
+        }
+
+        const current = rows[0].proposal_status;
+        const nextStatus = (!current || current === 'Draft' || current === 'Sent') ? 'Viewed' : current;
+
+        await pool.query(
+            `UPDATE packages
+             SET proposal_status = ?,
+                 proposal_viewed_at = COALESCE(proposal_viewed_at, NOW())
+             WHERE id = ?`,
+            [nextStatus, id]
+        );
+
+        return res.json({ success: true, proposalStatus: nextStatus });
+    } catch (err) {
+        console.error('[Public Itinerary View] Error:', err.message);
+        return res.status(500).json({ error: 'Failed to record view.' });
+    }
+});
+
+// POST customer accepts/locks quote OR requests changes (creates/links CRM lead & logs details)
+app.post('/api/public/itinerary/:id/respond', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const {
+            action,
+            customerName,
+            customerPhone,
+            customerEmail,
+            whatsapp,
+            isWhatsappSame = true,
+            preferredDate,
+            adults = 2,
+            children = 0,
+            infants = 0,
+            couponCode,
+            changeCategories = [],
+            feedbackText = '',
+            notes = '',
+            partnerId
+        } = req.body || {};
+
+        if (!id) return res.status(400).json({ error: 'Itinerary ID is required.' });
+        if (action !== 'approve' && action !== 'request_changes') {
+            return res.status(400).json({ error: 'Action must be "approve" or "request_changes".' });
+        }
+
+        const [pkgRows] = await pool.query(
+            'SELECT id, title, price, days, location, client_name, client_id, builder_data FROM packages WHERE id = ? LIMIT 1',
+            [id]
+        );
+        if (!pkgRows || pkgRows.length === 0) {
+            return res.status(404).json({ error: 'Itinerary proposal not found.' });
+        }
+        const pkg = pkgRows[0];
+
+        const cleanName = String(customerName || pkg.client_name || '').trim();
+        const cleanPhone = String(customerPhone || '').trim();
+        const cleanEmail = String(customerEmail || '').trim();
+        const cleanFeedback = String(feedbackText || notes || '').trim();
+        const categories = Array.isArray(changeCategories)
+            ? changeCategories.map((c) => String(c).trim()).filter(Boolean)
+            : [];
+
+        if (action === 'approve' && (!cleanName || cleanPhone.replace(/\D/g, '').length < 8)) {
+            return res.status(400).json({ error: 'Please provide your name and a valid phone number to confirm your booking.' });
+        }
+        if (action === 'request_changes' && !cleanFeedback && categories.length === 0) {
+            return res.status(400).json({ error: 'Please select a change area or describe what you would like adjusted.' });
+        }
+
+        const basePrice = Number(pkg.price) || 0;
+        const pricing = await resolvePublicCouponDiscount(couponCode, basePrice);
+        const nextProposalStatus = action === 'approve' ? 'Approved' : 'Changes Requested';
+        const combinedFeedback = [
+            categories.length > 0 ? `Areas: ${categories.join(', ')}` : '',
+            cleanFeedback
+        ].filter(Boolean).join(' | ');
+
+        await pool.query(
+            `UPDATE packages
+             SET proposal_status = ?,
+                 proposal_responded_at = NOW(),
+                 proposal_feedback = ?
+             WHERE id = ?`,
+            [nextProposalStatus, combinedFeedback || null, id]
+        );
+
+        // Create/link CRM Lead so the sales team sees the booking confirmation or revision request immediately
+        const matchedCustomer = (cleanPhone || cleanEmail)
+            ? await findMatchingCustomerInDb(cleanPhone, cleanEmail)
+            : null;
+        let linkedCustomerId = matchedCustomer?.id || null;
+        const isReturning = matchedCustomer ? 1 : 0;
+
+        if (!linkedCustomerId && (cleanName || cleanPhone || cleanEmail)) {
+            const newCustId = `CUST-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+            await pool.query(
+                `INSERT INTO customers (
+                    id, name, email, phone, location, type, status,
+                    total_spent, bookings_count, whatsapp, is_whatsapp_same, preferences
+                ) VALUES (?, ?, ?, ?, ?, 'New', 'Active', 0.00, 0, ?, ?, ?)`,
+                [
+                    newCustId,
+                    cleanName || 'Itinerary Guest',
+                    cleanEmail || null,
+                    cleanPhone || null,
+                    pkg.location || null,
+                    (isWhatsappSame ? cleanPhone : whatsapp) || cleanPhone || null,
+                    isWhatsappSame ? 1 : 0,
+                    JSON.stringify({ note: `From itinerary proposal: ${pkg.title}` })
+                ]
+            ).catch((e) => console.warn('[Itinerary Respond] Customer insert skipped:', e.message));
+            linkedCustomerId = newCustId;
+        }
+
+        const safeAdults = Math.max(1, Number(adults) || 2);
+        const safeChildren = Math.max(0, Number(children) || 0);
+        const safeInfants = Math.max(0, Number(infants) || 0);
+        const travelersStr = `${safeAdults} Adult${safeAdults > 1 ? 's' : ''}${safeChildren > 0 ? `, ${safeChildren} Child` : ''}${safeInfants > 0 ? `, ${safeInfants} Infant` : ''}`;
+        const formattedDate = preferredDate && !isNaN(new Date(preferredDate).getTime())
+            ? new Date(preferredDate).toISOString().split('T')[0]
+            : null;
+
+        const leadId = `LD-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const leadStatus = action === 'approve' ? 'Hot' : 'Warm';
+        const leadPrefs = action === 'approve'
+            ? `APPROVED ITINERARY: ${pkg.title}. Final Quote: ₹${pricing.finalAmount.toLocaleString('en-IN')}${pricing.appliedCouponCode ? ` (Coupon ${pricing.appliedCouponCode} saved ₹${pricing.discountAmount.toLocaleString('en-IN')})` : ''}. Travelers: ${travelersStr}.${cleanFeedback ? ` Notes: ${cleanFeedback}` : ''}`
+            : `CHANGES REQUESTED on ${pkg.title}. ${combinedFeedback}. Travelers: ${travelersStr}.`;
+
+        await pool.query(
+            `INSERT INTO leads (
+                id, name, email, phone, destination, start_date, travelers, budget,
+                type, status, priority, potential_value, source, preferences,
+                avatar_color, whatsapp, is_whatsapp_same, pax_adult, pax_child, pax_infant,
+                package_id, partner_id, customer_id, is_returning_customer
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Tour', ?, 'High', ?, 'Itinerary Web Link', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                leadId,
+                cleanName || 'Itinerary Guest',
+                cleanEmail || null,
+                cleanPhone || null,
+                pkg.title || 'Custom Itinerary',
+                formattedDate,
+                travelersStr,
+                `₹${pricing.finalAmount.toLocaleString('en-IN')}`,
+                leadStatus,
+                pricing.finalAmount,
+                leadPrefs,
+                action === 'approve' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700',
+                (isWhatsappSame ? cleanPhone : whatsapp) || cleanPhone || null,
+                isWhatsappSame ? 1 : 0,
+                safeAdults,
+                safeChildren,
+                safeInfants,
+                pkg.id,
+                partnerId || null,
+                linkedCustomerId,
+                isReturning
+            ]
+        );
+
+        const [[insertedLead]] = await pool.query('SELECT lead_number FROM leads WHERE id = ?', [leadId]);
+        const leadNum = insertedLead?.lead_number || null;
+        const formattedRef = leadNum ? `LD-${String(leadNum).padStart(4, '0')}` : leadId;
+
+        await pool.query(
+            `INSERT INTO lead_logs (lead_id, type, content, timestamp) VALUES (?, 'System', ?, NOW())`,
+            [leadId, `${leadPrefs} (Ref: ${formattedRef})`]
+        ).catch((e) => console.warn('[Itinerary Respond] Lead log skipped:', e.message));
+
+        // Load only non-sensitive public advance payment instructions on approval
+        let paymentInfo = null;
+        if (action === 'approve') {
+            try {
+                const [settingRows] = await pool.query(
+                    `SELECT setting_key, setting_value FROM settings
+                     WHERE setting_key IN (
+                        'finance.bankName', 'finance.bankAccountName', 'finance.bankAccountNumber',
+                        'finance.bankIfsc', 'finance.upiId', 'finance.upiQrImage'
+                     )`
+                );
+                if (settingRows && settingRows.length > 0) {
+                    const info = {};
+                    for (const row of settingRows) {
+                        const field = row.setting_key.split('.')[1];
+                        try { info[field] = JSON.parse(row.setting_value); } catch { info[field] = row.setting_value; }
+                    }
+                    if (info.upiId || info.bankAccountNumber) {
+                        paymentInfo = info;
+                    }
+                }
+            } catch (e) {
+                console.warn('[Itinerary Respond] Public payment info skipped:', e.message);
+            }
+        }
+
+        return res.json({
+            success: true,
+            proposalStatus: nextProposalStatus,
+            leadId,
+            leadNumber: leadNum,
+            formattedLeadNumber: formattedRef,
+            appliedCouponCode: pricing.appliedCouponCode,
+            discountAmount: pricing.discountAmount,
+            finalAmount: pricing.finalAmount,
+            paymentInfo
+        });
+    } catch (err) {
+        console.error('[Public Itinerary Respond] Error:', err.stack || err.message);
+        return res.status(500).json({ error: err.message || 'Failed to submit itinerary response.' });
     }
 });
 
@@ -6040,8 +7247,8 @@ app.get('/api/customer/notifications', customerAuthMiddleware, async (req, res) 
     }
 });
 
-// Mark notification as read
-app.post('/api/customer/notifications/mark-read', customerAuthMiddleware, async (req, res) => {
+// Mark notification as read (supports both POST and PUT)
+async function handleMarkNotificationsRead(req, res) {
     const { id } = req.body || {};
     try {
         if (id) {
@@ -6060,7 +7267,9 @@ app.post('/api/customer/notifications/mark-read', customerAuthMiddleware, async 
         console.error('[Customer Notifications] Mark read error:', err.message);
         return res.status(500).json({ error: 'Failed to update notifications.' });
     }
-});
+}
+app.post('/api/customer/notifications/mark-read', customerAuthMiddleware, handleMarkNotificationsRead);
+app.put('/api/customer/notifications/mark-read', customerAuthMiddleware, handleMarkNotificationsRead);
 
 // Special offers
 app.get('/api/customer/special-offers', customerAuthMiddleware, async (req, res) => {
@@ -6123,6 +7332,7 @@ app.put('/api/customer/preferences', customerAuthMiddleware, async (req, res) =>
 app.post('/api/customer/change-password', customerAuthMiddleware, async (req, res) => {
     const { oldPassword, newPassword } = req.body || {};
     if (!oldPassword || !newPassword) return res.status(400).json({ error: 'Both passwords are required.' });
+    if (String(newPassword).length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters.' });
     try {
         const [rows] = await pool.query('SELECT password_hash FROM customer_users WHERE id = ?', [req.customer.id]);
         const user = rows[0];
@@ -6144,8 +7354,8 @@ app.post('/api/customer/reviews', customerAuthMiddleware, async (req, res) => {
     if (!bookingId || !rating) return res.status(400).json({ error: 'Booking ID and rating are required.' });
     try {
         const [bookingRows] = await pool.query(
-            'SELECT package_name, destination FROM bookings WHERE id = ? AND LOWER(customer_email) = ?',
-            [bookingId, req.customer.email]
+            `SELECT b.title, p.location AS destination FROM bookings b LEFT JOIN packages p ON p.id = b.package_id WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [bookingId, req.customer.email, req.customer.email]
         );
         if (bookingRows.length === 0) return res.status(404).json({ error: 'Booking not found.' });
         const booking = bookingRows[0];
@@ -6156,10 +7366,11 @@ app.post('/api/customer/reviews', customerAuthMiddleware, async (req, res) => {
         `, [req.customer.id, bookingId, rating, reviewText || null]);
 
         const testId = crypto.randomBytes(16).toString('hex');
+        const reviewerName = req.customer.name || req.customer.email?.split('@')[0] || 'Verified Traveler';
         await pool.query(`
             INSERT INTO cms_testimonials (id, customer_name, rating, content, package_name, is_active)
             VALUES (?, ?, ?, ?, ?, false)
-        `, [testId, req.customer.name, rating, reviewText || 'Loved it!', booking.package_name || booking.destination || 'Tour']);
+        `, [testId, reviewerName, rating, reviewText || 'Loved it!', booking.title || booking.destination || 'Tour']);
 
         return res.json({ message: 'Thank you for your feedback! Your review will be featured soon.' });
     } catch (err) {
@@ -6477,24 +7688,20 @@ app.post('/api/admin/memberships/:id/approve', authMiddleware, async (req, res) 
 
         // 3. Notify the customer
         try {
-            // Fetch customer_user id via customer_email
             const [cuRows] = await pool.query(
                 'SELECT id FROM customer_users WHERE email = ?', [m.customer_email]
             );
             if (cuRows.length > 0) {
-                const notifId = require('crypto').randomBytes(16).toString('hex');
                 await pool.query(`
-                    INSERT INTO customer_notifications (id, customer_id, type, title, message, is_read, created_at)
-                    VALUES (?, ?, 'membership_approved', ?, ?, 0, NOW())
+                    INSERT INTO customer_notifications (customer_id, type, title, message, link, is_read, created_at)
+                    VALUES (?, 'membership_approved', ?, ?, '/my-account?tab=membership', 0, NOW())
                 `, [
-                    notifId,
                     cuRows[0].id,
                     '🎉 Membership Activated!',
                     `Your ${m.plan_name} (${m.tier}) membership has been approved and is now active! Enjoy your exclusive benefits.`
                 ]);
             }
         } catch (notifErr) {
-            // Non-critical — customer_notifications table may not have this type column
             console.warn('[Admin Membership Approve] Customer notification skipped:', notifErr.message?.split('\n')[0]);
         }
 
@@ -6535,12 +7742,10 @@ app.post('/api/admin/memberships/:id/reject', authMiddleware, async (req, res) =
                 'SELECT id FROM customer_users WHERE email = ?', [m.customer_email]
             );
             if (cuRows.length > 0) {
-                const notifId = require('crypto').randomBytes(16).toString('hex');
                 await pool.query(`
-                    INSERT INTO customer_notifications (id, customer_id, type, title, message, is_read, created_at)
-                    VALUES (?, ?, 'membership_rejected', ?, ?, 0, NOW())
+                    INSERT INTO customer_notifications (customer_id, type, title, message, link, is_read, created_at)
+                    VALUES (?, 'membership_rejected', ?, ?, '/my-account?tab=membership', 0, NOW())
                 `, [
-                    notifId,
                     cuRows[0].id,
                     'Membership Request Update',
                     `Your request for ${m.plan_name} membership could not be processed at this time. ${reason ? `Reason: ${reason}` : 'Please contact our support team for more information.'}`
@@ -8327,7 +9532,15 @@ app.get('/api/crud/:table', optionalAuthMiddleware, injectPackageStatusFilter, v
         }
 
         const [rows] = await pool.query(query, params);
-        res.json({ data: rows });
+        const isRequesterAdmin = req.user?.role === 'admin' || req.user?.role === 'Admin';
+        const safeRows = (table === 'settings' && !isRequesterAdmin)
+            ? rows.map(r => (
+                typeof r.setting_key === 'string' && /(apiKey|secret|token|password)/i.test(r.setting_key)
+                    ? { ...r, setting_value: '' }
+                    : r
+            ))
+            : rows;
+        res.json({ data: safeRows });
     } catch (error) {
         console.error(`GET /${table} error:`, error);
         res.status(500).json({ error: `Failed to fetch from ${table}` });
@@ -8380,7 +9593,11 @@ app.get('/api/crud/:table/:id', optionalAuthMiddleware, validateTable, permissio
             }
         }
         
-        res.json({ data: rows[0] });
+        const isRequesterAdmin = req.user?.role === 'admin' || req.user?.role === 'Admin';
+        const row = (table === 'settings' && !isRequesterAdmin && typeof rows[0]?.setting_key === 'string' && /(apiKey|secret|token|password)/i.test(rows[0].setting_key))
+            ? { ...rows[0], setting_value: '' }
+            : rows[0];
+        res.json({ data: row });
     } catch (error) {
         console.error(`GET /${table}/${id} error:`, error);
         res.status(500).json({ error: `Failed to fetch from ${table}` });
@@ -8844,10 +10061,16 @@ app.post('/api/crud/:table', authMiddleware, validateTable, writeGuard, permissi
 
         // ─── Returning Customer Auto-Link for Admin-Created Leads (Rank 1 + Rank 3 + Rank 4) ───
         // Only runs if no customer_id was explicitly provided by the form
-        if (table === 'leads' && body.phone && !body.customer_id) {
+        if (table === 'leads' && !body.customer_id && (body.phone || body.alt_phone || body.whatsapp)) {
             try {
-                const normPhone = normalisePhone(body.phone);
-                const matchedCustomer = await findMatchingCustomer(normPhone);
+                const candidatePhones = [body.phone, body.alt_phone, body.whatsapp]
+                    .map(normalisePhone)
+                    .filter((p, idx, arr) => p && p.length >= 6 && arr.indexOf(p) === idx);
+                let matchedCustomer = null;
+                for (const normPhone of candidatePhones) {
+                    matchedCustomer = await findMatchingCustomer(normPhone);
+                    if (matchedCustomer) break;
+                }
                 if (matchedCustomer) {
                     await pool.query(
                         'UPDATE leads SET customer_id = ?, is_returning_customer = 1 WHERE id = ?',
@@ -11083,6 +12306,206 @@ app.get('/api/leads-with-logs', authMiddleware, async (req, res) => {
     }
 });
 
+// GET /api/leads/customer-lookup — Fast returning-customer search & phone/name duplicate check for Add Lead
+app.get('/api/leads/customer-lookup', authMiddleware, async (req, res) => {
+    const { permissions, isAdmin } = await getStaffPermissionsAndScope(req.user);
+    if (req.user?.role !== 'admin' && req.user?.role !== 'Admin' && !isAdmin) {
+        if (!permissions.leads?.view && !permissions.leads?.manage && !permissions.customers?.view) {
+            return res.status(403).json({ error: 'Unauthorized: Leads access required.' });
+        }
+    }
+
+    const mapLookupCustomer = (c, matchSource = undefined) => ({
+        id: c.id,
+        name: c.name || '',
+        email: c.email || '',
+        phone: c.phone || '',
+        altPhone: c.alt_phone || '',
+        whatsapp: c.whatsapp || '',
+        isWhatsappSame: c.is_whatsapp_same === 1 || c.is_whatsapp_same === true,
+        location: c.location || '',
+        address: c.address || '',
+        officeAddress: c.office_address || '',
+        type: c.type || 'New',
+        status: c.status || 'Active',
+        bookingsCount: Math.max(Number(c.bookings_count) || 0, Number(c.live_bookings_count) || 0),
+        totalSpent: Number(c.total_spent) || 0,
+        ...(matchSource ? { matchSource } : {}),
+    });
+
+    const customerColumns = `
+        c.id, c.name, c.email, c.phone, c.alt_phone, c.whatsapp, c.is_whatsapp_same,
+        c.location, c.address, c.office_address, c.type, c.status,
+        c.bookings_count, c.total_spent, c.created_at,
+        COALESCE((
+            SELECT COUNT(*) FROM bookings b
+            WHERE LOWER(b.status) != 'cancelled' AND b.customer_id = c.id
+        ), 0) AS live_bookings_count
+    `;
+
+    try {
+        const q = req.query.q !== undefined ? String(req.query.q).trim() : undefined;
+        if (q !== undefined) {
+            if (!q) {
+                const [rows] = await pool.query(`
+                    SELECT ${customerColumns}
+                    FROM customers c
+                    ORDER BY COALESCE(c.bookings_count, 0) DESC, c.created_at DESC
+                    LIMIT 15
+                `);
+                return res.json({
+                    customers: rows.map(r => mapLookupCustomer(r)),
+                    phoneMatches: [],
+                    nameMatches: [],
+                    leadMatches: [],
+                });
+            }
+
+            const qLower = q.toLowerCase();
+            const qDigits = q.replace(/\D/g, '');
+            const textPattern = `%${qLower}%`;
+            const whereClauses = [
+                "LOWER(IFNULL(c.name, '')) LIKE ?",
+                "LOWER(IFNULL(c.email, '')) LIKE ?",
+                "LOWER(IFNULL(c.location, '')) LIKE ?",
+            ];
+            const queryParams = [textPattern, textPattern, textPattern];
+
+            if (qDigits.length >= 3) {
+                const digitPattern = `%${qDigits}%`;
+                whereClauses.push(`${sqlStripPhone('c.phone')} LIKE ?`);
+                whereClauses.push(`${sqlStripPhone('c.alt_phone')} LIKE ?`);
+                whereClauses.push(`${sqlStripPhone('c.whatsapp')} LIKE ?`);
+                queryParams.push(digitPattern, digitPattern, digitPattern);
+            }
+
+            const [rows] = await pool.query(`
+                SELECT ${customerColumns}
+                FROM customers c
+                WHERE ${whereClauses.join(' OR ')}
+                ORDER BY
+                    CASE WHEN LOWER(TRIM(IFNULL(c.name, ''))) = ? THEN 0
+                         WHEN LOWER(IFNULL(c.name, '')) LIKE ? THEN 1
+                         ELSE 2 END,
+                    COALESCE(c.bookings_count, 0) DESC,
+                    c.created_at DESC
+                LIMIT 20
+            `, [...queryParams, qLower, `${qLower}%`]);
+
+            return res.json({
+                customers: rows.map(r => mapLookupCustomer(r)),
+                phoneMatches: [],
+                nameMatches: [],
+                leadMatches: [],
+            });
+        }
+
+        const rawPhones = [req.query.phone, req.query.altPhone, req.query.whatsapp];
+        const normPhones = rawPhones
+            .map(p => normalisePhone(p))
+            .filter((p, idx, arr) => p && p.length >= 8 && arr.indexOf(p) === idx);
+        const cleanEmail = req.query.email ? String(req.query.email).trim().toLowerCase() : '';
+        const cleanName = req.query.name ? String(req.query.name).trim().toLowerCase() : '';
+
+        let phoneMatches = [];
+        if (normPhones.length > 0) {
+            const ph = normPhones.map(() => '?').join(',');
+            const [pRows] = await pool.query(`
+                SELECT ${customerColumns}
+                FROM customers c
+                WHERE ${sqlNormalisePhone10('c.phone')} IN (${ph})
+                   OR ${sqlNormalisePhone10('c.alt_phone')} IN (${ph})
+                   OR ${sqlNormalisePhone10('c.whatsapp')} IN (${ph})
+                ORDER BY COALESCE(c.bookings_count, 0) DESC, c.created_at DESC
+                LIMIT 5
+            `, [...normPhones, ...normPhones, ...normPhones]);
+
+            phoneMatches = pRows.map(r => {
+                const nPhone = normalisePhone(r.phone);
+                const nAlt = normalisePhone(r.alt_phone);
+                const nWa = normalisePhone(r.whatsapp);
+                let matchSource = 'phone';
+                if (nPhone && normPhones.includes(nPhone)) matchSource = 'phone';
+                else if (nAlt && normPhones.includes(nAlt)) matchSource = 'altPhone';
+                else if (nWa && normPhones.includes(nWa)) matchSource = 'whatsapp';
+                return mapLookupCustomer(r, matchSource);
+            });
+        }
+
+        if (phoneMatches.length === 0 && cleanEmail && cleanEmail.includes('@')) {
+            const [eRows] = await pool.query(`
+                SELECT ${customerColumns}
+                FROM customers c
+                WHERE LOWER(TRIM(IFNULL(c.email, ''))) = ?
+                ORDER BY COALESCE(c.bookings_count, 0) DESC, c.created_at DESC
+                LIMIT 5
+            `, [cleanEmail]);
+            phoneMatches = eRows.map(r => mapLookupCustomer(r, 'email'));
+        }
+
+        let nameMatches = [];
+        if (phoneMatches.length === 0 && cleanName.length >= 3) {
+            const [nRows] = await pool.query(`
+                SELECT ${customerColumns}
+                FROM customers c
+                WHERE LOWER(TRIM(IFNULL(c.name, ''))) = ?
+                   OR LOWER(IFNULL(c.name, '')) LIKE ?
+                ORDER BY
+                    CASE WHEN LOWER(TRIM(IFNULL(c.name, ''))) = ? THEN 0 ELSE 1 END,
+                    COALESCE(c.bookings_count, 0) DESC,
+                    c.created_at DESC
+                LIMIT 5
+            `, [cleanName, `%${cleanName}%`, cleanName]);
+            nameMatches = nRows.map(r => mapLookupCustomer(r, 'name'));
+        }
+
+        let leadMatches = [];
+        if (normPhones.length > 0 || (cleanEmail && cleanEmail.includes('@'))) {
+            const leadWhere = [];
+            const leadParams = [];
+            if (normPhones.length > 0) {
+                const ph = normPhones.map(() => '?').join(',');
+                leadWhere.push(`${sqlNormalisePhone10('l.phone')} IN (${ph})`);
+                leadWhere.push(`${sqlNormalisePhone10('l.alt_phone')} IN (${ph})`);
+                leadWhere.push(`${sqlNormalisePhone10('l.whatsapp')} IN (${ph})`);
+                leadParams.push(...normPhones, ...normPhones, ...normPhones);
+            }
+            if (cleanEmail && cleanEmail.includes('@')) {
+                leadWhere.push("LOWER(TRIM(IFNULL(l.email, ''))) = ?");
+                leadParams.push(cleanEmail);
+            }
+            const [lRows] = await pool.query(`
+                SELECT l.id, l.lead_number, l.name, l.destination, l.status, l.phone, l.email, l.customer_id, l.created_at
+                FROM leads l
+                WHERE ${leadWhere.join(' OR ')}
+                ORDER BY l.created_at DESC
+                LIMIT 5
+            `, leadParams);
+            leadMatches = lRows.map(l => ({
+                id: l.id,
+                leadNumber: l.lead_number || undefined,
+                name: l.name || '',
+                destination: l.destination || '',
+                status: l.status || 'New',
+                phone: l.phone || '',
+                email: l.email || '',
+                customerId: l.customer_id || undefined,
+                addedOn: l.created_at,
+            }));
+        }
+
+        return res.json({
+            customers: phoneMatches,
+            phoneMatches,
+            nameMatches,
+            leadMatches,
+        });
+    } catch (error) {
+        console.error('[Lead Customer Lookup] Error:', error.message);
+        res.status(500).json({ error: 'Failed to look up customers' });
+    }
+});
+
 // Vendors with stats calculated from supplier_bookings
 app.get('/api/vendors-with-stats', authMiddleware, async (req, res) => {
     try {
@@ -11655,10 +13078,12 @@ app.post('/api/finance/update-transaction-status', authMiddleware, async (req, r
         }
 
         // 4. Booking Payment Approval (Standard)
+        const [[existingTx]] = await pool.query('SELECT booking_id, amount, type, status FROM booking_transactions WHERE id = ?', [id]);
+        const wasAlreadyVerified = existingTx?.status === 'Verified';
         await pool.query('UPDATE booking_transactions SET status = ? WHERE id = ?', [status, id]);
         
         // Re-sync booking payment status
-        const [[tx]] = await pool.query('SELECT booking_id FROM booking_transactions WHERE id = ?', [id]);
+        const tx = existingTx;
         if (tx && tx.booking_id) {
             const bookingId = tx.booking_id;
             const [verifiedTxs] = await pool.query(
@@ -11679,6 +13104,10 @@ app.post('/api/finance/update-transaction-status', authMiddleware, async (req, r
 
                 await pool.query('UPDATE bookings SET payment_status = ? WHERE id = ?', [newPaymentStatus, bookingId]);
                 await auditLog('Finance', 'bookings', `Payment status synced to ${newPaymentStatus} after transaction approval for booking ${bookingId}`, userEmail);
+            }
+
+            if (status === 'Verified' && !wasAlreadyVerified && tx.type === 'Payment') {
+                await awardLoyaltyAndReferralPointsForBooking(bookingId, tx.amount);
             }
         }
 
@@ -12636,7 +14065,10 @@ app.post('/api/customer/auth/forgot-password', async (req, res) => {
     if (!email) return res.status(400).json({ error: 'Email is required' });
     try {
         const trimmedEmail = email.trim().toLowerCase();
-        const [customers] = await pool.query('SELECT name FROM customers WHERE email = ?', [trimmedEmail]);
+        let [customers] = await pool.query('SELECT name FROM customer_users WHERE LOWER(email) = ? LIMIT 1', [trimmedEmail]);
+        if (customers.length === 0) {
+            [customers] = await pool.query('SELECT name FROM customers WHERE LOWER(email) = ? LIMIT 1', [trimmedEmail]);
+        }
         if (customers.length === 0) return res.json({ message: 'If that email is registered, an OTP has been sent.' });
         const otp = generateOTP();
         const otpHash = await bcrypt.hash(otp, 10);
@@ -13704,6 +15136,31 @@ app.use(express.static(path.join(__dirname, 'public'), {
 // Serve uploads with 7-day cache (filenames include timestamps so stale is impossible)
 app.use('/uploads', express.static(uploadsDir, { maxAge: '7d' }));
 
+// Fallback auto-healing route to restore deleted private customer documents from DB
+app.get('/uploads/customer-docs/:filename', async (req, res) => {
+    const { filename } = req.params;
+    try {
+        const [rows] = await pool.query(
+            'SELECT mime_type, data FROM uploaded_files WHERE filename = ?',
+            [filename]
+        );
+        if (rows.length > 0) {
+            const { mime_type, data } = rows[0];
+            const targetPath = path.join(customerDocsDir, filename);
+            if (!fs.existsSync(customerDocsDir)) {
+                fs.mkdirSync(customerDocsDir, { recursive: true });
+            }
+            fs.writeFileSync(targetPath, data);
+            console.log(`[Auto-Heal CustomerDoc] Restored file to disk: customer-docs/${filename}`);
+            res.setHeader('Content-Type', mime_type);
+            return res.send(data);
+        }
+    } catch (err) {
+        console.error('[Auto-Heal CustomerDoc Error]', err.message);
+    }
+    res.status(404).send('Not Found');
+});
+
 // Fallback auto-healing route to restore deleted KYC images from DB
 app.get('/uploads/kyc/:filename', async (req, res) => {
     const { filename } = req.params;
@@ -13910,15 +15367,11 @@ app.post('/api/customer/razorpay/create-order', customerAuthMiddleware, async (r
     try {
         // Validate booking ownership
         const [[booking]] = await pool.query(
-            'SELECT total_price, customer_email FROM bookings WHERE id = ?',
-            [bookingId]
+            `SELECT b.total_price, b.customer_email, b.customer_name FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [bookingId, req.customer.email, req.customer.email]
         );
         if (!booking) {
-            return res.status(404).json({ error: 'Booking not found' });
-        }
-        // Verify customer owns this booking (using email, case-insensitive)
-        if (!booking.customer_email || booking.customer_email.toLowerCase() !== req.customer.email.toLowerCase()) {
-            return res.status(403).json({ error: 'Access denied. You do not own this booking.' });
+            return res.status(404).json({ error: 'Booking not found or access denied' });
         }
 
         const { keyId, keySecret } = await getRazorpayCredentials();
@@ -13940,7 +15393,8 @@ app.post('/api/customer/razorpay/create-order', customerAuthMiddleware, async (r
         res.json({
             order_id: order.id,
             amount: order.amount,
-            currency: order.currency
+            currency: order.currency,
+            key_id: keyId
         });
     } catch (err) {
         console.error('[Razorpay Create Order Error]:', err.message);
@@ -13958,14 +15412,11 @@ app.post('/api/customer/razorpay/verify-payment', customerAuthMiddleware, async 
     try {
         // Validate booking ownership
         const [[booking]] = await pool.query(
-            'SELECT total_price, customer_email, customer_name FROM bookings WHERE id = ?',
-            [bookingId]
+            `SELECT b.total_price, b.customer_email, b.customer_name FROM bookings b WHERE b.id = ? AND ${BOOKING_OWNERSHIP_SQL}`,
+            [bookingId, req.customer.email, req.customer.email]
         );
         if (!booking) {
-            return res.status(404).json({ error: 'Booking not found' });
-        }
-        if (!booking.customer_email || booking.customer_email.toLowerCase() !== req.customer.email.toLowerCase()) {
-            return res.status(403).json({ error: 'Access denied. You do not own this booking.' });
+            return res.status(404).json({ error: 'Booking not found or access denied' });
         }
 
         const { keySecret } = await getRazorpayCredentials();
@@ -14009,6 +15460,7 @@ app.post('/api/customer/razorpay/verify-payment', customerAuthMiddleware, async 
         else if (netPaid < 0) newPaymentStatus = 'refunded';
 
         await pool.query('UPDATE bookings SET payment_status = ? WHERE id = ?', [newPaymentStatus, bookingId]);
+        await awardLoyaltyAndReferralPointsForBooking(bookingId, amountInRupees);
         
         await auditLog('RazorpayVerification', 'Finance', `Payment verified and recorded. Amount: ₹${amountInRupees}. Booking ${bookingId} status synced to ${newPaymentStatus}.`, req.customer.email);
 
@@ -14066,7 +15518,8 @@ app.post('/api/customer/membership/razorpay/create-order', customerAuthMiddlewar
         res.json({
             order_id: order.id,
             amount: order.amount,
-            currency: order.currency
+            currency: order.currency,
+            key_id: keyId
         });
     } catch (err) {
         console.error('[Razorpay Membership Create Order Error]:', err.message);
@@ -14167,12 +15620,10 @@ app.post('/api/customer/membership/razorpay/verify-payment', customerAuthMiddlew
 
         // 7. Notify customer
         try {
-            const notifId = crypto.randomBytes(16).toString('hex');
             await pool.query(`
-                INSERT INTO customer_notifications (id, customer_id, type, title, message, is_read, created_at)
-                VALUES (?, ?, 'membership_approved', ?, ?, 0, NOW())
+                INSERT INTO customer_notifications (customer_id, type, title, message, link, is_read, created_at)
+                VALUES (?, 'membership_approved', ?, ?, '/my-account?tab=membership', 0, NOW())
             `, [
-                notifId,
                 req.customer.id,
                 '🎉 Membership Activated!',
                 `Your payment for the ${plan.name} (${plan.tier}) membership is verified. It is now active!`

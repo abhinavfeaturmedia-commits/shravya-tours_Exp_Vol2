@@ -1,5 +1,4 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { createPortal } from 'react-dom';
 import {
   FileText, UploadCloud, Sparkles, CheckCircle2, AlertCircle,
   Calendar, MapPin, Hotel, Car, Zap, X, ChevronDown, ChevronUp,
@@ -8,8 +7,11 @@ import {
   Check, FileUp, Sparkle
 } from 'lucide-react';
 import { parseDmcItinerary, ParsedDmcPackage, DMC_AI_MODELS, DmcAiModelOption } from '../../../src/lib/pdfItineraryParser';
-import { useItinerary, ItineraryItem, ServiceType } from '../ItineraryContext';
+import { createSafeId, useItinerary, ItineraryItem, ServiceType } from '../ItineraryContext';
 import { useData } from '../../../context/DataContext';
+import { NativeDialog } from '../../ui/NativeDialog';
+import { convertToINR } from '../../../utils/currencyUtils';
+import { normalizeTimeTo24h } from '../../../utils/timeUtils';
 import { toast } from 'sonner';
 
 interface PdfItineraryImportModalProps {
@@ -47,8 +49,8 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
   onClose,
   onSuccess
 }) => {
-  const { updateTripDetails, replaceAllItems, updateDayMeta, items: currentItems, tripDetails } = useItinerary();
-  const { masterMealPlans } = useData();
+  const { updateTripDetails, replaceAllItems, updateDayMeta, items: currentItems, tripDetails, fxRates, setFaqs, faqs } = useItinerary();
+  const { masterMealPlans, masterLocations, masterRoomTypes } = useData();
 
   // Input Mode: PDF file or Raw Text (WhatsApp / Email)
   const [inputMode, setInputMode] = useState<'pdf' | 'text'>('pdf');
@@ -97,17 +99,6 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
-
-  // Lock body scroll when modal is open
-  useEffect(() => {
-    if (isOpen) {
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = originalOverflow;
-      };
-    }
-  }, [isOpen]);
 
   // Click outside and Escape key to close custom model dropdown
   useEffect(() => {
@@ -231,71 +222,81 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
     const baseDayOffset = isAppend ? (tripDetails?.days || 0) : 0;
     const baseNightsOffset = isAppend ? (tripDetails?.nights || 0) : 0;
 
-    // 1. Build destination legs from parsed DMC data
+    // Resolve city name strings against masterLocations so Trip Details comboboxes & hotel filters match IDs cleanly
+    const resolveLocId = (rawName: string): string => {
+      const clean = (rawName || '').trim();
+      if (!clean) return 'Custom Tour';
+      const lower = clean.toLowerCase();
+      const match = (masterLocations || []).find(
+        l => l.id === clean || l.name?.toLowerCase() === lower || lower.includes(l.name?.toLowerCase() || '__') || l.name?.toLowerCase().includes(lower)
+      );
+      return match ? match.id : clean;
+    };
+
     const constructedLegs = (parsedData.destinationsList && parsedData.destinationsList.length > 0)
       ? parsedData.destinationsList.map((d, idx) => ({
-          locationId: d.name,
+          locationId: resolveLocId(d.name),
           nights: d.nights || Math.max(1, Math.floor(parsedData.nights / (parsedData.destinationsList?.length || 1))),
           order: idx
         }))
       : [{
-          locationId: parsedData.destination || 'Custom Tour',
+          locationId: resolveLocId(parsedData.destination || 'Custom Tour'),
           nights: parsedData.nights || Math.max(1, (parsedData.days || 1) - 1),
           order: 0
         }];
 
-    // 2. Update Trip Details (Route Legs, Start Date, Room Sharing & Dining Plan)
     const paxCount = Number(parsedData.paxDetails?.adults) || 2;
-    const computedRooms = parsedData.roomsCount || Math.max(1, Math.ceil(paxCount / (parsedData.roomSharing === 'Triple' ? 3 : parsedData.roomSharing === 'Quad' ? 4 : parsedData.roomSharing === 'Single' ? 1 : 2)));
+    const childCount = parsedData.paxDetails?.children ?? tripDetails?.children ?? 0;
+    const targetRoomSharing = (parsedData.roomSharing as any) || tripDetails?.roomSharing || 'Double';
+    const computedRooms = parsedData.roomsCount || Math.max(1, Math.ceil(paxCount / (targetRoomSharing === 'Triple' ? 3 : targetRoomSharing === 'Quad' ? 4 : targetRoomSharing === 'Single' ? 1 : 2)));
 
-    // Match meal plan with master meal plans to ensure mealPlanId is in sync
     const targetMealPlanCode = parsedData.mealPlanCode || 'MAP';
     const matchedMealPlan = masterMealPlans?.find(m => m.code === targetMealPlanCode);
+    const fallbackRoomType = masterRoomTypes?.find(r => r.name?.toLowerCase().includes('deluxe'))?.id || masterRoomTypes?.[0]?.id || '';
 
     updateTripDetails({
       title: isAppend ? (tripDetails?.title || parsedData.title) : parsedData.title,
-      destination: isAppend ? (tripDetails?.destination || parsedData.destination) : parsedData.destination,
+      destination: isAppend ? (tripDetails?.destination || constructedLegs[0]?.locationId || parsedData.destination) : (constructedLegs[0]?.locationId || parsedData.destination),
       destinations: isAppend ? [...(tripDetails?.destinations || []), ...constructedLegs] : constructedLegs,
       startDate: parsedData.startDate || tripDetails?.startDate || new Date().toISOString().split('T')[0],
       days: isAppend ? baseDayOffset + parsedData.days : parsedData.days,
       nights: isAppend ? baseNightsOffset + parsedData.nights : parsedData.nights,
       adults: paxCount,
-      children: parsedData.paxDetails?.children ?? tripDetails?.children ?? 0,
-      roomSharing: (parsedData.roomSharing as any) || tripDetails?.roomSharing || 'Double',
+      children: childCount,
+      roomSharing: targetRoomSharing,
       roomsCount: computedRooms,
       mealPlanCode: targetMealPlanCode,
       mealPlanId: matchedMealPlan?.id || targetMealPlanCode,
-      extraBedNotes: parsedData.roomSharing === 'Triple'
+      extraBedNotes: targetRoomSharing === 'Triple'
         ? 'Triple sharing basis with extra bed / rollaway mattress setup'
-        : parsedData.roomSharing === 'Quad'
+        : targetRoomSharing === 'Quad'
           ? 'Quad sharing basis with 4-guest family setup'
           : tripDetails?.extraBedNotes,
       included: isAppend ? Array.from(new Set([...(tripDetails?.included || []), ...parsedData.included])) : parsedData.included,
       notIncluded: isAppend ? Array.from(new Set([...(tripDetails?.notIncluded || []), ...parsedData.notIncluded])) : parsedData.notIncluded,
       termsAndConditions: parsedData.termsAndConditions || tripDetails?.termsAndConditions || '',
-      destinationsList: parsedData.destinationsList
     });
 
-    // 3. Build and inject day-by-day items
-    const newItems: Omit<ItineraryItem, 'sellPrice'>[] = [];
-
-    // Supplier pricing distribution helper (supports multi-currency conversion to INR)
-    let costPerPerson = parsedData.pricing?.costPerPerson || 0;
-    let totalPackageCost = parsedData.pricing?.totalPackageCost || 0;
-    const dmcCurrency = (parsedData.pricing?.currency || 'INR').toUpperCase();
-
-    if (dmcCurrency === 'USD') {
-      costPerPerson = Math.round(costPerPerson * 85);
-      totalPackageCost = Math.round(totalPackageCost * 85);
-    } else if (dmcCurrency === 'EUR') {
-      costPerPerson = Math.round(costPerPerson * 92);
-      totalPackageCost = Math.round(totalPackageCost * 92);
-    } else if (dmcCurrency === 'AED') {
-      costPerPerson = Math.round(costPerPerson * 23);
-      totalPackageCost = Math.round(totalPackageCost * 23);
+    // Import extracted FAQs if present
+    if (Array.isArray(parsedData.faqs) && parsedData.faqs.length > 0) {
+      const normalizedFaqs = parsedData.faqs
+        .filter(f => f?.q && f?.a)
+        .map(f => ({ id: createSafeId('faq'), q: String(f.q), a: String(f.a) }));
+      if (normalizedFaqs.length > 0) {
+        setFaqs(isAppend ? [...faqs, ...normalizedFaqs] : normalizedFaqs);
+      }
     }
 
-    // Crux: Calculate total net package cost for the WHOLE booking (avoids double-division bug)
+    const newItems: Omit<ItineraryItem, 'sellPrice'>[] = [];
+    const dmcCurr = String(parsedData.pricing?.currency || 'INR').trim().toUpperCase();
+    const convertAmountToINR = (amt: number): number => {
+      if (!amt || amt <= 0) return 0;
+      return Math.round(convertToINR(amt, dmcCurr, fxRates));
+    };
+
+    const costPerPerson = convertAmountToINR(parsedData.pricing?.costPerPerson || 0);
+    const totalPackageCost = convertAmountToINR(parsedData.pricing?.totalPackageCost || 0);
+
     let totalNetToDistribute = 0;
     if (totalPackageCost > 0) {
       totalNetToDistribute = totalPackageCost;
@@ -303,7 +304,6 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
       totalNetToDistribute = Math.round(costPerPerson * paxCount);
     }
 
-    // Pre-calculate service counts to distribute supplier cost proportionally across all days
     let hotelItemsCount = 0;
     let transportItemsCount = 0;
     let activityItemsCount = 0;
@@ -317,25 +317,18 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
       });
     });
 
-    // Proportional weighting based on standard DMC package allocation:
-    // Hotels: ~55%, Transport: ~35%, Sightseeing & Activities: ~10%
     let hotelWeight = 0;
     let transportWeight = 0;
     let activityWeight = 0;
 
     if (hotelItemsCount > 0 && transportItemsCount > 0 && activityItemsCount > 0) {
-      hotelWeight = 0.55;
-      transportWeight = 0.35;
-      activityWeight = 0.10;
+      hotelWeight = 0.55; transportWeight = 0.35; activityWeight = 0.10;
     } else if (hotelItemsCount > 0 && transportItemsCount > 0) {
-      hotelWeight = 0.60;
-      transportWeight = 0.40;
+      hotelWeight = 0.60; transportWeight = 0.40;
     } else if (hotelItemsCount > 0 && activityItemsCount > 0) {
-      hotelWeight = 0.70;
-      activityWeight = 0.30;
+      hotelWeight = 0.70; activityWeight = 0.30;
     } else if (transportItemsCount > 0 && activityItemsCount > 0) {
-      transportWeight = 0.75;
-      activityWeight = 0.25;
+      transportWeight = 0.75; activityWeight = 0.25;
     } else if (hotelItemsCount > 0) {
       hotelWeight = 1.0;
     } else if (transportItemsCount > 0) {
@@ -347,50 +340,70 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
     let assignedTotalNet = 0;
     let primaryCostItemIdx = -1;
 
-    parsedData.daysPlan.forEach((day, dIdx) => {
+    parsedData.daysPlan.forEach(day => {
       const targetDayNum = baseDayOffset + day.day;
 
-      // Update Day theme and notes
       updateDayMeta(targetDayNum, {
         theme: day.title,
-        notes: day.notes
+        notes: day.notes,
+        location: day.overnightCity || undefined,
       });
 
-      // Map day items
       day.items.forEach((act, actIdx) => {
         const sType: ServiceType = ['hotel', 'activity', 'transport', 'flight', 'guide', 'note', 'visa'].includes(act.type)
           ? act.type
           : 'activity';
 
-        // Calculate assigned net cost
-        let itemNetCost = Number(act.cost) || 0;
-        if (itemNetCost === 0 && distributeSupplierCost && totalNetToDistribute > 0) {
+        const qty = sType === 'hotel' ? computedRooms : 1;
+        let itemUnitNetCost = convertAmountToINR(Number(act.cost) || 0);
+        if (itemUnitNetCost === 0 && distributeSupplierCost && totalNetToDistribute > 0) {
+          let lineBudget = 0;
           if (sType === 'hotel' && hotelItemsCount > 0) {
-            itemNetCost = Math.round((totalNetToDistribute * hotelWeight) / hotelItemsCount);
+            lineBudget = (totalNetToDistribute * hotelWeight) / hotelItemsCount;
           } else if (sType === 'transport' && transportItemsCount > 0) {
-            itemNetCost = Math.round((totalNetToDistribute * transportWeight) / transportItemsCount);
+            lineBudget = (totalNetToDistribute * transportWeight) / transportItemsCount;
           } else if ((sType === 'activity' || sType === 'guide') && activityItemsCount > 0) {
-            itemNetCost = Math.round((totalNetToDistribute * activityWeight) / activityItemsCount);
+            lineBudget = (totalNetToDistribute * activityWeight) / activityItemsCount;
           }
+          itemUnitNetCost = Math.round(lineBudget / qty);
         }
 
-        assignedTotalNet += itemNetCost;
-        if (itemNetCost > 0 && primaryCostItemIdx === -1) {
+        assignedTotalNet += itemUnitNetCost * qty;
+        if (itemUnitNetCost > 0 && primaryCostItemIdx === -1) {
           primaryCostItemIdx = newItems.length;
         }
 
+        // Resolve hotel roomType / mealPlan metadata from extracted hotelDetails
+        const hotelRoomTypeId = sType === 'hotel'
+          ? (masterRoomTypes?.find(r =>
+              act.hotelDetails?.roomType && r.name?.toLowerCase().includes(act.hotelDetails.roomType.toLowerCase())
+            )?.id || fallbackRoomType)
+          : undefined;
+        const hotelMealId = sType === 'hotel'
+          ? (masterMealPlans?.find(m =>
+              act.hotelDetails?.mealPlan && (m.code === act.hotelDetails.mealPlan || m.name?.toLowerCase().includes(act.hotelDetails.mealPlan.toLowerCase()))
+            )?.id || matchedMealPlan?.id || targetMealPlanCode)
+          : undefined;
+
         newItems.push({
-          id: `DMC-${Date.now()}-${targetDayNum}-${actIdx}-${Math.random().toString(36).substr(2, 4)}`,
+          id: createSafeId('dmc'),
           type: sType,
           day: targetDayNum,
           title: act.title,
           description: act.description || '',
-          netCost: itemNetCost,
+          netCost: itemUnitNetCost,
           baseMarkupPercent: 0,
           extraMarkupFlat: 0,
-          quantity: 1,
-          time: act.time || (actIdx === 0 ? '10:00 AM' : actIdx === 1 ? '02:00 PM' : '05:30 PM'),
-          duration: act.duration || (sType === 'hotel' ? 'Overnight' : '2 Hours')
+          quantity: qty,
+          time: normalizeTimeTo24h(act.time, actIdx === 0 ? '10:00' : actIdx === 1 ? '14:00' : '17:30'),
+          duration: act.duration || (sType === 'hotel' ? 'Overnight' : '2 Hours'),
+          ...(sType === 'hotel'
+            ? {
+                roomSharing: targetRoomSharing,
+                roomTypeId: hotelRoomTypeId,
+                mealPlanId: hotelMealId,
+              }
+            : {}),
         });
       });
     });
@@ -424,26 +437,16 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
     setProgressStatus('');
   };
 
-  if (!isOpen) return null;
-
   const totalItemsCount = parsedData?.daysPlan.reduce((sum, d) => sum + d.items.length, 0) || 0;
 
-  // ── Render Modal Content ──────────────────────────────────────────────────
-  const modalContent = (
-    // FIX 1: z-[99999] mounted to document.body via createPortal guarantees unobstructed rendering above header (z-[110])
-    // FIX 2: pt-14 pb-8 sm:py-10 ensures the modal is centered with safe breathing room from top navbar
-    <div className="fixed inset-0 z-[99999] flex items-center justify-center p-3 sm:p-6 pt-16 pb-8 sm:pt-16 sm:pb-10 bg-slate-950/75 backdrop-blur-md animate-in fade-in duration-200 overflow-y-auto">
-      
-      {/* Backdrop Click Dismiss */}
-      <div 
-        className="fixed inset-0 -z-10" 
-        onClick={() => {
-          if (!isProcessing) onClose();
-        }} 
-      />
-
-      {/* Modal Dialog Card */}
-      <div className="relative w-full max-w-4xl max-h-[88vh] bg-white rounded-3xl shadow-2xl border border-stone-200/90 flex flex-col overflow-hidden animate-in zoom-in-95 duration-200 my-auto">
+  return (
+    <NativeDialog
+      isOpen={isOpen}
+      onClose={isProcessing ? () => {} : onClose}
+      closedBy={isProcessing ? 'none' : 'any'}
+      ariaLabel="Import Supplier / DMC Proposal"
+      className="max-w-4xl w-full max-h-[88vh] bg-white rounded-3xl shadow-2xl border border-stone-200/90 flex flex-col overflow-hidden"
+    >
         
         {/* Top Gradient Accent Bar */}
         <div className="h-1.5 w-full bg-linear-to-r from-amber-500 via-amber-400 to-amber-600 shrink-0" />
@@ -1134,13 +1137,6 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
             </div>
           )}
         </div>
-
-      </div>
-    </div>
+    </NativeDialog>
   );
-
-  // Mount directly into document.body to escape all parent stacking contexts
-  return typeof document !== 'undefined'
-    ? createPortal(modalContent, document.body)
-    : null;
 };

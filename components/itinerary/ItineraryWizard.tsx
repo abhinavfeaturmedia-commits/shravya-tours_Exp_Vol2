@@ -9,52 +9,80 @@ import { StepPricing } from './steps/StepPricing';
 import { StepReview } from './steps/StepReview';
 import { StepFAQs } from './steps/StepFAQs';
 import {
-    MapPin, Hotel, Car, Zap, DollarSign, Send,
-    Save, ChevronLeft, ChevronRight, Sparkles, CalendarDays, Users, Tag, HelpCircle, Loader2
+    MapPin, DollarSign, Send,
+    Save, ChevronLeft, ChevronRight, Sparkles, CalendarDays, Users, Tag, HelpCircle, Loader2, Globe, Lock
 } from 'lucide-react';
-import { toast } from 'sonner';
 import { confirmAction } from '../ui/ConfirmDialog';
+import { toast } from 'sonner';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
-type ActivePanel = 'board' | 'details' | 'pricing' | 'review' | 'faqs';
+type ActivePanel = 'details' | 'board' | 'faqs' | 'pricing' | 'review';
 
 interface SidebarItem {
-    id: ActivePanel | string;
+    id: ActivePanel;
+    stepNum: number;
     label: string;
+    shortLabel: string;
     icon: React.ReactNode;
-    panel?: ActivePanel;
 }
 
-// ─── Sidebar Nav Items ────────────────────────────────────────────────────────
+export interface LeadBriefContext {
+    id: string;
+    name: string;
+    destination?: string;
+    budget?: string;
+    preferences?: string;
+    startDate?: string;
+    endDate?: string;
+    pax?: string;
+}
+
+// ─── True 5-Step Sidebar Nav Items ────────────────────────────────────────────
 const NAV_ITEMS: SidebarItem[] = [
-    { id: 'details',   label: 'Destinations', icon: <MapPin size={18} />,    panel: 'details'  },
-    { id: 'hotels',    label: 'Hotels',        icon: <Hotel size={18} />,     panel: 'board'    },
-    { id: 'transport', label: 'Transport',     icon: <Car size={18} />,       panel: 'board'    },
-    { id: 'activities',label: 'Activities',   icon: <Zap size={18} />,       panel: 'board'    },
-    { id: 'faqs',      label: 'FAQs',          icon: <HelpCircle size={18} />, panel: 'faqs'     },
-    { id: 'pricing',   label: 'Pricing',       icon: <DollarSign size={18} />,panel: 'pricing'  },
-    { id: 'publish',   label: 'Publish',       icon: <Send size={18} />,      panel: 'review'   },
+    { id: 'details', stepNum: 1, label: '1. Trip Setup',     shortLabel: 'Setup',   icon: <MapPin size={17} /> },
+    { id: 'board',   stepNum: 2, label: '2. Day Planner',    shortLabel: 'Days',    icon: <CalendarDays size={17} /> },
+    { id: 'faqs',    stepNum: 3, label: '3. Traveler FAQs',  shortLabel: 'FAQs',    icon: <HelpCircle size={17} /> },
+    { id: 'pricing', stepNum: 4, label: '4. Quote & Margin', shortLabel: 'Pricing', icon: <DollarSign size={17} /> },
+    { id: 'review',  stepNum: 5, label: '5. Review & Send',  shortLabel: 'Publish', icon: <Send size={17} /> },
 ];
 
-// ─── Tier Badge ───────────────────────────────────────────────────────────────
-function getTier(grandTotal: number): { label: string; cls: string } {
-    const val = Number(grandTotal) || 0;
-    if (val > 200000) return { label: 'HIGH-END TIER',  cls: 'bg-amber-50 text-amber-700 border border-amber-300' };
-    if (val > 50000)  return { label: 'MID-RANGE TIER', cls: 'bg-blue-50 text-blue-700 border border-blue-300'   };
-    return                          { label: 'BUDGET TIER',    cls: 'bg-emerald-50 text-emerald-700 border border-emerald-300' };
+// ─── Tier Badge (INR base threshold) ──────────────────────────────────────────
+function getTier(grandTotalINR: number): { label: string; cls: string } {
+    const val = Number(grandTotalINR) || 0;
+    if (val > 200000) return { label: 'HIGH-END TIER', cls: 'bg-amber-50 text-amber-700 border border-amber-300' };
+    if (val > 50000) return { label: 'MID-RANGE TIER', cls: 'bg-blue-50 text-blue-700 border border-blue-300' };
+    return { label: 'BUDGET TIER', cls: 'bg-emerald-50 text-emerald-700 border border-emerald-300' };
+}
+
+interface WizardContentProps {
+    leadBrief: LeadBriefContext | null;
+    onSyncSavedUrl: (packageId: string) => void;
+    onClearedUrlReset: () => void;
 }
 
 // ─── Main Wizard Shell ────────────────────────────────────────────────────────
-const WizardContent: React.FC = () => {
-    const { tripDetails, updateTripDetails, grandTotal, editPackageId, setStep, items, clearDraft } = useItinerary();
+const WizardContent: React.FC<WizardContentProps> = ({ leadBrief, onSyncSavedUrl, onClearedUrlReset }) => {
+    const {
+        tripDetails,
+        updateTripDetails,
+        grandTotal,
+        editPackageId,
+        setStep,
+        items,
+        clearDraft,
+        isDirty,
+        formatCurrency,
+    } = useItinerary();
     const { masterLocations } = useData();
 
-    // Resolve location ID → name (prefer first destination leg if present)
     const primaryDestKey = tripDetails.destinations?.[0]?.locationId || tripDetails.destination || '';
     const destinationName = masterLocations?.find(
         l => String(l.id) === String(primaryDestKey) || (l.name && l.name.toLowerCase() === String(primaryDestKey).toLowerCase())
     )?.name || primaryDestKey || '';
-    const [activePanel, setActivePanel] = useState<ActivePanel>('board');
+
+    const [activePanel, setActivePanel] = useState<ActivePanel>(() => (
+        editPackageId || items.length > 0 ? 'board' : 'details'
+    ));
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [editingTitle, setEditingTitle] = useState(false);
     const titleRef = useRef<HTMLInputElement>(null);
@@ -65,105 +93,136 @@ const WizardContent: React.FC = () => {
 
     const tier = getTier(grandTotal);
 
-    const handleNavClick = (item: SidebarItem) => {
-        if (item.panel) setActivePanel(item.panel);
-    };
-
     // Format date range for top bar
     const formatDateRange = () => {
         if (!tripDetails.startDate) return '─';
         const start = new Date(tripDetails.startDate);
+        if (Number.isNaN(start.getTime())) return tripDetails.startDate;
         const end = new Date(start);
         end.setDate(end.getDate() + Math.max(1, tripDetails.days) - 1);
         const fmt = (d: Date) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }).toUpperCase();
         if (tripDetails.days === 1 || tripDetails.nights === 0) {
-            return `${fmt(start)} (1 DAY TOUR)`;
+            return `${fmt(start)} (1D)`;
         }
         return `${fmt(start)} – ${fmt(end)}`;
     };
 
-    // Warn on navigate away with unsaved changes (Fix 2.7)
+    // Warn only when unsaved edits exist
     useEffect(() => {
-        const hasContent = items.length > 0 || !!tripDetails.title?.trim();
-        if (!hasContent) return;
+        if (!isDirty) return;
         const handleBeforeUnload = (e: BeforeUnloadEvent) => {
             e.preventDefault();
             e.returnValue = '';
         };
         window.addEventListener('beforeunload', handleBeforeUnload);
         return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-    }, [items.length, tripDetails.title]);
+    }, [isDirty]);
 
-    // Sync setStep for panels that read the wizard step
+    // Sync crisp 1..5 step index
     useEffect(() => {
-        if (activePanel === 'details')  setStep(1);
-        if (activePanel === 'board')    setStep(2);
-        if (activePanel === 'faqs')     setStep(2);
-        if (activePanel === 'pricing')  setStep(3);
-        if (activePanel === 'review')   setStep(4);
+        const nav = NAV_ITEMS.find(n => n.id === activePanel);
+        if (nav) setStep(nav.stepNum);
     }, [activePanel, setStep]);
 
+    const statusBadgeClass =
+        tripDetails.itineraryStatus === 'Confirmed'
+            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+            : tripDetails.itineraryStatus === 'Sent'
+                ? 'bg-sky-50 text-sky-700 border-sky-200'
+                : 'bg-stone-100 text-stone-600 border-stone-200';
+
     return (
-        <div className="h-[calc(100vh-64px)] md:h-[calc(100vh-64px)] flex flex-col overflow-hidden bg-[#F5F0E8] font-sans select-none pb-20 md:pb-0">
+        <div className="h-[calc(100vh-64px)] flex flex-col overflow-hidden bg-[#F5F0E8] font-sans pb-16 md:pb-0">
             {/* ── TOP BAR ──────────────────────────────────────────────── */}
-            <header className="shrink-0 flex items-center justify-between gap-3 px-4 md:px-6 h-16 bg-white border-b border-stone-200 shadow-xs z-20">
-                {/* Left: Logo + Project */}
-                <div className="flex items-center gap-3 min-w-0 shrink-0">
+            <header className="shrink-0 flex items-center justify-between gap-2 md:gap-3 px-3 md:px-5 h-16 bg-white border-b border-stone-200 shadow-xs z-20">
+                {/* Left: Logo + Editable Title */}
+                <div className="flex items-center gap-2.5 min-w-0 shrink-0">
                     <div className="size-9 rounded-xl bg-amber-500 flex items-center justify-center shrink-0 shadow-xs text-white">
                         <Sparkles size={17} />
                     </div>
                     <div className="min-w-0">
-                        <span className="text-[10px] font-black uppercase tracking-widest text-stone-400 block leading-tight">
-                            Active Project
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                            <span className="text-[10px] font-black uppercase tracking-widest text-stone-400 leading-tight">
+                                {editPackageId ? 'Editing Package' : 'New Itinerary'}
+                            </span>
+                            {tripDetails.clientName && (
+                                <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded truncate max-w-[120px]">
+                                    For: {tripDetails.clientName}
+                                </span>
+                            )}
+                        </div>
                         {editingTitle ? (
                             <input
                                 ref={titleRef}
+                                aria-label="Itinerary title"
                                 value={tripDetails.title}
                                 onChange={e => updateTripDetails({ title: e.target.value })}
                                 onBlur={() => setEditingTitle(false)}
                                 onKeyDown={e => e.key === 'Enter' && setEditingTitle(false)}
-                                className="text-sm md:text-base font-black text-stone-900 bg-transparent border-none outline-none w-44 md:w-60 border-b-2 border-amber-400 py-0"
+                                className="text-sm md:text-base font-black text-stone-900 bg-transparent border-0 border-b-2 border-amber-400 outline-none w-44 md:w-64 py-0"
                             />
                         ) : (
-                            <h1
-                                className="text-sm md:text-base font-black text-stone-900 truncate max-w-[180px] md:max-w-xs cursor-pointer hover:text-amber-600 transition-colors leading-tight"
+                            <button
+                                type="button"
                                 onClick={() => setEditingTitle(true)}
-                                title="Click to edit title"
+                                title="Click to rename itinerary"
+                                className="text-left text-sm md:text-base font-black text-stone-900 truncate max-w-[180px] md:max-w-xs cursor-pointer hover:text-amber-600 transition-colors leading-tight block"
                             >
                                 {tripDetails.title || 'Untitled Itinerary'}
-                            </h1>
+                            </button>
                         )}
                     </div>
                 </div>
 
-                {/* Center: Meta pills (Hidden on small mobile to save space) */}
+                {/* Center: Meta pills */}
                 <div className="hidden lg:flex items-center gap-2 mx-2 min-w-0 shrink overflow-hidden">
                     {tripDetails.startDate && (
-                        <span className="flex items-center gap-1.5 text-[11px] font-bold text-stone-500 bg-stone-100 px-3 py-1.5 rounded-lg border border-stone-200">
+                        <span className="flex items-center gap-1.5 text-[11px] font-bold text-stone-600 bg-stone-100 px-2.5 py-1.5 rounded-lg border border-stone-200 shrink-0">
                             <CalendarDays size={12} className="text-amber-500" />
                             {formatDateRange()}
                         </span>
                     )}
                     {destinationName && (
-                        <span className="flex items-center gap-1.5 text-[11px] font-bold text-stone-500 bg-stone-100 px-3 py-1.5 rounded-lg border border-stone-200">
-                            <MapPin size={12} className="text-rose-500" />
-                            {destinationName}
+                        <span className="flex items-center gap-1.5 text-[11px] font-bold text-stone-600 bg-stone-100 px-2.5 py-1.5 rounded-lg border border-stone-200 max-w-[160px] truncate">
+                            <MapPin size={12} className="text-rose-500 shrink-0" />
+                            <span className="truncate">{destinationName}</span>
                         </span>
                     )}
-                    <span className="flex items-center gap-1.5 text-[11px] font-bold text-stone-500 bg-stone-100 px-3 py-1.5 rounded-lg border border-stone-200">
+                    <span className="flex items-center gap-1.5 text-[11px] font-bold text-stone-600 bg-stone-100 px-2.5 py-1.5 rounded-lg border border-stone-200 shrink-0">
                         <Users size={12} className="text-indigo-500" />
-                        {(tripDetails.adults || 0) + (tripDetails.children || 0)} Guests
+                        {(tripDetails.adults || 0) + (tripDetails.children || 0)} Pax
                     </span>
-                    <span className={`flex items-center gap-1.5 text-[11px] font-bold px-3 py-1.5 rounded-lg ${tier.cls}`}>
+                    <span className={`text-[11px] font-bold px-2.5 py-1.5 rounded-lg border shrink-0 ${statusBadgeClass}`}>
+                        {tripDetails.itineraryStatus || 'Draft'}
+                    </span>
+                    <span
+                        className={`hidden xl:flex items-center gap-1 text-[10px] font-black uppercase tracking-wider px-2.5 py-1.5 rounded-lg border shrink-0 ${
+                            tripDetails.isPublicCatalog
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-stone-100 text-stone-500 border-stone-200'
+                        }`}
+                        title={tripDetails.isPublicCatalog ? 'Listed on public website catalog' : 'Private client quote'}
+                    >
+                        {tripDetails.isPublicCatalog ? <Globe size={11} /> : <Lock size={11} />}
+                        {tripDetails.isPublicCatalog ? 'Public' : 'Private'}
+                    </span>
+                    <span className={`hidden xl:flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1.5 rounded-lg shrink-0 ${tier.cls}`}>
                         <Tag size={12} />
                         {tier.label}
                     </span>
                 </div>
 
-                {/* Right: Actions */}
+                {/* Right: Quote total + Actions */}
                 <div className="ml-auto flex items-center gap-2 shrink-0">
+                    <div className="hidden sm:flex flex-col items-end pr-2 border-r border-stone-200">
+                        <span className="text-[9px] font-black uppercase tracking-wider text-stone-400">Quote Total</span>
+                        <span className="text-sm font-black text-stone-900 tabular-nums leading-tight">
+                            {formatCurrency(grandTotal)}
+                        </span>
+                    </div>
+
                     <button
+                        type="button"
                         onClick={async () => {
                             const ok = await confirmAction({
                                 title: 'Start New Itinerary',
@@ -173,17 +232,21 @@ const WizardContent: React.FC = () => {
                             });
                             if (ok) {
                                 clearDraft();
+                                onClearedUrlReset();
+                                setActivePanel('details');
                             }
                         }}
-                        className="text-xs font-bold px-2 md:px-3 py-2 rounded-lg bg-red-50 text-red-600 hover:bg-red-100 transition-all mr-1 md:mr-2"
+                        className="text-xs font-bold px-2.5 md:px-3 py-2 rounded-lg bg-red-50 text-red-600 hover:bg-red-100 transition-all"
                         title="Clear draft and start fresh"
                     >
-                        <span className="md:hidden"><span className="material-symbols-outlined text-[16px] mt-0.5">delete_sweep</span></span>
+                        <span className="md:hidden"><span className="material-symbols-outlined text-[16px]">delete_sweep</span></span>
                         <span className="hidden md:inline">Start Fresh</span>
                     </button>
+
                     <button
+                        type="button"
                         onClick={() => setActivePanel('board')}
-                        className={`text-xs font-bold px-3 md:px-4 py-2 rounded-lg transition-all ${
+                        className={`text-xs font-bold px-3 py-2 rounded-lg transition-all ${
                             activePanel === 'board'
                                 ? 'bg-stone-900 text-white shadow'
                                 : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
@@ -191,12 +254,14 @@ const WizardContent: React.FC = () => {
                     >
                         Board
                     </button>
+
                     <button
+                        type="button"
                         onClick={() => setActivePanel('review')}
                         className="flex items-center gap-1.5 text-xs font-bold px-3 md:px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-white shadow transition-all active:scale-95"
                     >
                         <Save size={14} />
-                        <span className="hidden md:inline">{editPackageId ? 'Update Package' : 'Save Draft'}</span>
+                        <span className="hidden md:inline">{editPackageId ? 'Review & Update' : 'Review & Save'}</span>
                         <span className="md:hidden">Save</span>
                     </button>
                 </div>
@@ -204,87 +269,111 @@ const WizardContent: React.FC = () => {
 
             {/* ── BODY (sidebar + main) ─────────────────────────────── */}
             <div className="flex flex-col md:flex-row flex-1 overflow-hidden">
-
                 {/* ── SIDEBAR / TAB BAR ──────────────────────────────────── */}
-                <aside className={`
-                    flex md:flex-col bg-white border-b md:border-b-0 md:border-r border-stone-200 shrink-0 transition-all duration-300 overflow-x-auto md:overflow-x-hidden hide-scrollbar
-                    ${sidebarCollapsed ? 'md:w-14' : 'md:w-52'} w-full md:w-auto
-                `}>
-                    {/* Collapse toggle (Desktop only) */}
+                <aside
+                    aria-label="Itinerary builder workflow steps"
+                    className={`
+                        flex md:flex-col bg-white border-b md:border-b-0 md:border-r border-stone-200 shrink-0 transition-all duration-300 overflow-x-auto md:overflow-x-hidden hide-scrollbar
+                        ${sidebarCollapsed ? 'md:w-14' : 'md:w-52'} w-full md:w-auto
+                    `}
+                >
                     <button
+                        type="button"
                         onClick={() => setSidebarCollapsed(v => !v)}
+                        aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
                         className="hidden md:flex w-full items-center justify-end px-3 py-2.5 border-b border-stone-100 text-stone-400 hover:text-stone-700 hover:bg-stone-50 transition-colors text-[10px] font-bold gap-1"
                     >
                         {sidebarCollapsed ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
                         {!sidebarCollapsed && <span>Collapse</span>}
                     </button>
 
-                    {/* Nav Items */}
-                    <nav className="flex md:flex-col flex-1 py-2 md:overflow-y-auto px-2 md:px-0">
+                    <nav className="flex md:flex-col flex-1 py-1.5 md:py-2 md:overflow-y-auto px-2 md:px-0 gap-1 md:gap-0.5">
                         {NAV_ITEMS.map(item => {
-                            const isActive = activePanel === item.panel;
+                            const isActive = activePanel === item.id;
                             return (
                                 <button
                                     key={item.id}
-                                    onClick={() => handleNavClick(item)}
+                                    type="button"
+                                    onClick={() => setActivePanel(item.id)}
+                                    aria-current={isActive ? 'step' : undefined}
                                     title={sidebarCollapsed ? item.label : undefined}
                                     className={`
                                         w-auto md:w-full flex items-center gap-2 md:gap-3 px-3 md:px-4 py-2 md:py-2.5 text-xs md:text-sm font-bold transition-all whitespace-nowrap
                                         ${isActive
-                                            ? 'bg-stone-900 text-white rounded-lg md:rounded-none mx-1 md:mx-0'
-                                            : 'text-stone-500 hover:bg-stone-50 hover:text-stone-800 rounded-lg md:rounded-none mx-1 md:mx-0'
+                                            ? 'bg-stone-900 text-white rounded-lg md:rounded-none'
+                                            : 'text-stone-500 hover:bg-stone-50 hover:text-stone-800 rounded-lg md:rounded-none'
                                         }
                                         ${sidebarCollapsed ? 'md:justify-center' : ''}
                                     `}
                                 >
                                     <span className="shrink-0">{item.icon}</span>
-                                    <span className={`truncate ${sidebarCollapsed ? 'hidden md:hidden' : 'inline-block'}`}>{item.label}</span>
+                                    <span className={`truncate ${sidebarCollapsed ? 'hidden md:hidden' : 'inline-block'}`}>
+                                        <span className="md:hidden">{item.shortLabel}</span>
+                                        <span className="hidden md:inline">{item.label}</span>
+                                    </span>
                                 </button>
                             );
                         })}
                     </nav>
 
-                    {/* Bottom status (Desktop only) */}
+                    {/* Bottom save-state badge (Desktop only) */}
                     {!sidebarCollapsed && (
-                        <div className="hidden md:flex items-center justify-center gap-1.5 p-3 border-t border-stone-100 text-stone-400 text-[11px] font-bold">
-                            <span className="size-2 rounded-full bg-emerald-500 inline-block" />
-                            <span>Draft Auto-Saved</span>
+                        <div className="hidden md:flex items-center justify-center gap-1.5 p-3 border-t border-stone-100 text-stone-500 text-[11px] font-bold">
+                            <span
+                                className={`size-2 rounded-full inline-block ${
+                                    isDirty ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'
+                                }`}
+                            />
+                            <span>{isDirty ? 'Unsaved Local Draft' : 'Saved & Synced'}</span>
                         </div>
                     )}
                 </aside>
 
                 {/* ── MAIN CONTENT AREA ─────────────────────────────── */}
                 <main className="flex-1 overflow-hidden relative">
-                    {/* Board / Day Planner — always mounted, shown based on panel */}
                     <div className={`absolute inset-0 transition-opacity duration-200 ${activePanel === 'board' ? 'opacity-100 z-10 pointer-events-auto' : 'opacity-0 z-0 pointer-events-none'}`}>
-                        <StepDayPlanner onOpenPricing={() => setActivePanel('pricing')} onOpenTripDetails={() => setActivePanel('details')} />
+                        <StepDayPlanner
+                            onOpenPricing={() => setActivePanel('pricing')}
+                            onOpenTripDetails={() => setActivePanel('details')}
+                        />
                     </div>
 
-                    {/* Trip Details Panel */}
                     {activePanel === 'details' && (
                         <div className="absolute inset-0 z-20 bg-[#F5F0E8] overflow-y-auto">
-                            <StepTripDetails onDone={() => setActivePanel('board')} />
+                            <StepTripDetails
+                                leadBrief={leadBrief}
+                                onDone={() => setActivePanel('board')}
+                            />
                         </div>
                     )}
 
-                    {/* Pricing Panel */}
-                    {activePanel === 'pricing' && (
-                        <div className="absolute inset-0 z-20 bg-[#F5F0E8] overflow-y-auto">
-                            <StepPricing onBack={() => setActivePanel('faqs')} onDone={() => setActivePanel('review')} />
-                        </div>
-                    )}
-
-                    {/* FAQs Panel */}
                     {activePanel === 'faqs' && (
                         <div className="absolute inset-0 z-20 bg-[#F5F0E8] overflow-y-auto">
-                            <StepFAQs onBack={() => setActivePanel('board')} onDone={() => setActivePanel('pricing')} />
+                            <StepFAQs
+                                onBack={() => setActivePanel('board')}
+                                onDone={() => setActivePanel('pricing')}
+                            />
                         </div>
                     )}
 
-                    {/* Review / Publish Panel */}
+                    {activePanel === 'pricing' && (
+                        <div className="absolute inset-0 z-20 bg-[#F5F0E8] overflow-y-auto">
+                            <StepPricing
+                                onBack={() => setActivePanel('faqs')}
+                                onDone={() => setActivePanel('review')}
+                            />
+                        </div>
+                    )}
+
                     {activePanel === 'review' && (
                         <div className="absolute inset-0 z-20 bg-[#F5F0E8] overflow-y-auto">
-                            <StepReview onBack={() => setActivePanel('pricing')} onSaved={() => setActivePanel('board')} />
+                            <StepReview
+                                onBack={() => setActivePanel('pricing')}
+                                onSaved={(savedId) => {
+                                    if (savedId) onSyncSavedUrl(savedId);
+                                    setActivePanel('board');
+                                }}
+                            />
                         </div>
                     )}
                 </main>
@@ -295,7 +384,7 @@ const WizardContent: React.FC = () => {
 
 // ─── Named export wrapper (handles edit-mode loading & lead context prefill) ──
 export const ItineraryWizard: React.FC = () => {
-    const [searchParams] = useSearchParams();
+    const [searchParams, setSearchParams] = useSearchParams();
     const editId = searchParams.get('edit');
     const leadId = searchParams.get('leadId');
 
@@ -308,9 +397,10 @@ export const ItineraryWizard: React.FC = () => {
     masterLocationsRef.current = masterLocations;
 
     const loadedLeadIdRef = useRef<string | null>(null);
+    const [leadBrief, setLeadBrief] = useState<LeadBriefContext | null>(null);
     const [isLoadingPackage, setIsLoadingPackage] = useState<boolean>(() => Boolean(editId));
 
-    // Load full package record when ?edit=<id> is present (StrictMode-safe: no pre-fetch ref lock)
+    // Load full package record when ?edit=<id> is present
     useEffect(() => {
         if (!editId) {
             setIsLoadingPackage(false);
@@ -349,25 +439,59 @@ export const ItineraryWizard: React.FC = () => {
         };
     }, [editId, loadPackage]);
 
-    // Prefill from ?leadId=<id> when creating an itinerary from a lead
+    // Prefill full route, nights, and Lead Brief context from ?leadId=<id>
     useEffect(() => {
         if (editId || !leadId || leads.length === 0) return;
         if (loadedLeadIdRef.current === leadId) return;
 
         const lead = leads.find(l => String(l.id) === String(leadId));
-        if (lead) {
-            loadedLeadIdRef.current = leadId;
-            updateTripDetails({
-                title: `Trip to ${lead.destination || 'Custom Tour'}`,
-                destination: lead.destination || '',
-                clientName: lead.name,
-                clientId: lead.id,
-                startDate: lead.startDate || new Date().toISOString().split('T')[0],
-                adults: lead.paxAdult !== undefined ? lead.paxAdult : 2,
-                children: lead.paxChild !== undefined ? lead.paxChild : 0,
-                itineraryStatus: 'Draft'
-            });
+        if (!lead) return;
+
+        loadedLeadIdRef.current = leadId;
+
+        let computedDays = 4;
+        if (lead.startDate && lead.endDate) {
+            const s = new Date(lead.startDate);
+            const e = new Date(lead.endDate);
+            if (!Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime()) && e >= s) {
+                const diffDays = Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+                if (diffDays >= 1 && diffDays <= 45) computedDays = diffDays;
+            }
         }
+        const computedNights = Math.max(0, computedDays - 1);
+
+        const rawDest = (lead.destination || '').trim().toLowerCase();
+        const matchedLoc = rawDest
+            ? masterLocationsRef.current.find(
+                l => l.name.toLowerCase() === rawDest || rawDest.includes(l.name.toLowerCase()) || l.name.toLowerCase().includes(rawDest)
+            )
+            : undefined;
+
+        updateTripDetails({
+            title: `${computedNights}N/${computedDays}D ${lead.destination || 'Custom'} Quote — ${lead.name}`.trim(),
+            destination: matchedLoc?.name || lead.destination || '',
+            destinations: matchedLoc ? [{ locationId: matchedLoc.id, nights: computedNights, order: 0 }] : undefined,
+            days: computedDays,
+            nights: computedNights,
+            clientName: lead.name,
+            clientId: lead.id,
+            startDate: lead.startDate || new Date().toISOString().split('T')[0],
+            adults: lead.paxAdult !== undefined ? lead.paxAdult : 2,
+            children: lead.paxChild !== undefined ? lead.paxChild : 0,
+            itineraryStatus: 'Draft',
+            isPublicCatalog: false,
+        });
+
+        setLeadBrief({
+            id: String(lead.id),
+            name: lead.name,
+            destination: lead.destination,
+            budget: lead.budget,
+            preferences: lead.preferences,
+            startDate: lead.startDate,
+            endDate: lead.endDate,
+            pax: lead.pax || `${lead.paxAdult ?? 2} Adults${lead.paxChild ? `, ${lead.paxChild} Children` : ''}`,
+        });
     }, [editId, leadId, leads, updateTripDetails]);
 
     if (isLoadingPackage) {
@@ -382,5 +506,21 @@ export const ItineraryWizard: React.FC = () => {
         );
     }
 
-    return <WizardContent />;
+    return (
+        <WizardContent
+            leadBrief={leadBrief}
+            onSyncSavedUrl={(savedId) => {
+                if (editId !== savedId) {
+                    setSearchParams({ edit: savedId }, { replace: true });
+                }
+            }}
+            onClearedUrlReset={() => {
+                loadedLeadIdRef.current = null;
+                setLeadBrief(null);
+                if (editId || leadId) {
+                    setSearchParams({}, { replace: true });
+                }
+            }}
+        />
+    );
 };

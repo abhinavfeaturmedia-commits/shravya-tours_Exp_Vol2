@@ -14,3 +14,22 @@ export function normalisePhone(phone?: string | null): string {
     }
     return cleaned;
 }
+
+/**
+ * Returns the last 10 digits when length >= 10, matching backend phone normalisation.
+ */
+export function normalisePhoneLast10(phone?: string | null): string {
+    const cleaned = normalisePhone(phone);
+    if (!cleaned) return '';
+    return cleaned.length >= 10 ? cleaned.slice(-10) : cleaned;
+}
+
+/**
+ * Compares two phone strings across country-code/formatting variations.
+ */
+export function phonesMatch(a?: string | null, b?: string | null): boolean {
+    const na = normalisePhoneLast10(a);
+    const nb = normalisePhoneLast10(b);
+    if (!na || !nb || na.length < 8 || nb.length < 8) return false;
+    return na === nb;
+}

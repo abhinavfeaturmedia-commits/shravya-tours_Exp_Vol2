@@ -123,10 +123,25 @@ const INTER_CITY_DISTANCES: Record<string, RouteDistanceInfo> = {
   'cochin|munnar': { distanceKm: 115, drivingTimeHrs: 3.75, roadType: 'mountain', notes: 'via Cheeyappara Falls' },
   'munnar|thekkady': { distanceKm: 90, drivingTimeHrs: 3.0, roadType: 'mountain', notes: 'Cardamom Hills route' },
   'thekkady|alleppey': { distanceKm: 140, drivingTimeHrs: 3.75, roadType: 'highway', notes: 'Backwaters transfer' },
+  'thekkady|kumarakom': { distanceKm: 125, drivingTimeHrs: 3.5, roadType: 'mountain', notes: 'via Kottayam Spice Hills' },
+  'thekkady|kovalam': { distanceKm: 215, drivingTimeHrs: 5.5, roadType: 'highway', notes: 'via Kollam' },
+  'thekkady|poovar': { distanceKm: 235, drivingTimeHrs: 6.0, roadType: 'highway' },
+  'kumarakom|alleppey': { distanceKm: 35, drivingTimeHrs: 1.0, roadType: 'highway' },
+  'kumarakom|kovalam': { distanceKm: 175, drivingTimeHrs: 4.5, roadType: 'highway', notes: 'via NH 66' },
+  'kumarakom|poovar': { distanceKm: 195, drivingTimeHrs: 5.0, roadType: 'highway', notes: 'Coastal Highway' },
+  'kumarakom|trivandrum': { distanceKm: 165, drivingTimeHrs: 4.25, roadType: 'highway' },
   'alleppey|cochin': { distanceKm: 65, drivingTimeHrs: 1.75, roadType: 'highway' },
+  'alleppey|kovalam': { distanceKm: 155, drivingTimeHrs: 4.25, roadType: 'highway' },
+  'alleppey|poovar': { distanceKm: 175, drivingTimeHrs: 4.75, roadType: 'highway' },
+  'alleppey|trivandrum': { distanceKm: 150, drivingTimeHrs: 4.0, roadType: 'highway' },
   'cochin|kovalam': { distanceKm: 215, drivingTimeHrs: 5.5, roadType: 'highway' },
+  'cochin|trivandrum': { distanceKm: 210, drivingTimeHrs: 5.25, roadType: 'highway', notes: 'via NH 66' },
   'trivandrum|kovalam': { distanceKm: 16, drivingTimeHrs: 0.5, roadType: 'urban' },
+  'trivandrum|poovar': { distanceKm: 30, drivingTimeHrs: 0.85, roadType: 'urban' },
+  'kovalam|poovar': { distanceKm: 18, drivingTimeHrs: 0.5, roadType: 'urban' },
   'kovalam|kanyakumari': { distanceKm: 85, drivingTimeHrs: 2.5, roadType: 'highway' },
+  'poovar|kanyakumari': { distanceKm: 75, drivingTimeHrs: 2.25, roadType: 'highway', notes: 'via Nagercoil' },
+  'trivandrum|kanyakumari': { distanceKm: 90, drivingTimeHrs: 2.5, roadType: 'highway', notes: 'via NH 66' },
   'cochin|kumarakom': { distanceKm: 55, drivingTimeHrs: 1.5, roadType: 'highway' },
   'cochin|wayanad': { distanceKm: 250, drivingTimeHrs: 6.5, roadType: 'mountain' },
   'bangalore|mysore': { distanceKm: 145, drivingTimeHrs: 2.5, roadType: 'expressway', notes: 'via 10-lane Expy' },
@@ -178,63 +193,174 @@ const INTER_CITY_DISTANCES: Record<string, RouteDistanceInfo> = {
 };
 
 // ── 2. City Normalizer & Corridor Lookup Helper ──
+interface CityDefinition {
+  key: string;
+  display: string;
+  pattern: RegExp;
+}
+
+const KNOWN_CITIES: CityDefinition[] = [
+  { key: 'varanasi', display: 'Varanasi', pattern: /\b(?:varanasi|kashi|banaras)\b/i },
+  { key: 'prayagraj', display: 'Prayagraj', pattern: /\b(?:prayagraj|prayag|allahabad)\b/i },
+  { key: 'chitrakoot', display: 'Chitrakoot', pattern: /\b(?:chitrakoot|chitrakut)\b/i },
+  { key: 'ayodhya', display: 'Ayodhya', pattern: /\b(?:ayodhya|faizabad)\b/i },
+  { key: 'sarnath', display: 'Sarnath', pattern: /\bsarnath\b/i },
+  { key: 'bodhgaya', display: 'Bodhgaya', pattern: /\bbodh\s*gaya|bodhgaya\b/i },
+  { key: 'lucknow', display: 'Lucknow', pattern: /\blucknow\b/i },
+  { key: 'mathura', display: 'Mathura', pattern: /\bmathura\b/i },
+  { key: 'vrindavan', display: 'Vrindavan', pattern: /\bvrindavan\b/i },
+  { key: 'agra', display: 'Agra', pattern: /\bagra\b/i },
+  { key: 'delhi', display: 'Delhi', pattern: /\b(?:new\s*delhi|delhi)\b/i },
+  { key: 'haridwar', display: 'Haridwar', pattern: /\bharidwar\b/i },
+  { key: 'rishikesh', display: 'Rishikesh', pattern: /\brishikesh\b/i },
+  { key: 'dehradun', display: 'Dehradun', pattern: /\bdehradun\b/i },
+  { key: 'mussoorie', display: 'Mussoorie', pattern: /\bmussoorie\b/i },
+  { key: 'nainital', display: 'Nainital', pattern: /\bnainital\b/i },
+  { key: 'corbett', display: 'Jim Corbett', pattern: /\b(?:jim\s*corbett|corbett)\b/i },
+  { key: 'rudraprayag', display: 'Rudraprayag', pattern: /\brudraprayag\b/i },
+  { key: 'kedarnath', display: 'Kedarnath', pattern: /\bkedarnath\b/i },
+  { key: 'badrinath', display: 'Badrinath', pattern: /\bbadrinath\b/i },
+  { key: 'srinagar', display: 'Srinagar', pattern: /\bsrinagar\b/i },
+  { key: 'gulmarg', display: 'Gulmarg', pattern: /\bgulmarg\b/i },
+  { key: 'pahalgam', display: 'Pahalgam', pattern: /\bpahalgam\b/i },
+  { key: 'sonmarg', display: 'Sonmarg', pattern: /\b(?:sonmarg|sonamarg)\b/i },
+  { key: 'kargil', display: 'Kargil', pattern: /\bkargil\b/i },
+  { key: 'leh', display: 'Leh', pattern: /\bleh\b/i },
+  { key: 'nubra', display: 'Nubra Valley', pattern: /\bnubra\b/i },
+  { key: 'pangong', display: 'Pangong Lake', pattern: /\bpangong\b/i },
+  { key: 'chandigarh', display: 'Chandigarh', pattern: /\bchandigarh\b/i },
+  { key: 'shimla', display: 'Shimla', pattern: /\bshimla\b/i },
+  { key: 'manali', display: 'Manali', pattern: /\bmanali\b/i },
+  { key: 'kufri', display: 'Kufri', pattern: /\bkufri\b/i },
+  { key: 'dharamshala', display: 'Dharamshala', pattern: /\b(?:dharamshala|mcleodganj)\b/i },
+  { key: 'dalhousie', display: 'Dalhousie', pattern: /\bdalhousie\b/i },
+  { key: 'amritsar', display: 'Amritsar', pattern: /\bamritsar\b/i },
+  { key: 'jaipur', display: 'Jaipur', pattern: /\bjaipur\b/i },
+  { key: 'jodhpur', display: 'Jodhpur', pattern: /\bjodhpur\b/i },
+  { key: 'jaisalmer', display: 'Jaisalmer', pattern: /\bjaisalmer\b/i },
+  { key: 'udaipur', display: 'Udaipur', pattern: /\budaipur\b/i },
+  { key: 'pushkar', display: 'Pushkar', pattern: /\bpushkar\b/i },
+  { key: 'ranakpur', display: 'Ranakpur', pattern: /\branakpur\b/i },
+  { key: 'ranthambore', display: 'Ranthambore', pattern: /\branthambore\b/i },
+  { key: 'mountabu', display: 'Mount Abu', pattern: /\bmount\s*abu\b/i },
+  { key: 'cochin', display: 'Kochi (Ernakulam)', pattern: /\b(?:cochin|kochi|ernakulam)\b/i },
+  { key: 'munnar', display: 'Munnar', pattern: /\bmunnar\b/i },
+  { key: 'thekkady', display: 'Thekkady', pattern: /\b(?:thekkady|periyar)\b/i },
+  { key: 'kumarakom', display: 'Kumarakom', pattern: /\bkumarakom\b/i },
+  { key: 'alleppey', display: 'Alleppey', pattern: /\b(?:alleppey|alappuzha)\b/i },
+  { key: 'kovalam', display: 'Kovalam', pattern: /\bkovalam\b/i },
+  { key: 'poovar', display: 'Poovar', pattern: /\bpoovar\b/i },
+  { key: 'kanyakumari', display: 'Kanyakumari', pattern: /\b(?:kanyakumari|cape\s*comorin)\b/i },
+  { key: 'trivandrum', display: 'Thiruvananthapuram', pattern: /\b(?:thiruvananthapuram|trivandrum)\b/i },
+  { key: 'wayanad', display: 'Wayanad', pattern: /\bwayanad\b/i },
+  { key: 'bangalore', display: 'Bengaluru', pattern: /\b(?:bengaluru|bangalore)\b/i },
+  { key: 'mysore', display: 'Mysuru', pattern: /\b(?:mysuru|mysore)\b/i },
+  { key: 'coorg', display: 'Coorg', pattern: /\b(?:coorg|kodagu)\b/i },
+  { key: 'ooty', display: 'Ooty', pattern: /\b(?:ooty|udhagamandalam)\b/i },
+  { key: 'kodaikanal', display: 'Kodaikanal', pattern: /\bkodaikanal\b/i },
+  { key: 'madurai', display: 'Madurai', pattern: /\bmadurai\b/i },
+  { key: 'rameshwaram', display: 'Rameshwaram', pattern: /\b(?:rameshwaram|rameswaram)\b/i },
+  { key: 'bhimashankar', display: 'Bhimashankar', pattern: /\bbhimashankar\b/i },
+  { key: 'trimbakeshwar', display: 'Trimbakeshwar', pattern: /\b(?:trimbakeshwar|trimbak)\b/i },
+  { key: 'grishneshwar', display: 'Grishneshwar', pattern: /\bgrishneshwar\b/i },
+  { key: 'ellora', display: 'Ellora', pattern: /\bellora\b/i },
+  { key: 'ajanta', display: 'Ajanta', pattern: /\bajanta\b/i },
+  { key: 'shirdi', display: 'Shirdi', pattern: /\bshirdi\b/i },
+  { key: 'nashik', display: 'Nashik', pattern: /\bnashik\b/i },
+  { key: 'aurangabad', display: 'Chh. Sambhajinagar', pattern: /\b(?:aurangabad|chhatrapati\s*sambhajinagar)\b/i },
+  { key: 'mumbai', display: 'Mumbai', pattern: /\b(?:mumbai|bombay)\b/i },
+  { key: 'pune', display: 'Pune', pattern: /\bpune\b/i },
+  { key: 'mahabaleshwar', display: 'Mahabaleshwar', pattern: /\bmahabaleshwar\b/i },
+  { key: 'indore', display: 'Indore', pattern: /\bindore\b/i },
+  { key: 'ujjain', display: 'Ujjain', pattern: /\bujjain\b/i },
+  { key: 'omkareshwar', display: 'Omkareshwar', pattern: /\bomkareshwar\b/i },
+  { key: 'dubai', display: 'Dubai', pattern: /\bdubai\b/i },
+  { key: 'abudhabi', display: 'Abu Dhabi', pattern: /\b(?:abu\s*dhabi|abudhabi)\b/i },
+  { key: 'almaty', display: 'Almaty', pattern: /\balmaty\b/i },
+  { key: 'baku', display: 'Baku', pattern: /\bbaku\b/i },
+  { key: 'ubud', display: 'Ubud', pattern: /\bubud\b/i },
+  { key: 'denpasar', display: 'Bali', pattern: /\b(?:denpasar|bali)\b/i },
+  { key: 'bangkok', display: 'Bangkok', pattern: /\bbangkok\b/i },
+  { key: 'pattaya', display: 'Pattaya', pattern: /\bpattaya\b/i },
+  { key: 'phuket', display: 'Phuket', pattern: /\bphuket\b/i },
+  { key: 'krabi', display: 'Krabi', pattern: /\bkrabi\b/i },
+  { key: 'singapore', display: 'Singapore', pattern: /\bsingapore\b/i },
+  { key: 'kualalumpur', display: 'Kuala Lumpur', pattern: /\b(?:kuala\s*lumpur|kualalumpur)\b/i },
+];
+
+const CITY_DISPLAY_MAP = new Map<string, string>(KNOWN_CITIES.map((c) => [c.key, c.display]));
+
+function matchKnownCity(raw: string, customDestinations: string[] = []): { key: string; display: string } | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  for (const city of KNOWN_CITIES) {
+    if (city.pattern.test(trimmed)) {
+      return { key: city.key, display: city.display };
+    }
+  }
+  const lower = trimmed.toLowerCase();
+  for (const dest of customDestinations) {
+    const cleanDest = dest.trim();
+    if (cleanDest.length >= 3 && lower.includes(cleanDest.toLowerCase())) {
+      const key = cleanDest.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return { key, display: cleanDest };
+    }
+  }
+  return null;
+}
+
 function normalizeCityName(raw: string): string {
-  if (!raw) return '';
-  const s = raw.toLowerCase().trim();
-  if (/varanasi|kashi|banaras/i.test(s)) return 'varanasi';
-  if (/prayag|allahabad/i.test(s)) return 'prayagraj';
-  if (/chitrakoot|chitrakut/i.test(s)) return 'chitrakoot';
-  if (/ayodhya|faizabad/i.test(s)) return 'ayodhya';
-  if (/sarnath/i.test(s)) return 'sarnath';
-  if (/bodh\s*gaya|bodhgaya/i.test(s)) return 'bodhgaya';
-  if (/lucknow/i.test(s)) return 'lucknow';
-  if (/mathura/i.test(s)) return 'mathura';
-  if (/vrindavan/i.test(s)) return 'vrindavan';
-  if (/agra/i.test(s)) return 'agra';
-  if (/delhi|new\s*delhi/i.test(s)) return 'delhi';
-  if (/haridwar/i.test(s)) return 'haridwar';
-  if (/rishikesh/i.test(s)) return 'rishikesh';
-  if (/srinagar/i.test(s)) return 'srinagar';
-  if (/gulmarg/i.test(s)) return 'gulmarg';
-  if (/pahalgam/i.test(s)) return 'pahalgam';
-  if (/sonmarg|sonamarg/i.test(s)) return 'sonmarg';
-  if (/leh/i.test(s)) return 'leh';
-  if (/nubra/i.test(s)) return 'nubra';
-  if (/pangong/i.test(s)) return 'pangong';
-  if (/shimla/i.test(s)) return 'shimla';
-  if (/manali/i.test(s)) return 'manali';
-  if (/kufri/i.test(s)) return 'kufri';
-  if (/dharamshala|mcleodganj/i.test(s)) return 'dharamshala';
-  if (/dalhousie/i.test(s)) return 'dalhousie';
-  if (/jaipur/i.test(s)) return 'jaipur';
-  if (/jodhpur/i.test(s)) return 'jodhpur';
-  if (/jaisalmer/i.test(s)) return 'jaisalmer';
-  if (/udaipur/i.test(s)) return 'udaipur';
-  if (/pushkar/i.test(s)) return 'pushkar';
-  if (/ranakpur/i.test(s)) return 'ranakpur';
-  if (/cochin|kochi/i.test(s)) return 'cochin';
-  if (/munnar/i.test(s)) return 'munnar';
-  if (/thekkady|periyar/i.test(s)) return 'thekkady';
-  if (/alleppey|alappuzha/i.test(s)) return 'alleppey';
-  if (/kovalam/i.test(s)) return 'kovalam';
-  if (/bhimashankar/i.test(s)) return 'bhimashankar';
-  if (/trimbakeshwar|trimbak/i.test(s)) return 'trimbakeshwar';
-  if (/grishneshwar/i.test(s)) return 'grishneshwar';
-  if (/ellora/i.test(s)) return 'ellora';
-  if (/ajanta/i.test(s)) return 'ajanta';
-  if (/shirdi/i.test(s)) return 'shirdi';
-  if (/aurangabad|chhatrapati\s*sambhajinagar/i.test(s)) return 'aurangabad';
-  if (/mumbai|bombay/i.test(s)) return 'mumbai';
-  if (/pune/i.test(s)) return 'pune';
-  if (/dubai/i.test(s)) return 'dubai';
-  if (/abu\s*dhabi|abudhabi/i.test(s)) return 'abudhabi';
-  if (/almaty/i.test(s)) return 'almaty';
-  if (/baku/i.test(s)) return 'baku';
-  if (/ubud/i.test(s)) return 'ubud';
-  if (/denpasar|bali/i.test(s)) return 'denpasar';
-  if (/bangkok/i.test(s)) return 'bangkok';
-  if (/pattaya/i.test(s)) return 'pattaya';
-  return s.replace(/[^a-z0-9]/g, '');
+  const matched = matchKnownCity(raw);
+  if (matched) return matched.key;
+  return (raw || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function formatDisplayCity(keyOrName: string, fallback = 'Destination'): string {
+  if (!keyOrName) return fallback;
+  const known = CITY_DISPLAY_MAP.get(keyOrName.toLowerCase());
+  if (known) return known;
+  const matched = matchKnownCity(keyOrName);
+  if (matched) return matched.display;
+  const cleaned = keyOrName.replace(/[_-]+/g, ' ').trim();
+  return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : fallback;
+}
+
+function extractOrderedCitiesFromText(text: string, customDestinations: string[] = []): string[] {
+  if (!text) return [];
+  // Strip leading weekday/date noise like "MONDAY, 23 NOVEMBER:" so month names are never confused
+  const stripped = text.replace(/^(?:day\s*0?\d+\s*[|:-]*)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)[^:]*:/i, '').trim();
+  const hits: Array<{ idx: number; key: string }> = [];
+
+  for (const city of KNOWN_CITIES) {
+    const globalRe = new RegExp(city.pattern.source, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = globalRe.exec(stripped)) !== null) {
+      hits.push({ idx: m.index, key: city.key });
+    }
+  }
+
+  for (const dest of customDestinations) {
+    const cleanDest = dest.trim();
+    if (cleanDest.length < 3) continue;
+    const escaped = cleanDest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const customRe = new RegExp(`\\b${escaped}\\b`, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = customRe.exec(stripped)) !== null) {
+      const key = matchKnownCity(cleanDest)?.key || cleanDest.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (!hits.some((h) => Math.abs(h.idx - m!.index) < 3)) {
+        hits.push({ idx: m.index, key });
+      }
+    }
+  }
+
+  hits.sort((a, b) => a.idx - b.idx);
+  const ordered: string[] = [];
+  for (const h of hits) {
+    if (ordered.at(-1) !== h.key) {
+      ordered.push(h.key);
+    }
+  }
+  return ordered;
 }
 
 export function lookupInterCityRoute(cityA: string, cityB: string): RouteDistanceInfo | null {
@@ -260,79 +386,62 @@ function detectDayTransitInfo(
 ): {
   fromCity: string;
   toCity: string;
+  routeCities: string[];
   isInterCity: boolean;
   isArrival: boolean;
   isDeparture: boolean;
-  dayPlaces: string[];
 } {
-  const fullDayText = `${dayTitle} ${dayDesc} ${(items || []).map(i => `${i.title || ''} ${i.description || ''}`).join(' ')}`.toLowerCase();
+  const isArrival = dayNum === 1 || /\b(arrival|airport\s*(?:pickup|pick-up|meet)|welcome\s*to|station\s*pickup)\b/i.test(dayTitle) || (items || []).some(i => /airport\s*pick|arrival/i.test(i.title || ''));
+  const isDeparture = dayNum === totalDays || /\b(departure|airport\s*drop|station\s*drop|farewell|tour\s*concludes)\b/i.test(dayTitle) || (items || []).some(i => /airport\s*drop|departure/i.test(i.title || ''));
 
-  const isArrival = dayNum === 1 || /arrival|airport\s*(?:pickup|pick-up|meet)|welcome\s*to|station\s*pickup/i.test(dayTitle) || (items || []).some(i => /airport\s*pick|arrival/i.test(i.title || ''));
-  const isDeparture = dayNum === totalDays || /departure|airport\s*drop|station\s*drop|farewell|tour\s*concludes/i.test(dayTitle) || (items || []).some(i => /airport\s*drop|departure/i.test(i.title || ''));
+  // 1. Primary strategy: extract ordered known cities directly from the day title
+  const titleCities = extractOrderedCitiesFromText(dayTitle, destinationsList);
 
-  // Detect transfer phrases like "Varanasi to Prayagraj" or "Transfer Ayodhya to Varanasi" or "Prayagraj to Chitrakoot"
-  const transferMatch = fullDayText.match(/(?:transfer|drive|proceed|travel)\s+(?:from\s+)?([a-z\s]+?)\s+(?:to|towards)\s+([a-z\s]+?)(?:via|airport|hotel|\.|\n|$)/i) ||
-                        fullDayText.match(/([a-z\s]+?)\s+to\s+([a-z\s]+?)(?:transfer|excursion|drive|road|\.|\n|$)/i) ||
-                        dayTitle.match(/([a-z\s]+?)\s+to\s+([a-z\s]+?)(?:\(|$)/i);
-
+  let routeCities: string[] = [];
   let fromCity = currentCity;
   let toCity = currentCity;
 
-  if (transferMatch) {
-    const rawA = transferMatch[1].trim();
-    const rawB = transferMatch[2].trim();
-    const candA = normalizeCityName(rawA);
-    const candB = normalizeCityName(rawB);
-    if (candA && candB && candA !== candB) {
-      fromCity = candA;
-      toCity = candB;
-    } else if (candB && candB !== fromCity) {
-      toCity = candB;
+  if (titleCities.length >= 2) {
+    routeCities = titleCities;
+    fromCity = titleCities[0];
+    toCity = titleCities.at(-1)!;
+  } else if (titleCities.length === 1) {
+    const mentioned = titleCities[0];
+    if (mentioned !== currentCity && !isArrival) {
+      fromCity = currentCity;
+      toCity = mentioned;
+      routeCities = [currentCity, mentioned];
+    } else {
+      fromCity = mentioned;
+      toCity = mentioned;
+      routeCities = [mentioned];
+    }
+  } else {
+    // 2. Fallback: look for verified known cities across item titles (hotels & transport)
+    const itemText = (items || []).map(i => `${i.title || ''}`).join(' ');
+    const itemCities = extractOrderedCitiesFromText(`${itemText} ${dayDesc}`, destinationsList);
+    if (itemCities.length >= 2) {
+      routeCities = itemCities;
+      fromCity = itemCities[0];
+      toCity = itemCities.at(-1)!;
+    } else if (itemCities.length === 1 && itemCities[0] !== currentCity && !isArrival) {
+      fromCity = currentCity;
+      toCity = itemCities[0];
+      routeCities = [currentCity, itemCities[0]];
+    } else {
+      routeCities = [currentCity];
     }
   }
 
-  // Check if an explicit destination is mentioned like "Drive to Chitrakoot"
-  if (toCity === fromCity) {
-    const toMatch = fullDayText.match(/(?:to|towards|drive to|proceed to|transfer to)\s+([a-z]+)/i);
-    if (toMatch) {
-      const cand = normalizeCityName(toMatch[1]);
-      if (cand && cand !== fromCity) {
-        toCity = cand;
-      }
-    }
-  }
-
-  // If arrival day and no explicit transfer to another city, stay in arrival city
-  if (isArrival && (!transferMatch || fromCity === toCity)) {
-    toCity = fromCity;
-  }
-
-  // Fallback checks from text
-  const cityKeywords = [
-    'varanasi', 'prayagraj', 'chitrakoot', 'ayodhya', 'sarnath', 'bodhgaya', 'lucknow',
-    'delhi', 'agra', 'jaipur', 'jodhpur', 'jaisalmer', 'udaipur', 'pushkar',
-    'srinagar', 'gulmarg', 'pahalgam', 'sonmarg', 'leh', 'nubra', 'pangong',
-    'shimla', 'manali', 'dharamshala', 'dalhousie', 'cochin', 'munnar', 'thekkady',
-    'alleppey', 'kovalam', 'mumbai', 'pune', 'shirdi', 'nashik', 'bhimashankar',
-    'aurangabad', 'ellora', 'dubai', 'abudhabi', 'almaty', 'baku', 'ubud'
-  ];
-
-  const matchedCities: string[] = [];
-  cityKeywords.forEach(c => {
-    if (new RegExp(`\\b${c}\\b`, 'i').test(fullDayText)) {
-      matchedCities.push(c);
-    }
-  });
-
-  const isInterCity = !!(fromCity && toCity && fromCity !== toCity);
+  const isInterCity = routeCities.length >= 2 && routeCities[0] !== routeCities.at(-1);
 
   return {
     fromCity,
     toCity,
+    routeCities,
     isInterCity,
     isArrival,
     isDeparture,
-    dayPlaces: matchedCities
   };
 }
 
@@ -354,7 +463,8 @@ export function calculateTransitMatrix(
   let cumulativeMinKm = 0;
   let cumulativeMaxKm = 0;
 
-  let currentCity = normalizeCityName(destinationNames[0] || tripDetails.destination || 'Destination');
+  const firstCityMatch = matchKnownCity(destinationNames[0] || tripDetails.destination || '', destinationNames);
+  let currentCity = firstCityMatch?.key || normalizeCityName(destinationNames[0] || tripDetails.destination || 'Destination');
 
   itineraryList.forEach((dayObj) => {
     const dNum = dayObj.day;
@@ -363,10 +473,7 @@ export function calculateTransitMatrix(
     const items = dayObj.items || [];
 
     const transitInfo = detectDayTransitInfo(dNum, daysCount, title, desc, items, destinationNames, currentCity);
-    const { fromCity, toCity, isInterCity, isArrival, isDeparture } = transitInfo;
-
-    // Check if an inter-city highway corridor exists between fromCity and toCity
-    const corridor = isInterCity ? lookupInterCityRoute(fromCity, toCity) : null;
+    const { fromCity, toCity, routeCities, isInterCity, isArrival, isDeparture } = transitInfo;
 
     let routeLabel = '';
     let approxDistance = '';
@@ -374,73 +481,81 @@ export function calculateTransitMatrix(
     let minKm = 0;
     let maxKm = 0;
 
-    const capitalize = (s: string) => s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
-    const displayFrom = capitalize(fromCity || destinationNames[0] || tripDetails.destination || 'Destination');
-    const displayTo = capitalize(toCity || displayFrom);
+    const fallbackCity = destinationNames[0] || tripDetails.destination || 'Destination';
+    const displayFrom = formatDisplayCity(fromCity, fallbackCity);
+    const displayTo = formatDisplayCity(toCity, displayFrom);
 
-    if (isArrival && !isInterCity) {
-      // ── Day 1 / Arrival Day ──
+    if (routeCities.length >= 2 && (isInterCity || routeCities.length > 2)) {
+      // Multi-leg or single-leg inter-city corridor calculation
+      let legKmTotal = 0;
+      let legHrsTotal = 0;
+      let missingLegs = 0;
+      let hasMountain = false;
+
+      for (let i = 0; i < routeCities.length - 1; i++) {
+        const leg = lookupInterCityRoute(routeCities[i], routeCities[i + 1]);
+        if (leg) {
+          legKmTotal += leg.distanceKm;
+          legHrsTotal += leg.drivingTimeHrs;
+          if (leg.roadType === 'mountain') hasMountain = true;
+        } else {
+          missingLegs++;
+        }
+      }
+
+      if (missingLegs > 0) {
+        legKmTotal += missingLegs * 110;
+        legHrsTotal += missingLegs * 3.0;
+      }
+
+      minKm = Math.round(legKmTotal * 1.05);
+      maxKm = Math.round(legKmTotal * 1.18);
+      approxDistance = `~${minKm}-${maxKm} Km`;
+
+      const minHrs = Math.round(legHrsTotal * 10) / 10;
+      const maxHrs = Math.round((legHrsTotal * 1.25) * 10) / 10;
+
+      const legNames = routeCities.map((c) => formatDisplayCity(c, fallbackCity));
+      if (isDeparture) {
+        routeLabel = `${legNames.join('  ->  ')} Airport / Station Drop`;
+        travelTime = `${minHrs}-${maxHrs} Hrs highway transit + Departure buffer`;
+      } else if (isArrival) {
+        routeLabel = `${legNames.join('  ->  ')} (Scenic Arrival Transit)`;
+        travelTime = `${minHrs}-${maxHrs} Hrs ${hasMountain ? 'mountain ' : ''}driving + Scenic stops`;
+      } else {
+        routeLabel = `${legNames.join('  ->  ')}`;
+        travelTime = `${minHrs}-${maxHrs} Hrs ${hasMountain ? 'scenic ghat ' : 'highway '}driving + Sightseeing`;
+      }
+    } else if (isArrival) {
+      // ── Day 1 / Local Arrival Day ──
       minKm = 35;
       maxKm = 50;
       approxDistance = `~${minKm}-${maxKm} Km`;
-      routeLabel = `${displayFrom} Airport / Station  ->  Hotel  ->  Local Darshan & Evening Aarti`;
-      travelTime = 'Local sightseeing / 3-4 Hrs mobility (excl. darshan)';
-    } else if (isDeparture && !isInterCity) {
-      // ── Last Day / Departure Day ──
+      routeLabel = `${displayFrom} Airport / Station  ->  Hotel  ->  Local Sightseeing`;
+      travelTime = 'Local sightseeing / 3-4 Hrs mobility';
+    } else if (isDeparture) {
+      // ── Last Day / Local Departure Day ──
       minKm = 30;
       maxKm = 45;
       approxDistance = `~${minKm}-${maxKm} Km`;
-      routeLabel = `${displayFrom} Sightseeing / Temple Visit  ->  Airport / Station Departure Transfer`;
-      travelTime = 'Local transfer + 2-Hr flight check-in safety buffer';
-    } else if (isInterCity && corridor) {
-      // ── Inter-City Highway Route with Verified Distances ──
-      const baseDistance = corridor.distanceKm;
-      // Add realistic local sightseeing & hotel detour buffer (20-30 km)
-      minKm = Math.round(baseDistance * 1.05);
-      maxKm = Math.round(baseDistance * 1.18);
-      approxDistance = `~${minKm}-${maxKm} Km`;
-
-      const minDriveTime = corridor.drivingTimeHrs;
-      const maxDriveTime = Math.round((corridor.drivingTimeHrs * 1.25) * 10) / 10;
-
-      if (isDeparture) {
-        routeLabel = `${displayFrom} Check-Out  ->  En-route Highway Transit  ->  ${displayTo} Airport Drop`;
-        travelTime = `${minDriveTime}-${maxDriveTime} Hrs highway transit + Departure buffer`;
-      } else {
-        routeLabel = `${displayFrom}  ->  Highway Transit (${corridor.notes || 'Scenic Route'})  ->  ${displayTo} (Stay)`;
-        travelTime = `${minDriveTime}-${maxDriveTime} Hrs driving excluding darshan/sightseeing`;
-      }
-    } else if (isInterCity && !corridor) {
-      // Generic inter-city fallback with sensible estimate
-      minKm = 120;
-      maxKm = 150;
-      approxDistance = `~${minKm}-${maxKm} Km`;
-      routeLabel = `${displayFrom}  ->  Inter-City Excursion  ->  ${displayTo}`;
-      travelTime = '3.5-4.5 Hrs driving + Local sightseeing';
+      routeLabel = `${displayFrom} Check-Out  ->  Airport / Station Departure Transfer`;
+      travelTime = 'Local transfer + 2-Hr check-in safety buffer';
     } else {
       // ── Full Day Local Sightseeing & Excursion within Same City ──
-      const isMountain = /gulmarg|pahalgam|sonmarg|solang|rohtang|kufri|munnar|ooty|mussoorie/i.test(title) ||
-                         /gulmarg|pahalgam|sonmarg|solang|rohtang|kufri|munnar|ooty|mussoorie/i.test(displayFrom);
+      const isMountain = /gulmarg|pahalgam|sonmarg|solang|rohtang|kufri|munnar|ooty|mussoorie|wayanad|kodaikanal/i.test(`${title} ${displayFrom}`);
 
       if (isMountain) {
         minKm = 45;
         maxKm = 65;
         approxDistance = `~${minKm}-${maxKm} Km`;
-        routeLabel = `${displayFrom}: Excursion & Viewpoint Circuits`;
-        travelTime = 'Mountain ghat driving (3-4 Hrs) + Activities';
+        routeLabel = `${displayFrom}: Local Viewpoints & Tea / Valley Circuits`;
+        travelTime = 'Mountain driving (3-4 Hrs) + Sightseeing';
       } else {
         minKm = 45;
         maxKm = 65;
         approxDistance = `~${minKm}-${maxKm} Km`;
-        routeLabel = `${displayFrom}: Full Day Heritage Darshan & Local Sightseeing`;
-        travelTime = 'Full Day Dedicated Mobility (4-5 Hrs active driving)';
-      }
-    }
-
-    // Refine routeLabel if title has specific descriptive details
-    if (title && !title.toLowerCase().includes('day ') && title.length > 10 && title.length < 75) {
-      if (title.includes('->') || title.includes(' to ')) {
-        routeLabel = title.replace(/\s*->\s*/g, '  ->  ');
+        routeLabel = `${displayFrom}: Full-Day Heritage & Local Sightseeing`;
+        travelTime = 'Dedicated local mobility (4-5 Hrs active driving)';
       }
     }
 
@@ -455,7 +570,7 @@ export function calculateTransitMatrix(
     ]);
 
     // Update current city for next day if this day moved cities
-    if (isInterCity && toCity) {
+    if (toCity) {
       currentCity = toCity;
     }
   });

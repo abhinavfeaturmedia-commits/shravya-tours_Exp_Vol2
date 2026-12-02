@@ -574,6 +574,7 @@ export const BrandDatePicker = React.forwardRef<HTMLInputElement, BrandDatePicke
         ? createPortal(
             isMobileViewport ? (
               <div
+                data-portal-popup="true"
                 className="fixed inset-0 z-[500] flex items-end justify-center bg-slate-950/60 backdrop-blur-sm animate-in fade-in duration-150"
                 onClick={() => closePicker(true)}
               >
@@ -611,6 +612,7 @@ export const BrandDatePicker = React.forwardRef<HTMLInputElement, BrandDatePicke
               <div
                 ref={panelRef}
                 id={dialogId}
+                data-portal-popup="true"
                 role="dialog"
                 aria-modal="false"
                 aria-label={labelText || rest['aria-label'] || defaultPlaceholder}
@@ -630,7 +632,7 @@ export const BrandDatePicker = React.forwardRef<HTMLInputElement, BrandDatePicke
                 {calendarContent}
               </div>
             ),
-            document.body
+            triggerRef.current?.closest('dialog') || document.body
           )
         : null;
 

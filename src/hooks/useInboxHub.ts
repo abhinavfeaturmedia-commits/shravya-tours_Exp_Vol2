@@ -227,6 +227,28 @@ export const useInboxHub = () => {
     refetchInterval: 30000,
   });
 
+  // Fetch Customer Cancellation & Reschedule Requests
+  const { data: customerRequests = { cancellations: [], reschedules: [] }, refetch: refetchCustomerRequests } = useQuery<{
+    cancellations: any[];
+    reschedules: any[];
+  }>({
+    queryKey: ['admin-customer-requests'],
+    queryFn: async () => {
+      try {
+        const token = localStorage.getItem('shravya_jwt');
+        const API_BASE = import.meta.env.VITE_API_URL || '';
+        const res = await fetch(`${API_BASE}/api/admin/customer-requests`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (!res.ok) return { cancellations: [], reschedules: [] };
+        return await res.json();
+      } catch {
+        return { cancellations: [], reschedules: [] };
+      }
+    },
+    refetchInterval: 30000,
+  });
+
   // Combine and normalize all pending items
   const allItems = useMemo<UnifiedInboxItem[]>(() => {
     const items: UnifiedInboxItem[] = [];
@@ -583,6 +605,82 @@ export const useInboxHub = () => {
       });
     });
 
+    // 4b. Customer Portal Cancellation & Reschedule Requests
+    const crCancellations = Array.isArray(customerRequests?.cancellations) ? customerRequests.cancellations : [];
+    const crReschedules = Array.isArray(customerRequests?.reschedules) ? customerRequests.reschedules : [];
+
+    crCancellations.forEach((cr: any) => {
+      const statusNorm = cr.status === 'Approved' ? 'Approved' : cr.status === 'Rejected' ? 'Rejected' : 'Pending';
+      items.push({
+        id: `cust_cancel_${cr.id}`,
+        originalId: cr.id,
+        category: 'operations',
+        categoryLabel: 'Customer Requests',
+        type: 'Customer Cancellation Request',
+        title: `Cancel Booking: ${cr.booking_title || '#' + cr.booking_id}`,
+        subtitle: `Reason: "${cr.reason || 'Requested via Customer Portal'}"`,
+        requesterName: cr.customer_name || cr.customer_email || 'Customer',
+        requesterEmail: cr.customer_email,
+        requesterPhone: cr.customer_phone,
+        requesterInitials: getInitials(cr.customer_name || 'CU'),
+        avatarColor: getAvatarColor(cr.customer_name || cr.id),
+        activityIcon: 'cancel_schedule_send',
+        iconBgColor: 'bg-rose-600 text-white',
+        amount: cr.total_price ? Number(cr.total_price) : undefined,
+        referenceCode: `CXL-${String(cr.id).slice(0, 6).toUpperCase()}`,
+        priority: 'Urgent',
+        status: statusNorm,
+        createdAt: cr.created_at || new Date().toISOString(),
+        timeAgo: formatRelativeTime(cr.created_at),
+        starred: starredIds.includes(`cust_cancel_${cr.id}`),
+        deepLinkUrl: `/admin/bookings?id=${cr.booking_id}`,
+        resolutionNote: cr.admin_note,
+        resolvedAt: cr.resolved_at,
+        metadata: { ...cr, isCustomerRequest: true, requestKind: 'cancellation' },
+        actions: {
+          canApprove: statusNorm === 'Pending',
+          canReject: statusNorm === 'Pending',
+          customActionLabel: 'Approve Cancellation'
+        }
+      });
+    });
+
+    crReschedules.forEach((rr: any) => {
+      const statusNorm = rr.status === 'Approved' ? 'Approved' : rr.status === 'Rejected' ? 'Rejected' : 'Pending';
+      items.push({
+        id: `cust_resched_${rr.id}`,
+        originalId: rr.id,
+        category: 'operations',
+        categoryLabel: 'Customer Requests',
+        type: 'Customer Reschedule Request',
+        title: `Reschedule: ${rr.booking_title || '#' + rr.booking_id}`,
+        subtitle: `New Date: ${formatCleanDate(rr.requested_date)} • Reason: "${rr.reason || 'Requested via Portal'}"`,
+        requesterName: rr.customer_name || rr.customer_email || 'Customer',
+        requesterEmail: rr.customer_email,
+        requesterPhone: rr.customer_phone,
+        requesterInitials: getInitials(rr.customer_name || 'CU'),
+        avatarColor: getAvatarColor(rr.customer_name || rr.id),
+        activityIcon: 'edit_calendar',
+        iconBgColor: 'bg-amber-600 text-white',
+        amount: rr.total_price ? Number(rr.total_price) : undefined,
+        referenceCode: `RSC-${String(rr.id).slice(0, 6).toUpperCase()}`,
+        priority: 'High',
+        status: statusNorm,
+        createdAt: rr.created_at || new Date().toISOString(),
+        timeAgo: formatRelativeTime(rr.created_at),
+        starred: starredIds.includes(`cust_resched_${rr.id}`),
+        deepLinkUrl: `/admin/bookings?id=${rr.booking_id}`,
+        resolutionNote: rr.admin_note,
+        resolvedAt: rr.resolved_at,
+        metadata: { ...rr, isCustomerRequest: true, requestKind: 'reschedule' },
+        actions: {
+          canApprove: statusNorm === 'Pending',
+          canReject: statusNorm === 'Pending',
+          customActionLabel: 'Approve New Date'
+        }
+      });
+    });
+
     // 5. 📞 CRM & SALES: Overdue Follow-ups & Unassigned Inquiries
     fuList.forEach(f => {
       const isPending = f.status === 'Pending' || f.status === 'Scheduled';
@@ -833,7 +931,7 @@ export const useInboxHub = () => {
       if (pDiff !== 0) return pDiff;
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
-  }, [transactions, transfers, leaves, regularizations, rawGrievances, bookings, followUps, leads, partners, kycRecords, tasks, starredIds]);
+  }, [transactions, transfers, leaves, regularizations, rawGrievances, bookings, followUps, leads, partners, kycRecords, tasks, customerRequests, starredIds]);
 
   // Folder Counts
   const counts = useMemo(() => {
@@ -957,6 +1055,21 @@ export const useInboxHub = () => {
         });
         toast.success(`Task marked as completed!`);
       } else if (item.category === 'operations') {
+        if (item.metadata?.isCustomerRequest) {
+          const res = await fetch(`${API_BASE}/api/admin/customer-requests/${item.metadata.requestKind}/${item.originalId}/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ action: 'approve', adminNote: decisionNote })
+          });
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || 'Failed to approve customer request');
+          }
+          await refetchCustomerRequests();
+          if (refreshData) await refreshData();
+          toast.success('Customer request approved and booking updated!');
+          return;
+        }
         if (item.type.includes('Driver Allocation')) {
           const booking = bookings.find(b => b.id === item.originalId);
           if (booking) {
@@ -1102,6 +1215,20 @@ export const useInboxHub = () => {
         });
         toast.success(`Task rejected and cancelled`);
       } else if (item.category === 'operations') {
+        if (item.metadata?.isCustomerRequest) {
+          const res = await fetch(`${API_BASE}/api/admin/customer-requests/${item.metadata.requestKind}/${item.originalId}/resolve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ action: 'reject', adminNote: rejectionReason })
+          });
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || 'Failed to reject customer request');
+          }
+          await refetchCustomerRequests();
+          toast.success('Customer request rejected');
+          return;
+        }
         if (item.type.includes('Voucher Confirmation') || item.type.includes('Supplier')) {
           await api.updateSupplierBooking(item.originalId, {
             bookingStatus: 'Cancelled',
@@ -1201,7 +1328,8 @@ export const useInboxHub = () => {
         queryClient.invalidateQueries({ queryKey: ['staff-regularizations'] }),
         queryClient.invalidateQueries({ queryKey: ['hr-grievances'] }),
         queryClient.invalidateQueries({ queryKey: ['admin-kyc-records'] }),
-        queryClient.invalidateQueries({ queryKey: ['admin-partners-list'] })
+        queryClient.invalidateQueries({ queryKey: ['admin-partners-list'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin-customer-requests'] })
       ]);
       toast.success('Queue synchronized with database!');
     } catch (e: any) {

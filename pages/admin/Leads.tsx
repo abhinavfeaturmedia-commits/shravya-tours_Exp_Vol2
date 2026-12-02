@@ -7,14 +7,14 @@ import { useAuth } from '../../context/AuthContext';
 import { useTransfers } from '../../src/hooks/useTransfers';
 import { TransferRequestModal } from '../../components/ui/TransferRequestModal';
 import { Lead, BookingStatus, FollowUpType, Customer, BookingType, Task } from '../../types'; // Removed unused imports
-import { api } from '../../src/lib/api';
+import { api, LeadLookupCustomer, LeadLookupMatchLead, mapCustomerToLookup, mapLeadToLookupMatch } from '../../src/lib/api';
 import { toast } from 'sonner'; // Use sonner for consistency if available, or keep existing toast
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import {
     Phone, Mail, MapPin, Calendar, Users, Clock, X, Plus, Search,
     ChevronRight, Sparkles, Edit2, Trash2, ArrowRight, MessageCircle,
     FileText, Bell, CheckCircle2, MoreHorizontal, Filter, Save, CalendarDays,
-    ChevronDown, ChevronUp, Lock, AlertCircle, Mic
+    ChevronDown, ChevronUp, Lock, AlertCircle, Mic, UserCheck, Copy, Crown, Ticket, ClipboardPaste
 } from 'lucide-react';
 import { TravelerSelector } from '../../components/ui/TravelerSelector';
 import { StaffMultiSelect } from '../../components/admin/StaffMultiSelect';
@@ -25,13 +25,18 @@ import { DataImportModal, ColumnMapping } from '../../src/components/admin/DataI
 import { SendEmailModal } from '../../components/admin/SendEmailModal';
 import BrandSelect from '../../components/ui/BrandSelect';
 import BrandDatePicker from '../../components/ui/BrandDatePicker';
-import { normalisePhone } from '../../utils/phoneUtils';
+import { normalisePhone, normalisePhoneLast10, phonesMatch } from '../../utils/phoneUtils';
 import { parsePaxString, formatPaxString } from '../../utils/paxUtils';
+import { parseWhatsAppInquiry } from '../../utils/whatsappLeadParser';
+import { getCustomerLoyaltySummary, matchCustomerForLead } from '../../utils/customerHistoryUtils';
+import { todayDateStr } from '../../utils/tourReadiness';
 import { BorderBeam } from 'border-beam';
 import { VoiceBeam, useMicrophone } from 'voice-glow';
 import { TripFormShareButton } from '../../components/admin/TripFormShareButton';
 import { confirmAction } from '../../components/ui/ConfirmDialog';
 import { TripDetailsRequirementsCard } from '../../components/admin/TripDetailsRequirementsCard';
+import { AddLeadTypeDialog } from '../../components/admin/AddLeadTypeDialog';
+import { StageFollowUpDialog } from '../../components/admin/StageFollowUpDialog';
 // import { BulkImportLeadsModal } from '../../components/admin/BulkImportLeadsModal'; // Commented out unused
 
 // Status Badge Component
@@ -52,7 +57,10 @@ const StatusBadge = ({ status }: { status: string }) => {
 };
 
 export const Leads: React.FC = () => {
-    const { addFollowUp, followUps, customers, tasks, updateTask, addTask, deleteTask, updateFollowUp } = useData();
+    const {
+        addFollowUp, followUps, customers, tasks, updateTask, addTask, deleteTask, updateFollowUp,
+        customerMemberships, coupons, membershipPlans, masterLocations, packages
+    } = useData();
     const { leads, addLead, updateLead, deleteLead, addLeadLog, updateLeadLog, deleteLeadLog, convertLeadToBooking, isLoading, refetchLeads } = useLeads();
     const { bookings } = useBookings();
     const { currentUser, staff, hasPermission, canAccess, getModuleScope } = useAuth();
@@ -79,11 +87,35 @@ export const Leads: React.FC = () => {
     const [search, setSearch] = useState('');
     const [modalMode, setModalMode] = useState<'add' | 'edit'>('add');
     const [isModalOpen, setIsModalOpen] = useState(false);
+    const [isAddTypeDialogOpen, setIsAddTypeDialogOpen] = useState(false);
+    const [addTypeInitialStep, setAddTypeInitialStep] = useState<'choose' | 'returning'>('choose');
+    const [isPhoneFieldTouched, setIsPhoneFieldTouched] = useState(false);
+    const [liveLookup, setLiveLookup] = useState<{
+        phoneMatches: LeadLookupCustomer[];
+        nameMatches: LeadLookupCustomer[];
+        leadMatches: LeadLookupMatchLead[];
+        isChecking: boolean;
+        dismissedCustomerKey: string | null;
+        dismissedLeadKey: string | null;
+    }>({
+        phoneMatches: [],
+        nameMatches: [],
+        leadMatches: [],
+        isChecking: false,
+        dismissedCustomerKey: null,
+        dismissedLeadKey: null,
+    });
     const [activeTab, setActiveTab] = useState<'All' | 'New' | 'Warm' | 'Hot' | 'Offer Sent' | 'Converted' | 'Cold'>('All');
     const [isImportModalOpen, setIsImportModalOpen] = useState(false);
     const [isAgendaExpanded, setIsAgendaExpanded] = useState(false);
     const [emailModalLead, setEmailModalLead] = useState<Lead | null>(null);
     const [isConverting, setIsConverting] = useState(false);
+
+    // WhatsApp Paste Auto-Fill & Stage Follow-Up Prompt State
+    const [isPasteBoxOpen, setIsPasteBoxOpen] = useState(false);
+    const [pasteInquiryText, setPasteInquiryText] = useState('');
+    const [autoFilledFields, setAutoFilledFields] = useState<string[]>([]);
+    const [stagePromptState, setStagePromptState] = useState<{ lead: Lead; newStatus: string } | null>(null);
 
     const location = useLocation();
     useEffect(() => {
@@ -100,33 +132,38 @@ export const Leads: React.FC = () => {
         // Handle navigation from Customer Details Drawer -> New Inquiry
         if (location.state?.fromCustomer) {
             const customer = location.state.fromCustomer;
-            // Resolve assigned-to for the current staff member
             const myStaffId = currentUser?.id ||
                 staff.find((s: any) => s.email === currentUser?.email)?.id ||
                 undefined;
-            setLeadForm(prev => ({
-                ...prev,
+            const isSameWa = customer.isWhatsappSame !== undefined ? customer.isWhatsappSame : true;
+            setLeadForm({
+                status: 'New',
+                travelers: '2 Adults',
+                paxAdult: 2,
+                paxChild: 0,
+                paxInfant: 0,
                 // Contact info — all fields from customer profile
-                customerId:         customer.id,
-                name:               customer.name,
-                email:              customer.email,
-                phone:              customer.phone,
-                altPhone:           customer.altPhone       || '',
-                whatsapp:           customer.isWhatsappSame
-                                        ? customer.phone
-                                        : (customer.whatsapp || ''),
-                isWhatsappSame:     customer.isWhatsappSame !== undefined
-                                        ? customer.isWhatsappSame
-                                        : true,
+                customerId:                   customer.id,
+                isReturningCustomer:          true,
+                matchedCustomerName:          customer.name,
+                matchedCustomerType:          customer.type,
+                matchedCustomerBookingsCount: customer.bookingsCount,
+                name:                         customer.name,
+                email:                        customer.email || '',
+                phone:                        customer.phone || '',
+                altPhone:                     customer.altPhone || '',
+                whatsapp:                     isSameWa ? (customer.phone || '') : (customer.whatsapp || ''),
+                isWhatsappSame:               isSameWa,
                 // Addresses
-                location:           customer.location      || '',
-                residentialAddress: customer.address       || '',
-                officeAddress:      customer.officeAddress  || '',
+                location:                     customer.location || '',
+                residentialAddress:           customer.address || '',
+                officeAddress:                customer.officeAddress || '',
                 // Meta
-                source:             'Existing Customer',
+                source:                       'Existing Customer',
                 // Auto-assign to the staff member creating this lead
-                assignedTo:         myStaffId,
-            }));
+                assignedTo:                   myStaffId,
+                assignedStaffIds:             myStaffId ? [myStaffId] : [],
+            });
             setModalMode('add');
             setIsModalOpen(true);
 
@@ -237,6 +274,112 @@ export const Leads: React.FC = () => {
     }, []);
 
     const selectedLead = leads.find(l => l.id === selectedLeadId);
+    const selectedLeadCustomer = useMemo(
+        () => matchCustomerForLead(selectedLead, customers),
+        [selectedLead, customers]
+    );
+    const selectedLeadLoyalty = useMemo(() => {
+        if (!selectedLead) return null;
+        const cid = selectedLead.customerId || selectedLeadCustomer?.id;
+        if (!cid && !selectedLead.isReturningCustomer) return null;
+        return getCustomerLoyaltySummary(
+            cid,
+            customerMemberships,
+            coupons,
+            membershipPlans,
+            selectedLead.potentialValue || 0
+        );
+    }, [selectedLead, selectedLeadCustomer, customerMemberships, coupons, membershipPlans]);
+
+    const knownDestinations = useMemo(() => {
+        const locs = (masterLocations || []).map((loc: any) => loc.name).filter(Boolean);
+        const pkgs = (packages || []).map((pkg: any) => pkg.location).filter(Boolean);
+        return Array.from(new Set([...locs, ...pkgs]));
+    }, [masterLocations, packages]);
+
+    const maybePromptStageFollowUp = useCallback((lead: Lead, newStatus: string) => {
+        if (!['Warm', 'Hot', 'Offer Sent'].includes(newStatus)) return;
+        if (lead.status === newStatus) return;
+        const todayStart = todayDateStr();
+        const hasUpcomingPending = (followUps || []).some(f => {
+            if (String(f.leadId) !== String(lead.id)) return false;
+            if (f.status !== 'Pending' && f.status !== 'Scheduled') return false;
+            const fDay = f.scheduledAt ? String(f.scheduledAt).split('T')[0] : '';
+            return fDay >= todayStart;
+        });
+        if (!hasUpcomingPending) {
+            setStagePromptState({ lead: { ...lead, status: newStatus as any }, newStatus });
+        }
+    }, [followUps]);
+
+    const handleScheduleStageFollowUp = useCallback(async (payload: {
+        lead: Lead;
+        scheduledAt: string;
+        type: FollowUpType;
+        description: string;
+    }) => {
+        await addFollowUp({
+            id: `FU-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            leadId: payload.lead.id,
+            leadName: payload.lead.name,
+            type: payload.type,
+            status: 'Pending',
+            scheduledAt: payload.scheduledAt,
+            reminderEnabled: true,
+            description: payload.description,
+            priority: payload.lead.status === 'Hot' ? 'High' : 'Medium',
+            createdAt: new Date().toISOString(),
+            assignedTo: payload.lead.assignedTo || currentUser?.id,
+        } as any);
+        toast.success(`Follow-up reminder set for ${payload.lead.name}!`);
+    }, [addFollowUp, currentUser]);
+
+    const handleApplyWhatsAppPaste = useCallback((textToParse?: string) => {
+        const raw = textToParse !== undefined ? textToParse : pasteInquiryText;
+        if (!raw.trim()) {
+            toast.error('Paste a WhatsApp or inquiry message first.');
+            return;
+        }
+        const parsed = parseWhatsAppInquiry(raw, knownDestinations);
+        if (parsed.filledFields.length === 0) {
+            toast.info('Could not recognize standard phone, dates, or destination patterns. You can still type them below.');
+            return;
+        }
+
+        setLeadForm(prev => {
+            const isLinkedCustomer = Boolean(prev.customerId);
+            const nextPhone = !isLinkedCustomer && parsed.phone ? parsed.phone : prev.phone;
+            const nextWhatsapp = !isLinkedCustomer && parsed.phone && (prev.isWhatsappSame ?? true)
+                ? parsed.phone
+                : prev.whatsapp;
+            return {
+                ...prev,
+                ...(!isLinkedCustomer && parsed.name ? { name: parsed.name } : {}),
+                ...(!isLinkedCustomer && parsed.email ? { email: parsed.email } : {}),
+                ...(nextPhone ? { phone: nextPhone, whatsapp: nextWhatsapp } : {}),
+                ...(parsed.destination ? { destination: parsed.destination } : {}),
+                ...(!isLinkedCustomer && parsed.location ? { location: parsed.location } : {}),
+                ...(parsed.travelers ? {
+                    travelers: parsed.travelers,
+                    paxAdult: parsed.paxAdult ?? prev.paxAdult,
+                    paxChild: parsed.paxChild ?? prev.paxChild,
+                    paxInfant: parsed.paxInfant ?? prev.paxInfant,
+                } : {}),
+                ...(parsed.startDate ? { startDate: parsed.startDate } : {}),
+                ...(parsed.endDate ? { endDate: parsed.endDate } : {}),
+                ...(parsed.budget ? { budget: parsed.budget } : {}),
+                ...(parsed.potentialValue ? { potentialValue: parsed.potentialValue } : {}),
+                ...(parsed.preferences && !prev.preferences ? { preferences: parsed.preferences } : {}),
+                source: (!prev.source || prev.source === 'Manual Entry') ? 'WhatsApp' : prev.source,
+            };
+        });
+
+        if (parsed.phone || parsed.email) {
+            setIsPhoneFieldTouched(true);
+        }
+        setAutoFilledFields(parsed.filledFields);
+        toast.success(`Auto-filled ${parsed.filledFields.join(', ')}!`);
+    }, [pasteInquiryText, knownDestinations]);
     const linkedBooking = useMemo(() => getLinkedBooking(selectedLead), [getLinkedBooking, selectedLead]);
     const isLeadLockedToBooking = Boolean(
         (selectedLead?.status === 'Converted' || Boolean(selectedLead?.convertedBookingId)) &&
@@ -570,6 +713,7 @@ export const Leads: React.FC = () => {
                 });
             }
             toast.success(`Stage updated to ${newStatus}`);
+            maybePromptStageFollowUp(lead, newStatus);
         } catch (err: any) {
             toast.error(err.message || 'Failed to update stage');
         }
@@ -664,8 +808,214 @@ export const Leads: React.FC = () => {
         }
     };
 
+    const [isSubmittingLead, setIsSubmittingLead] = useState(false);
+
+    const resolveDefaultStaffId = useCallback(() => {
+        return currentUser?.id ||
+            staff.find((s: any) => s.email === currentUser?.email)?.id ||
+            undefined;
+    }, [currentUser, staff]);
+
+    const applyCustomerToLeadForm = useCallback((
+        customer: LeadLookupCustomer | Customer,
+        options?: { preserveTripFields?: boolean }
+    ) => {
+        const myStaffId = resolveDefaultStaffId();
+        const isSameWa = customer.isWhatsappSame !== undefined ? customer.isWhatsappSame : true;
+        const contactFields: Partial<Lead> = {
+            customerId: customer.id,
+            isReturningCustomer: true,
+            matchedCustomerName: customer.name,
+            matchedCustomerType: customer.type,
+            matchedCustomerBookingsCount: Number((customer as any).bookingsCount ?? 0),
+            name: customer.name || '',
+            email: customer.email || '',
+            phone: customer.phone || '',
+            altPhone: customer.altPhone || '',
+            whatsapp: isSameWa ? (customer.phone || '') : (customer.whatsapp || ''),
+            isWhatsappSame: isSameWa,
+            location: customer.location || '',
+            residentialAddress: customer.address || '',
+            officeAddress: customer.officeAddress || '',
+            source: 'Existing Customer',
+        };
+
+        setIsPhoneFieldTouched(false);
+        setLiveLookup(prev => ({
+            ...prev,
+            phoneMatches: [],
+            nameMatches: [],
+            dismissedCustomerKey: null,
+        }));
+
+        if (options?.preserveTripFields) {
+            setLeadForm(prev => ({
+                ...prev,
+                ...contactFields,
+            }));
+        } else {
+            setLeadForm({
+                status: 'New',
+                travelers: '2 Adults',
+                paxAdult: 2,
+                paxChild: 0,
+                paxInfant: 0,
+                assignedTo: myStaffId,
+                assignedStaffIds: myStaffId ? [myStaffId] : [],
+                ...contactFields,
+            });
+        }
+    }, [resolveDefaultStaffId]);
+
+    const contactMatchKey = useMemo(() => {
+        const p1 = normalisePhoneLast10(leadForm.phone);
+        const p2 = normalisePhoneLast10(leadForm.altPhone);
+        const p3 = leadForm.isWhatsappSame ? '' : normalisePhoneLast10(leadForm.whatsapp);
+        const em = (leadForm.email || '').trim().toLowerCase();
+        return `${p1}|${p2}|${p3}|${em}`;
+    }, [leadForm.phone, leadForm.altPhone, leadForm.whatsapp, leadForm.isWhatsappSame, leadForm.email]);
+
+    const activePhoneMatch = liveLookup.dismissedCustomerKey === contactMatchKey
+        ? null
+        : (liveLookup.phoneMatches[0] || null);
+    const activeLeadMatch = liveLookup.dismissedLeadKey === contactMatchKey
+        ? null
+        : (liveLookup.leadMatches[0] || null);
+    const hasTypedEnoughPhoneForCheck = useMemo(() => {
+        const nums = [leadForm.phone, leadForm.altPhone, leadForm.isWhatsappSame ? '' : leadForm.whatsapp]
+            .map(normalisePhoneLast10);
+        return nums.some(n => n.length >= 10 || (isPhoneFieldTouched && n.length >= 8));
+    }, [leadForm.phone, leadForm.altPhone, leadForm.whatsapp, leadForm.isWhatsappSame, isPhoneFieldTouched]);
+
+    // Live phone / name / duplicate-lead detection inside Add Lead modal
+    useEffect(() => {
+        if (!isModalOpen || modalMode !== 'add') return;
+
+        const phone10 = normalisePhoneLast10(leadForm.phone);
+        const alt10 = normalisePhoneLast10(leadForm.altPhone);
+        const wa10 = leadForm.isWhatsappSame ? '' : normalisePhoneLast10(leadForm.whatsapp);
+        const validPhones = [phone10, alt10, wa10].filter((p, idx, arr) =>
+            Boolean(p) && (p.length >= 10 || (isPhoneFieldTouched && p.length >= 8)) && arr.indexOf(p) === idx
+        );
+        const cleanEmail = (leadForm.email || '').trim().toLowerCase();
+        const hasValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail);
+        const cleanName = (leadForm.name || '').trim();
+        const shouldCheckName = !leadForm.customerId && cleanName.length >= 3;
+
+        const localCustomerMatches: LeadLookupCustomer[] = [];
+        const localNameMatches: LeadLookupCustomer[] = [];
+        if (!leadForm.customerId && customers?.length) {
+            for (const c of customers) {
+                const cPhones = [c.phone, c.altPhone, c.whatsapp];
+                const matchedByPhone = validPhones.some(vp => cPhones.some(cp => phonesMatch(vp, cp)));
+                const matchedByEmail = !matchedByPhone && hasValidEmail && (c.email || '').trim().toLowerCase() === cleanEmail;
+                if (matchedByPhone || matchedByEmail) {
+                    localCustomerMatches.push(mapCustomerToLookup(c, matchedByPhone ? 'phone' : 'email'));
+                } else if (shouldCheckName && (c.name || '').toLowerCase().includes(cleanName.toLowerCase())) {
+                    localNameMatches.push(mapCustomerToLookup(c, 'name'));
+                }
+            }
+        }
+
+        const localLeadMatches: LeadLookupMatchLead[] = [];
+        if (validPhones.length > 0 || hasValidEmail) {
+            for (const l of leads) {
+                const lPhones = [l.phone, l.altPhone, l.whatsapp];
+                const pMatch = validPhones.some(vp => lPhones.some(lp => phonesMatch(vp, lp)));
+                const eMatch = hasValidEmail && (l.email || '').trim().toLowerCase() === cleanEmail;
+                if (pMatch || eMatch) {
+                    localLeadMatches.push(mapLeadToLookupMatch(l));
+                }
+            }
+        }
+
+        if (validPhones.length === 0 && !hasValidEmail && !shouldCheckName) {
+            setLiveLookup(prev => ({
+                ...prev,
+                phoneMatches: [],
+                nameMatches: [],
+                leadMatches: [],
+                isChecking: false,
+            }));
+            return;
+        }
+
+        setLiveLookup(prev => ({
+            ...prev,
+            phoneMatches: localCustomerMatches.slice(0, 5),
+            nameMatches: localCustomerMatches.length === 0 ? localNameMatches.slice(0, 5) : [],
+            leadMatches: localLeadMatches.slice(0, 5),
+            isChecking: true,
+        }));
+
+        let cancelled = false;
+        const timer = setTimeout(async () => {
+            try {
+                const res = await api.lookupCustomerForLead({
+                    phone: validPhones.includes(phone10) ? leadForm.phone : undefined,
+                    altPhone: validPhones.includes(alt10) ? leadForm.altPhone : undefined,
+                    whatsapp: validPhones.includes(wa10) ? leadForm.whatsapp : undefined,
+                    email: hasValidEmail ? cleanEmail : undefined,
+                    name: shouldCheckName ? cleanName : undefined,
+                });
+                if (cancelled) return;
+
+                const mergeCustomers = (srv: LeadLookupCustomer[], loc: LeadLookupCustomer[]) => {
+                    const map = new Map<string, LeadLookupCustomer>();
+                    srv.forEach(item => map.set(item.id, item));
+                    loc.forEach(item => { if (!map.has(item.id)) map.set(item.id, item); });
+                    return Array.from(map.values()).slice(0, 5);
+                };
+                const mergeLeads = (srv: LeadLookupMatchLead[], loc: LeadLookupMatchLead[]) => {
+                    const map = new Map<string, LeadLookupMatchLead>();
+                    srv.forEach(item => map.set(item.id, item));
+                    loc.forEach(item => { if (!map.has(item.id)) map.set(item.id, item); });
+                    return Array.from(map.values()).slice(0, 5);
+                };
+
+                const mergedPhoneMatches = !leadForm.customerId
+                    ? mergeCustomers(res.phoneMatches || [], localCustomerMatches)
+                    : [];
+                const mergedNameMatches = !leadForm.customerId && mergedPhoneMatches.length === 0
+                    ? mergeCustomers(res.nameMatches || [], localNameMatches)
+                    : [];
+
+                setLiveLookup(prev => ({
+                    ...prev,
+                    phoneMatches: mergedPhoneMatches,
+                    nameMatches: mergedNameMatches,
+                    leadMatches: mergeLeads(res.leadMatches || [], localLeadMatches),
+                    isChecking: false,
+                }));
+            } catch {
+                if (!cancelled) {
+                    setLiveLookup(prev => ({ ...prev, isChecking: false }));
+                }
+            }
+        }, 240);
+
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [
+        isModalOpen,
+        modalMode,
+        leadForm.customerId,
+        leadForm.phone,
+        leadForm.altPhone,
+        leadForm.whatsapp,
+        leadForm.isWhatsappSame,
+        leadForm.email,
+        leadForm.name,
+        isPhoneFieldTouched,
+        customers,
+        leads,
+    ]);
+
     const handleFormSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (isSubmittingLead) return;
 
         // 1. Date Validation
         if (leadForm.startDate && leadForm.endDate) {
@@ -675,97 +1025,153 @@ export const Leads: React.FC = () => {
             }
         }
 
-        // 2. Duplicate Detection (Only for new leads)
-        if (modalMode === 'add') {
-            const isIntentionalNewInquiry = location.state?.fromCustomer?.id === leadForm.customerId;
-            const formNormPhone = normalisePhone(leadForm.phone);
-            const duplicateLead = !isIntentionalNewInquiry && leads.find(l => {
-                const eMatch = leadForm.email && l.email?.toLowerCase() === leadForm.email.toLowerCase();
-                const lNormPhone = normalisePhone(l.phone);
-                const pMatch = formNormPhone && lNormPhone && (lNormPhone === formNormPhone || (formNormPhone.length >= 10 && lNormPhone.length >= 10 && formNormPhone.slice(-10) === lNormPhone.slice(-10)));
-                return eMatch || pMatch;
-            });
+        // 2. Returning Customer & Duplicate Lead Detection (Only for new unlinked leads)
+        let linkedCustomerOverride: Partial<Lead> = {};
+        if (modalMode === 'add' && !leadForm.customerId) {
+            const cleanEmail = (leadForm.email || '').trim().toLowerCase();
+            const formPhones = [leadForm.phone, leadForm.altPhone, leadForm.isWhatsappSame ? '' : leadForm.whatsapp];
 
-            if (duplicateLead) {
-                const leadRef = duplicateLead.leadNumber 
-                    ? "LD-" + String(duplicateLead.leadNumber).padStart(4, '0') 
-                    : duplicateLead.name;
-                
-                const relatedCustomer = customers?.find((c: Customer) => {
-                    const eMatch = c.email?.toLowerCase() === duplicateLead.email?.toLowerCase();
-                    const cNormPhone = normalisePhone(c.phone);
-                    const pMatch = formNormPhone && cNormPhone && (cNormPhone === formNormPhone || (formNormPhone.length >= 10 && cNormPhone.length >= 10 && cNormPhone.slice(-10) === formNormPhone.slice(-10)));
+            let matchedCustomer: LeadLookupCustomer | null = liveLookup.phoneMatches[0] || null;
+            let duplicateLead: LeadLookupMatchLead | null = liveLookup.leadMatches[0] || null;
+
+            // Fallback live check in case user submitted immediately before debounce finished
+            if (!matchedCustomer && (formPhones.some(p => normalisePhoneLast10(p).length >= 8) || cleanEmail.includes('@'))) {
+                const liveRes = await api.lookupCustomerForLead({
+                    phone: leadForm.phone,
+                    altPhone: leadForm.altPhone,
+                    whatsapp: leadForm.isWhatsappSame ? '' : leadForm.whatsapp,
+                    email: cleanEmail || undefined,
+                }).catch(() => null);
+                if (liveRes) {
+                    matchedCustomer = liveRes.phoneMatches?.[0] || null;
+                    if (!duplicateLead) duplicateLead = liveRes.leadMatches?.[0] || null;
+                }
+            }
+
+            if (!matchedCustomer && customers?.length) {
+                const localCust = customers.find((c: Customer) => {
+                    const eMatch = Boolean(cleanEmail && (c.email || '').trim().toLowerCase() === cleanEmail);
+                    const cPhones = [c.phone, c.altPhone, c.whatsapp];
+                    const pMatch = formPhones.some(fp => cPhones.some(cp => phonesMatch(fp, cp)));
                     return eMatch || pMatch;
                 });
+                if (localCust) {
+                    matchedCustomer = mapCustomerToLookup(localCust);
+                }
+            }
 
-                const tip = relatedCustomer 
-                    ? "\n\n💡 Tip: Open \"" + relatedCustomer.name + "\" in the Customers tab and use \"New Inquiry\" to keep their full history linked."
+            if (!duplicateLead) {
+                const localLead = leads.find(l => {
+                    const eMatch = Boolean(cleanEmail && l.email?.toLowerCase() === cleanEmail);
+                    const lPhones = [l.phone, l.altPhone, l.whatsapp];
+                    const pMatch = formPhones.some(fp => lPhones.some(lp => phonesMatch(fp, lp)));
+                    return eMatch || pMatch;
+                });
+                if (localLead) {
+                    duplicateLead = mapLeadToLookupMatch(localLead);
+                }
+            }
+
+            if (matchedCustomer) {
+                const tripSuffix = matchedCustomer.bookingsCount > 0
+                    ? ` · ${matchedCustomer.bookingsCount} past ${matchedCustomer.bookingsCount === 1 ? 'trip' : 'trips'}`
                     : '';
+                const ok = await confirmAction({
+                    title: 'Returning Customer Detected',
+                    message: `This contact matches existing customer "${matchedCustomer.name}" (${matchedCustomer.phone || matchedCustomer.email}${tripSuffix}).\n\nLink this lead to ${matchedCustomer.name}'s profile so their full history stays connected?`,
+                    confirmLabel: 'Link & Save Lead',
+                    cancelLabel: 'Go Back',
+                    tone: 'warning',
+                });
+                if (!ok) return;
+
+                linkedCustomerOverride = {
+                    customerId: matchedCustomer.id,
+                    isReturningCustomer: true,
+                    matchedCustomerName: matchedCustomer.name,
+                    matchedCustomerType: matchedCustomer.type,
+                    matchedCustomerBookingsCount: matchedCustomer.bookingsCount,
+                    source: (!leadForm.source || leadForm.source === 'Manual Entry') ? 'Existing Customer' : leadForm.source,
+                };
+            } else if (duplicateLead) {
+                const leadRef = duplicateLead.leadNumber
+                    ? "LD-" + String(duplicateLead.leadNumber).padStart(4, '0')
+                    : duplicateLead.name;
 
                 const ok = await confirmAction({
                     title: 'Duplicate Contact Detected',
-                    message: `A lead already exists for this contact (${leadRef}).\nStatus: ${duplicateLead.status}${tip}\n\nCreate a separate lead anyway?`,
+                    message: `A lead already exists for this contact (${leadRef}).\nStatus: ${duplicateLead.status}\n\nCreate a separate lead anyway?`,
                     confirmLabel: 'Create Anyway',
                     tone: 'warning',
                 });
-                if (!ok) {
-                    return;
-                }
+                if (!ok) return;
             }
         }
 
         const now = new Date().toISOString();
-        if (modalMode === 'add') {
-            // Fallback: if assignedTo is still unset, assign to current staff
-            // This is the last safety net before the API call
-            const resolvedAssignedTo = leadForm.assignedTo ||
-                (leadForm.assignedStaffIds && leadForm.assignedStaffIds.length > 0 ? leadForm.assignedStaffIds[0] : undefined) ||
-                currentUser?.id ||
-                staff.find((s: any) => s.email === currentUser?.email)?.id ||
-                undefined;
-            const resolvedStaffIds = leadForm.assignedStaffIds && leadForm.assignedStaffIds.length > 0
-                ? leadForm.assignedStaffIds
-                : (resolvedAssignedTo ? [resolvedAssignedTo] : []);
+        setIsSubmittingLead(true);
+        try {
+            if (modalMode === 'add') {
+                // Fallback: if assignedTo is still unset, assign to current staff
+                // This is the last safety net before the API call
+                const resolvedAssignedTo = leadForm.assignedTo ||
+                    (leadForm.assignedStaffIds && leadForm.assignedStaffIds.length > 0 ? leadForm.assignedStaffIds[0] : undefined) ||
+                    resolveDefaultStaffId();
+                const resolvedStaffIds = leadForm.assignedStaffIds && leadForm.assignedStaffIds.length > 0
+                    ? leadForm.assignedStaffIds
+                    : (resolvedAssignedTo ? [resolvedAssignedTo] : []);
 
-            const newLead: Lead = {
-                id: '', // Will be set by DB (UUID auto-generated + lead_number)
-                addedOn: now,
-                logs: [],
-                avatarColor: 'bg-slate-100 text-slate-600',
-                name: leadForm.name || '',
-                email: leadForm.email || '',
-                phone: leadForm.phone || '',
-                destination: leadForm.destination || '',
-                travelers: leadForm.travelers || '',
-                budget: leadForm.budget || 'Flexible',
-                status: leadForm.status || 'New',
-                type: leadForm.type || 'Tour',
-                priority: 'Medium',
-                source: leadForm.source || 'Manual Entry',
-                potentialValue: Number(leadForm.potentialValue) || 0,
-                ...leadForm,
-                // Override with resolved assignees
-                assignedTo: resolvedAssignedTo,
-                assignedStaffIds: resolvedStaffIds,
-            };
-            addLead(newLead);
-            toast.success('Lead added successfully');
-        } else {
-            const resolvedStaffIds = leadForm.assignedStaffIds !== undefined
-                ? leadForm.assignedStaffIds
-                : (leadForm.assignedTo ? [leadForm.assignedTo] : []);
-            const resolvedPrimary = leadForm.assignedTo || (resolvedStaffIds.length > 0 ? resolvedStaffIds[0] : undefined);
+                const newLead: Lead = {
+                    id: '', // Will be set by DB (UUID auto-generated + lead_number)
+                    addedOn: now,
+                    logs: [],
+                    avatarColor: 'bg-slate-100 text-slate-600',
+                    name: leadForm.name || '',
+                    email: leadForm.email || '',
+                    phone: leadForm.phone || '',
+                    destination: leadForm.destination || '',
+                    travelers: leadForm.travelers || '',
+                    budget: leadForm.budget || 'Flexible',
+                    status: leadForm.status || 'New',
+                    type: leadForm.type || 'Tour',
+                    priority: 'Medium',
+                    source: leadForm.source || 'Manual Entry',
+                    potentialValue: Number(leadForm.potentialValue) || 0,
+                    ...leadForm,
+                    ...linkedCustomerOverride,
+                    isReturningCustomer: Boolean(leadForm.customerId || linkedCustomerOverride.customerId || leadForm.isReturningCustomer),
+                    // Override with resolved assignees
+                    assignedTo: resolvedAssignedTo,
+                    assignedStaffIds: resolvedStaffIds,
+                };
+                await addLead(newLead);
+                toast.success('Lead added successfully');
+            } else {
+                const resolvedStaffIds = leadForm.assignedStaffIds !== undefined
+                    ? leadForm.assignedStaffIds
+                    : (leadForm.assignedTo ? [leadForm.assignedTo] : []);
+                const resolvedPrimary = leadForm.assignedTo || (resolvedStaffIds.length > 0 ? resolvedStaffIds[0] : undefined);
 
-            updateLead(leadForm.id!, {
-                ...leadForm,
-                ...(isFormLeadLocked && formLinkedBooking ? { status: 'Converted' as any, convertedBookingId: formLinkedBooking.id } : {}),
-                assignedTo: resolvedPrimary,
-                assignedStaffIds: resolvedStaffIds,
-                potentialValue: Number(leadForm.potentialValue) || 0
-            });
-            toast.success('Lead updated successfully');
+                const existingLeadBeforeEdit = leads.find(l => l.id === leadForm.id);
+                const nextEditStatus = isFormLeadLocked && formLinkedBooking ? 'Converted' : (leadForm.status || 'New');
+
+                await updateLead(leadForm.id!, {
+                    ...leadForm,
+                    ...(isFormLeadLocked && formLinkedBooking ? { status: 'Converted' as any, convertedBookingId: formLinkedBooking.id } : {}),
+                    assignedTo: resolvedPrimary,
+                    assignedStaffIds: resolvedStaffIds,
+                    potentialValue: Number(leadForm.potentialValue) || 0
+                });
+                if (existingLeadBeforeEdit && existingLeadBeforeEdit.status !== nextEditStatus) {
+                    maybePromptStageFollowUp(existingLeadBeforeEdit, nextEditStatus);
+                }
+            }
+            setIsModalOpen(false);
+        } catch {
+            // Error toast is handled by useLeads mutation onError
+        } finally {
+            setIsSubmittingLead(false);
         }
-        setIsModalOpen(false);
     };
 
     const handleDeleteLead = async () => {
@@ -933,13 +1339,21 @@ export const Leads: React.FC = () => {
         navigate(`/admin/invoices/new?lead_id=${selectedLead.id}&type=Quotation`);
     };
 
-    const openAddModal = () => {
+    const openNewLeadForm = useCallback(() => {
         setModalMode('add');
-        // Default assigned-to to current staff member so non-admin staff
-        // always create leads assigned to themselves (prevents DB assign failure)
-        const myStaffId = currentUser?.id ||
-            staff.find((s: any) => s.email === currentUser?.email)?.id ||
-            undefined;
+        const myStaffId = resolveDefaultStaffId();
+        setIsPhoneFieldTouched(false);
+        setIsPasteBoxOpen(false);
+        setPasteInquiryText('');
+        setAutoFilledFields([]);
+        setLiveLookup({
+            phoneMatches: [],
+            nameMatches: [],
+            leadMatches: [],
+            isChecking: false,
+            dismissedCustomerKey: null,
+            dismissedLeadKey: null,
+        });
         setLeadForm({
             status: 'New',
             travelers: '2 Adults',
@@ -955,7 +1369,22 @@ export const Leads: React.FC = () => {
             assignedTo: myStaffId,
             assignedStaffIds: myStaffId ? [myStaffId] : [],
         });
+        setIsAddTypeDialogOpen(false);
         setIsModalOpen(true);
+    }, [resolveDefaultStaffId]);
+
+    const handleSelectReturningCustomer = useCallback((customer: LeadLookupCustomer) => {
+        const preserveTrip = isModalOpen && modalMode === 'add';
+        applyCustomerToLeadForm(customer, { preserveTripFields: preserveTrip });
+        setModalMode('add');
+        setIsAddTypeDialogOpen(false);
+        setIsModalOpen(true);
+        toast.success(`Loaded returning customer: ${customer.name}`);
+    }, [applyCustomerToLeadForm, isModalOpen, modalMode]);
+
+    const openAddModal = () => {
+        setAddTypeInitialStep('choose');
+        setIsAddTypeDialogOpen(true);
     };
 
     const handleExport = () => {
@@ -2100,6 +2529,90 @@ export const Leads: React.FC = () => {
                         )}
                         {/* ── End Returning Customer Banner ── */}
 
+                        {/* ── Loyalty Memberships & Repeat-Guest Coupons (Idea #5) ── */}
+                        {selectedLeadLoyalty && (
+                            <div className="mb-5 p-3.5 rounded-xl bg-gradient-to-r from-purple-50 via-indigo-50/60 to-amber-50/50 dark:from-purple-950/30 dark:via-indigo-950/20 dark:to-amber-950/20 border border-purple-200/80 dark:border-purple-800/50 space-y-2.5 animate-in fade-in">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2">
+                                        <span className="size-7 rounded-lg bg-purple-600 text-white flex items-center justify-center shrink-0">
+                                            <Crown size={14} aria-hidden="true" />
+                                        </span>
+                                        <div>
+                                            <p className="text-xs font-black text-purple-950 dark:text-purple-200">
+                                                Loyalty Perks &amp; Eligible Discounts
+                                            </p>
+                                            <p className="text-[11px] text-purple-700 dark:text-purple-300">
+                                                {selectedLeadLoyalty.activeMembership ? (
+                                                    <>
+                                                        <span className="font-black">{selectedLeadLoyalty.activeMembership.tier} Member</span>
+                                                        {' · '}{selectedLeadLoyalty.activeMembership.planName}
+                                                        {selectedLeadLoyalty.membershipDiscountLabel ? ` (${selectedLeadLoyalty.membershipDiscountLabel})` : ''}
+                                                        {selectedLeadLoyalty.activeMembership.expiresOn ? ` · Valid till ${String(selectedLeadLoyalty.activeMembership.expiresOn).split('T')[0]}` : ''}
+                                                    </>
+                                                ) : (
+                                                    'No active membership yet — good candidate for a repeat-guest coupon or Silver/Gold plan.'
+                                                )}
+                                            </p>
+                                        </div>
+                                    </div>
+                                    {selectedLeadLoyalty.whatsappOfferText && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const msg = `Hi ${selectedLead.name}! Since you're a valued returning guest with Shrawello Travel Hub, ${selectedLeadLoyalty.whatsappOfferText}`;
+                                                navigator.clipboard.writeText(msg);
+                                                toast.success('Loyalty offer copied — ready to paste in WhatsApp!');
+                                            }}
+                                            className="px-2.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-bold flex items-center gap-1 shadow-xs transition-colors shrink-0"
+                                        >
+                                            <Copy size={12} aria-hidden="true" />
+                                            <span>Copy Offer</span>
+                                        </button>
+                                    )}
+                                </div>
+
+                                {selectedLeadLoyalty.eligibleCoupons.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-purple-200/60 dark:border-purple-800/40">
+                                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-purple-700 dark:text-purple-300 flex items-center gap-1 mr-1">
+                                            <Ticket size={12} aria-hidden="true" />
+                                            Active Coupons:
+                                        </span>
+                                        {selectedLeadLoyalty.eligibleCoupons.slice(0, 4).map(({ coupon, meetsMinAmount }) => {
+                                            const discountText = coupon.discountType === 'Percentage'
+                                                ? `${coupon.discountValue}% OFF`
+                                                : `₹${Number(coupon.discountValue).toLocaleString('en-IN')} OFF`;
+                                            return (
+                                                <button
+                                                    key={coupon.id}
+                                                    type="button"
+                                                    onClick={() => {
+                                                        navigator.clipboard.writeText(coupon.code);
+                                                        toast.success(`Coupon ${coupon.code} copied!`);
+                                                    }}
+                                                    title={
+                                                        meetsMinAmount
+                                                            ? `Click to copy ${coupon.code}`
+                                                            : `Requires min booking ₹${Number(coupon.minBookingAmount).toLocaleString('en-IN')}`
+                                                    }
+                                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors ${
+                                                        meetsMinAmount
+                                                            ? 'bg-white dark:bg-slate-800 border-purple-300 dark:border-purple-700 text-purple-900 dark:text-purple-200 hover:border-purple-500'
+                                                            : 'bg-white/60 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-500'
+                                                    }`}
+                                                >
+                                                    <span className="font-mono font-black">{coupon.code}</span>
+                                                    <span className="text-emerald-600 dark:text-emerald-400">{discountText}</span>
+                                                    {!meetsMinAmount && coupon.minBookingAmount ? (
+                                                        <span className="text-[9px] text-amber-600">Min ₹{Math.round(coupon.minBookingAmount / 1000)}k</span>
+                                                    ) : null}
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
                         {leadModalTab === 'tripForm' ? (
                             <div className="space-y-6 animate-in fade-in pb-6">
                                 <TripDetailsRequirementsCard
@@ -2992,43 +3505,267 @@ export const Leads: React.FC = () => {
             {/* Modals area */}
             {isModalOpen && (
                 <div className="fixed inset-0 z-[200] bg-black/50 flex items-end sm:items-center justify-center sm:p-4 backdrop-blur-sm animate-in fade-in">
-                    <div className="bg-white dark:bg-[#1A2633] rounded-t-3xl sm:rounded-2xl w-full max-w-lg shadow-2xl p-6 animate-in slide-in-from-bottom-4 sm:zoom-in-95 max-h-[95vh] sm:max-h-[90vh] overflow-y-auto">
-                        <div className="flex justify-between items-center mb-6 border-b border-slate-100 dark:border-slate-800 pb-4">
-                            <h3 className="font-bold text-lg text-slate-900 dark:text-white">{modalMode === 'edit' ? 'Edit Lead Details' : 'Add New Lead'}</h3>
-                            <button onClick={() => setIsModalOpen(false)}><X size={20} className="text-slate-400" /></button>
+                    <div className="bg-white dark:bg-[#1A2633] rounded-t-3xl sm:rounded-2xl w-full max-w-lg shadow-2xl p-6 animate-in slide-in-from-bottom-4 sm:zoom-in-95 max-h-[95vh] sm:max-h-[90vh] overflow-y-auto custom-scrollbar">
+                        <div className="flex justify-between items-center mb-5 border-b border-slate-100 dark:border-slate-800 pb-4">
+                            <h3 className="font-bold text-lg text-slate-900 dark:text-white">
+                                {modalMode === 'edit'
+                                    ? 'Edit Lead Details'
+                                    : (leadForm.customerId ? 'Add Lead — Returning Customer' : 'Add New Lead')}
+                            </h3>
+                            <div className="flex items-center gap-2">
+                                {modalMode === 'add' && (
+                                    <button
+                                        type="button"
+                                        aria-expanded={isPasteBoxOpen}
+                                        aria-controls="whatsapp-paste-panel"
+                                        onClick={() => setIsPasteBoxOpen(prev => !prev)}
+                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
+                                            isPasteBoxOpen
+                                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                                : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
+                                        }`}
+                                    >
+                                        <ClipboardPaste size={14} aria-hidden="true" />
+                                        <span>Paste Inquiry Text</span>
+                                    </button>
+                                )}
+                                <button type="button" onClick={() => setIsModalOpen(false)} aria-label="Close lead form">
+                                    <X size={20} className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200" />
+                                </button>
+                            </div>
                         </div>
-                        {leadForm.customerId && (
-                            <div className="mb-6 px-4 py-3 bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-200 dark:border-indigo-800/30 rounded-xl flex items-start gap-3">
-                                <span className="material-symbols-outlined text-indigo-600 dark:text-indigo-400 text-[20px] mt-0.5">link</span>
-                                <div>
-                                    <p className="text-sm font-bold text-indigo-900 dark:text-indigo-300">Linked to Customer Profile</p>
-                                    <p className="text-xs text-indigo-700 dark:text-indigo-400 mt-0.5">This inquiry is attached to an existing customer. Their history will be kept together.</p>
+
+                        {modalMode === 'add' && isPasteBoxOpen && (
+                            <div
+                                id="whatsapp-paste-panel"
+                                className="mb-5 p-3.5 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800/50 space-y-2.5 animate-in fade-in"
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <label htmlFor="lead-whatsapp-paste" className="text-xs font-black text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                                        <Sparkles size={14} aria-hidden="true" className="text-emerald-600 dark:text-emerald-400" />
+                                        <span>Paste WhatsApp / Portal Message</span>
+                                    </label>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setPasteInquiryText('');
+                                            setAutoFilledFields([]);
+                                        }}
+                                        className="text-[11px] font-bold text-slate-500 hover:text-slate-700 dark:text-slate-400"
+                                    >
+                                        Clear
+                                    </button>
+                                </div>
+                                <textarea
+                                    id="lead-whatsapp-paste"
+                                    rows={3}
+                                    value={pasteInquiryText}
+                                    onChange={(e) => setPasteInquiryText(e.target.value)}
+                                    onPaste={(e) => {
+                                        const pasted = e.clipboardData.getData('text');
+                                        if (pasted && !pasteInquiryText.trim()) {
+                                            setTimeout(() => handleApplyWhatsAppPaste(pasted), 0);
+                                        }
+                                    }}
+                                    placeholder='e.g. "Rahul Verma 9822012345 Kerala 5N/6D 4 adults Dec 15 budget 80k"'
+                                    className="w-full bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 rounded-xl px-3 py-2 text-xs font-medium text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500"
+                                />
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-1" role="status" aria-live="polite">
+                                        {autoFilledFields.length > 0 ? (
+                                            autoFilledFields.map(field => (
+                                                <span
+                                                    key={field}
+                                                    className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[10px] font-bold"
+                                                >
+                                                    ✓ {field}
+                                                </span>
+                                            ))
+                                        ) : (
+                                            <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                                                Extracts name, phone, destination, pax, dates &amp; budget automatically.
+                                            </span>
+                                        )}
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleApplyWhatsAppPaste()}
+                                        className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors shrink-0"
+                                    >
+                                        Auto-Fill Form
+                                    </button>
                                 </div>
                             </div>
                         )}
+
+                        {leadForm.customerId && (
+                            <div className="mb-5 px-4 py-3 bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-200 dark:border-indigo-800/30 rounded-xl flex items-start justify-between gap-3">
+                                <div className="flex items-start gap-3 min-w-0">
+                                    <UserCheck size={20} aria-hidden="true" className="text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                                    <div className="min-w-0">
+                                        <p className="text-sm font-bold text-indigo-900 dark:text-indigo-300 truncate">
+                                            Returning Customer: {leadForm.matchedCustomerName || leadForm.name || 'Linked Profile'}
+                                        </p>
+                                        <p className="text-xs text-indigo-700 dark:text-indigo-400 mt-0.5">
+                                            {leadForm.matchedCustomerType ? `${leadForm.matchedCustomerType} · ` : ''}
+                                            {leadForm.matchedCustomerBookingsCount != null && leadForm.matchedCustomerBookingsCount > 0
+                                                ? `${leadForm.matchedCustomerBookingsCount} past ${leadForm.matchedCustomerBookingsCount === 1 ? 'trip' : 'trips'} · `
+                                                : ''}
+                                            History stays linked together.
+                                        </p>
+                                    </div>
+                                </div>
+                                {modalMode === 'add' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setAddTypeInitialStep('returning');
+                                            setIsAddTypeDialogOpen(true);
+                                        }}
+                                        className="shrink-0 text-xs font-bold text-indigo-700 dark:text-indigo-300 hover:underline px-2 py-1 rounded-lg hover:bg-indigo-100/70 dark:hover:bg-indigo-900/40"
+                                    >
+                                        Change
+                                    </button>
+                                )}
+                            </div>
+                        )}
+
+                        {modalMode === 'add' && !leadForm.customerId && activePhoneMatch && (
+                            <div
+                                role="status"
+                                aria-live="polite"
+                                className="mb-5 p-4 rounded-xl bg-amber-50 dark:bg-amber-900/25 border-2 border-amber-300 dark:border-amber-700/70 space-y-3 animate-in fade-in"
+                            >
+                                <div className="flex items-start gap-3">
+                                    <AlertCircle size={20} aria-hidden="true" className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                                    <div className="min-w-0 flex-1">
+                                        <p className="text-sm font-black text-amber-900 dark:text-amber-200">
+                                            {activePhoneMatch.matchSource === 'email'
+                                                ? 'Old Customer Found by Email!'
+                                                : 'Old Customer Found by Phone Number!'}
+                                        </p>
+                                        <p className="text-xs text-amber-800 dark:text-amber-300 mt-1 leading-relaxed">
+                                            This contact already belongs to{' '}
+                                            <span className="font-bold">{activePhoneMatch.name}</span>
+                                            {activePhoneMatch.type ? ` (${activePhoneMatch.type})` : ''}
+                                            {activePhoneMatch.bookingsCount > 0
+                                                ? ` · ${activePhoneMatch.bookingsCount} past ${activePhoneMatch.bookingsCount === 1 ? 'trip' : 'trips'}`
+                                                : ''}
+                                            {activePhoneMatch.matchSource === 'altPhone'
+                                                ? ' via Alternate Phone'
+                                                : activePhoneMatch.matchSource === 'whatsapp'
+                                                    ? ' via WhatsApp'
+                                                    : ''}.
+                                        </p>
+                                    </div>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            applyCustomerToLeadForm(activePhoneMatch, { preserveTripFields: true });
+                                            toast.success(`Switched to returning customer: ${activePhoneMatch.name}`);
+                                        }}
+                                        className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition-colors"
+                                    >
+                                        Switch &amp; Auto-Fill Returning Customer
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setLiveLookup(prev => ({ ...prev, dismissedCustomerKey: contactMatchKey }))}
+                                        className="px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-xs font-bold hover:bg-amber-100/60 dark:hover:bg-amber-900/40 transition-colors"
+                                    >
+                                        Keep as New Lead
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {modalMode === 'add' && activeLeadMatch && (
+                            <div
+                                role="status"
+                                aria-live="polite"
+                                className="mb-5 p-3.5 rounded-xl bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/50 flex flex-wrap items-center justify-between gap-3"
+                            >
+                                <div className="min-w-0 flex-1">
+                                    <p className="text-xs font-black text-rose-800 dark:text-rose-300">
+                                        Existing Lead Found:{' '}
+                                        {activeLeadMatch.leadNumber
+                                            ? `LD-${String(activeLeadMatch.leadNumber).padStart(4, '0')}`
+                                            : activeLeadMatch.name}
+                                    </p>
+                                    <p className="text-xs text-rose-700 dark:text-rose-400 mt-0.5 truncate">
+                                        {activeLeadMatch.name} · Status: {activeLeadMatch.status}
+                                        {activeLeadMatch.destination ? ` · ${activeLeadMatch.destination}` : ''}
+                                    </p>
+                                </div>
+                                {leads.some(l => l.id === activeLeadMatch.id) ? (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setIsModalOpen(false);
+                                            setSelectedLeadId(activeLeadMatch.id);
+                                        }}
+                                        className="shrink-0 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors"
+                                    >
+                                        Open Existing Lead
+                                    </button>
+                                ) : (
+                                    <span className="shrink-0 text-[11px] font-bold text-rose-700 dark:text-rose-300">
+                                        Assigned to another member
+                                    </span>
+                                )}
+                            </div>
+                        )}
+
                         <form onSubmit={handleFormSubmit} className="space-y-4">
                             <div>
-                                <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Full Name</label>
-                                <input required placeholder="Client Name" value={leadForm.name || ''} onChange={e => setLeadForm({ ...leadForm, name: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                                <label htmlFor="lead-form-name" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Full Name</label>
+                                <input id="lead-form-name" name="name" autoComplete="name" required placeholder="Client Name" value={leadForm.name || ''} onChange={e => setLeadForm({ ...leadForm, name: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                                {modalMode === 'add' && !leadForm.customerId && !activePhoneMatch && liveLookup.nameMatches.length > 0 && (
+                                    <div className="mt-2 p-2.5 rounded-xl bg-sky-50 dark:bg-sky-900/20 border border-sky-200 dark:border-sky-800/40">
+                                        <p className="text-[11px] font-bold text-sky-900 dark:text-sky-300">
+                                            {hasTypedEnoughPhoneForCheck
+                                                ? 'An old customer shares this name, though with a different phone number:'
+                                                : 'Old customer with this name found — enter phone number to verify, or click to select:'}
+                                        </p>
+                                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                            {liveLookup.nameMatches.slice(0, 3).map(match => (
+                                                <button
+                                                    key={match.id}
+                                                    type="button"
+                                                    onClick={() => {
+                                                        applyCustomerToLeadForm(match, { preserveTripFields: true });
+                                                        toast.success(`Linked to existing customer: ${match.name}`);
+                                                    }}
+                                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-sky-200 dark:border-sky-700 text-[11px] font-bold text-sky-800 dark:text-sky-200 hover:border-sky-400 transition-colors"
+                                                >
+                                                    <span>{match.name}</span>
+                                                    {match.phone && <span className="text-slate-500 dark:text-slate-400">· {match.phone}</span>}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                             <div className="grid grid-cols-2 gap-3">
                                 <div>
-                                    <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Phone</label>
-                                    <input required placeholder="Phone Number" value={leadForm.phone || ''} onChange={e => setLeadForm({ ...leadForm, phone: e.target.value, whatsapp: leadForm.isWhatsappSame ? e.target.value : leadForm.whatsapp })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                                    <label htmlFor="lead-form-phone" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Phone</label>
+                                    <input id="lead-form-phone" name="phone" type="tel" inputMode="tel" autoComplete="tel" required placeholder="Phone Number" value={leadForm.phone || ''} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => setLeadForm({ ...leadForm, phone: e.target.value, whatsapp: leadForm.isWhatsappSame ? e.target.value : leadForm.whatsapp })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                                 </div>
                                 <div>
-                                    <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Email</label>
-                                    <input required type="email" placeholder="Email Address" value={leadForm.email || ''} onChange={e => setLeadForm({ ...leadForm, email: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                                    <label htmlFor="lead-form-email" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Email</label>
+                                    <input id="lead-form-email" name="email" type="email" autoComplete="email" required placeholder="Email Address" value={leadForm.email || ''} onChange={e => setLeadForm({ ...leadForm, email: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                                 </div>
                             </div>
                             <div className="grid grid-cols-2 gap-3">
                                 <div>
-                                    <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Alternate Phone</label>
-                                    <input placeholder="Alternate Number" value={leadForm.altPhone || ''} onChange={e => setLeadForm({ ...leadForm, altPhone: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                                    <label htmlFor="lead-form-alt-phone" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Alternate Phone</label>
+                                    <input id="lead-form-alt-phone" name="altPhone" type="tel" inputMode="tel" placeholder="Alternate Number" value={leadForm.altPhone || ''} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => setLeadForm({ ...leadForm, altPhone: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                                 </div>
                                 <div>
                                     <div className="flex items-center justify-between mb-1">
-                                        <label className="text-xs font-bold text-slate-500 uppercase block">WhatsApp Number</label>
+                                        <label htmlFor="lead-form-whatsapp" className="text-xs font-bold text-slate-500 uppercase block">WhatsApp Number</label>
                                         <div className="flex items-center gap-1.5">
                                             <input type="checkbox" id="lead-is-whatsapp-same" checked={leadForm.isWhatsappSame} onChange={e => {
                                                 const checked = e.target.checked;
@@ -3041,7 +3778,7 @@ export const Leads: React.FC = () => {
                                             <label htmlFor="lead-is-whatsapp-same" className="text-[10px] font-bold text-slate-400 cursor-pointer select-none">Same as Phone</label>
                                         </div>
                                     </div>
-                                    <input placeholder="WhatsApp Number" disabled={leadForm.isWhatsappSame} value={leadForm.isWhatsappSame ? (leadForm.phone || '') : (leadForm.whatsapp || '')} onChange={e => setLeadForm({ ...leadForm, whatsapp: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary disabled:opacity-55 disabled:cursor-not-allowed" />
+                                    <input id="lead-form-whatsapp" name="whatsapp" type="tel" inputMode="tel" placeholder="WhatsApp Number" disabled={leadForm.isWhatsappSame} value={leadForm.isWhatsappSame ? (leadForm.phone || '') : (leadForm.whatsapp || '')} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => setLeadForm({ ...leadForm, whatsapp: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary disabled:opacity-55 disabled:cursor-not-allowed" />
                                 </div>
                             </div>
                             <div className="grid grid-cols-2 gap-3">
@@ -3164,13 +3901,32 @@ export const Leads: React.FC = () => {
                                     <BrandDatePicker type="date" value={leadForm.endDate || ''} onChange={e => setLeadForm({ ...leadForm, endDate: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                                 </div>
                             </div>
-                            <button type="submit" className="w-full bg-primary text-white py-4 rounded-xl font-bold shadow-lg shadow-primary/20 hover:bg-primary-dark transition-all mt-2">
-                                {modalMode === 'edit' ? 'Update Lead' : 'Save Lead'}
+                            <button type="submit" disabled={isSubmittingLead} className="w-full bg-primary text-white py-4 rounded-xl font-bold shadow-lg shadow-primary/20 hover:bg-primary-dark transition-all mt-2 disabled:opacity-60 disabled:cursor-not-allowed">
+                                {isSubmittingLead
+                                    ? (modalMode === 'edit' ? 'Updating Lead...' : 'Saving Lead...')
+                                    : (modalMode === 'edit' ? 'Update Lead' : 'Save Lead')}
                             </button>
                         </form>
                     </div>
                 </div>
             )}
+
+            <AddLeadTypeDialog
+                isOpen={isAddTypeDialogOpen}
+                initialStep={addTypeInitialStep}
+                cachedCustomers={customers}
+                onClose={() => setIsAddTypeDialogOpen(false)}
+                onSelectNewLead={openNewLeadForm}
+                onSelectReturningCustomer={handleSelectReturningCustomer}
+            />
+
+            <StageFollowUpDialog
+                isOpen={Boolean(stagePromptState)}
+                lead={stagePromptState?.lead || null}
+                newStatus={stagePromptState?.newStatus || ''}
+                onClose={() => setStagePromptState(null)}
+                onSchedule={handleScheduleStageFollowUp}
+            />
 
             {/* Import Modal */}
             <DataImportModal<Partial<Lead>>

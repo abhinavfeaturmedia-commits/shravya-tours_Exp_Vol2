@@ -27,6 +27,12 @@ export interface FinanceSettings {
   tcsPercent: number;
   gstOnTotal: boolean;
   currency: string;
+  fxRates?: {
+    USD?: number;
+    AED?: number;
+    EUR?: number;
+    GBP?: number;
+  };
   monthlyRevenueTarget: number;
   bankAccountName: string;
   bankName: string;
@@ -154,6 +160,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
     tcsPercent: 0,
     gstOnTotal: true,
     currency: 'INR',
+    fxRates: {
+      USD: 0.012,
+      AED: 0.044,
+      EUR: 0.011,
+      GBP: 0.0095,
+    },
     monthlyRevenueTarget: 0,
     bankAccountName: '',
     bankName: '',

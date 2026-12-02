@@ -1,280 +1,28 @@
 
-import { GoogleGenerativeAI } from "@google/generative-ai";
 import { api } from "./api";
 
-const API_KEY = import.meta.env.VITE_GEMINI_API_KEY;
+// AI requests run through backend /api/ai/complete so secrets never reach the browser.
 
-let genAI: GoogleGenerativeAI | null = null;
-if (API_KEY) {
-    genAI = new GoogleGenerativeAI(API_KEY);
-} else {
-    console.error("Gemini API Key is missing in .env.local");
-}
-
-// Cache for dynamic OpenRouter free models
-let cachedFreeModels: string[] | null = null;
-let lastModelsFetchTime = 0;
-
-const getActiveFreeOpenRouterModels = async (): Promise<string[]> => {
-    const now = Date.now();
-    if (cachedFreeModels && (now - lastModelsFetchTime < 1000 * 60 * 15)) {
-        return cachedFreeModels;
+const getAIResponse = async (
+    prompt: string,
+    imageBase64?: string,
+    options?: { model?: string; jsonMode?: boolean; timeoutMs?: number }
+): Promise<string> => {
+    const expectsJson = options?.jsonMode ?? (
+        /return\s+only\s+(?:a\s+)?(?:valid\s+)?(?:raw\s+)?json/i.test(prompt) ||
+        /valid\s+json\s+(?:array|object)/i.test(prompt)
+    );
+    const res = await api.aiComplete({
+        prompt,
+        imageBase64,
+        model: options?.model,
+        jsonMode: expectsJson,
+        timeoutMs: options?.timeoutMs ?? 35000,
+    });
+    if (!res?.text) {
+        throw new Error("AI service returned an empty response. Please check OpenRouter / Gemini configuration in Settings.");
     }
-    try {
-        const res = await fetch("https://openrouter.ai/api/v1/models");
-        if (res.ok) {
-            const data = await res.json();
-            if (data && Array.isArray(data.data)) {
-                const liveFree = data.data
-                    .filter((m: any) => m.id && (m.id.endsWith(':free') || m.id === 'openrouter/free' || m.pricing?.prompt === '0'))
-                    .map((m: any) => m.id);
-                if (liveFree.length > 0) {
-                    cachedFreeModels = ['openrouter/free', ...liveFree];
-                    lastModelsFetchTime = now;
-                    return cachedFreeModels;
-                }
-            }
-        }
-    } catch (e) {
-        console.warn("[OpenRouter] Could not fetch live models list:", e);
-    }
-    return [
-        'openrouter/free',
-        'nvidia/nemotron-3-ultra-550b-a55b:free',
-        'google/gemma-4-26b-a4b-it:free',
-        'google/gemma-4-31b-it:free',
-        'nvidia/nemotron-3.5-super-vl:free',
-        'nvidia/nemotron-3.5-lightning:free',
-        'recursive/flint-v1.0:free',
-        'thinkingmachines/inkling:free',
-        'dots-studio/dots-3-note-preview:free',
-        'liquid/lfm-2.5-2.6b:free',
-        'xingchen-agi/xing4.0-29b-a4b:free',
-        'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free'
-    ];
-};
-
-const safeParseSetting = (val: any): any => {
-    if (val === undefined || val === null) return '';
-    if (typeof val === 'boolean' || typeof val === 'number') return val;
-    if (typeof val !== 'string') return val;
-    const trimmed = val.trim();
-    if (trimmed === 'true') return true;
-    if (trimmed === 'false') return false;
-    if (
-        (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-        (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
-        (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    ) {
-        try {
-            return JSON.parse(trimmed);
-        } catch {
-            return trimmed;
-        }
-    }
-    return trimmed;
-};
-
-// Helper to fetch OpenRouter settings from DB
-const getOpenRouterConfig = async () => {
-    try {
-        const res = await api.getSettings();
-        const data = res?.data || [];
-        const config = {
-            enabled: false,
-            apiKey: '',
-            defaultModel: 'openrouter/free'
-        };
-        if (data && Array.isArray(data)) {
-            data.forEach((item: any) => {
-                if (item.key === 'integrations.openrouter.enabled') {
-                    config.enabled = Boolean(safeParseSetting(item.value));
-                } else if (item.key === 'integrations.openrouter.apiKey') {
-                    config.apiKey = String(safeParseSetting(item.value) || '').trim();
-                } else if (item.key === 'integrations.openrouter.defaultModel') {
-                    config.defaultModel = String(safeParseSetting(item.value) || '').trim() || 'openrouter/free';
-                }
-            });
-        }
-        return config;
-    } catch (e) {
-        console.warn("[OpenRouter Config] Failed to load settings from DB, using fallback:", e);
-        return {
-            enabled: false,
-            apiKey: '',
-            defaultModel: 'openrouter/free'
-        };
-    }
-};
-
-// Generic helper to get completion from OpenRouter or direct Gemini fallback
-const getAIResponse = async (prompt: string, imageBase64?: string) => {
-    const config = await getOpenRouterConfig();
-
-    if (config.enabled && config.apiKey) {
-        const configModel = (config.defaultModel || 'openrouter/free')
-            .replace(/^["']|["']$/g, '')
-            .trim();
-
-        const liveFreeModels = await getActiveFreeOpenRouterModels();
-
-        const modelsToTry: string[] = [];
-
-        // If user configured a specific model, try it first
-        if (configModel) {
-            modelsToTry.push(configModel);
-            // If the model name doesn't end with :free and isn't openrouter/free, also try its :free version
-            if (!configModel.endsWith(':free') && configModel !== 'openrouter/free') {
-                const freeVariant = `${configModel}:free`;
-                if (liveFreeModels.includes(freeVariant)) {
-                    modelsToTry.push(freeVariant);
-                }
-            }
-        }
-
-        // Always include openrouter/free (OpenRouter's official dynamic free router)
-        modelsToTry.push('openrouter/free');
-
-        // Add all live free models discovered dynamically
-        modelsToTry.push(...liveFreeModels);
-
-        // Add hardcoded high-quality free fallbacks
-        modelsToTry.push(
-            'openrouter/free',
-            'nvidia/nemotron-3-ultra-550b-a55b:free',
-            'google/gemma-4-26b-a4b-it:free',
-            'google/gemma-4-31b-it:free',
-            'nvidia/nemotron-3.5-super-vl:free',
-            'nvidia/nemotron-3.5-lightning:free',
-            'recursive/flint-v1.0:free',
-            'thinkingmachines/inkling:free',
-            'dots-studio/dots-3-note-preview:free'
-        );
-
-        // Deduplicate while maintaining priority
-        const uniqueModels = Array.from(new Set(modelsToTry.filter(Boolean)));
-
-        const callOpenRouter = async (model: string): Promise<string> => {
-            let bodyPayload: any;
-            if (imageBase64) {
-                const base64Data = imageBase64.split(',')[1] || imageBase64;
-                const mimeType = imageBase64.match(/data:([^;]+);/)?.[1] || "image/jpeg";
-                bodyPayload = {
-                    model,
-                    messages: [
-                        {
-                            role: "user",
-                            content: [
-                                { type: "text", text: prompt },
-                                {
-                                    type: "image_url",
-                                    image_url: {
-                                        url: `data:${mimeType};base64,${base64Data}`
-                                    }
-                                }
-                            ]
-                        }
-                    ]
-                };
-            } else {
-                bodyPayload = {
-                    model,
-                    messages: [
-                        { role: "user", content: prompt }
-                    ]
-                };
-            }
-
-            const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-                method: "POST",
-                headers: {
-                    "Authorization": `Bearer ${config.apiKey}`,
-                    "Content-Type": "application/json",
-                    "HTTP-Referer": window.location.origin,
-                    "X-Title": "Shrawello Travel Hub"
-                },
-                body: JSON.stringify(bodyPayload)
-            });
-
-            if (!res.ok) {
-                const errText = await res.text();
-                throw new Error(`OpenRouter Error (${res.status}): ${errText}`);
-            }
-
-            const data = await res.json();
-            if (!data.choices || data.choices.length === 0) {
-                throw new Error("OpenRouter returned an empty response.");
-            }
-            return data.choices[0].message.content;
-        };
-
-        let lastError: any = null;
-        for (const model of uniqueModels) {
-            try {
-                console.log(`[AI] Attempting OpenRouter call with model: ${model}`);
-                return await callOpenRouter(model);
-            } catch (err: any) {
-                console.warn(`[AI] OpenRouter model ${model} failed (${err?.message || err}). Trying next free model in queue...`);
-                lastError = err;
-            }
-        }
-
-        // If OpenRouter calls all failed, try direct Gemini API as ultimate safety net
-        if (genAI) {
-            console.warn("[AI] All OpenRouter models exhausted. Falling back to direct Google Gemini API...");
-            try {
-                const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-                if (imageBase64) {
-                    const base64Data = imageBase64.split(',')[1] || imageBase64;
-                    const mimeType = imageBase64.match(/data:([^;]+);/)?.[1] || "image/jpeg";
-                    const imagePart = {
-                        inlineData: {
-                            data: base64Data,
-                            mimeType: mimeType
-                        }
-                    };
-                    const result = await model.generateContent([prompt, imagePart]);
-                    return result.response.text();
-                } else {
-                    const result = await model.generateContent(prompt);
-                    return result.response.text();
-                }
-            } catch (geminiErr) {
-                console.error("[AI] Direct Gemini fallback also failed:", geminiErr);
-            }
-        }
-
-        throw lastError || new Error("AI service temporarily unavailable. Please check your OpenRouter API key in Settings.");
-    } else {
-        console.log("[AI] Using direct Gemini API fallback");
-        if (!genAI) {
-            throw new Error("Gemini API Key is missing. Please add VITE_GEMINI_API_KEY to your .env file or enable OpenRouter AI in Settings.");
-        }
-        // Normalize model name for direct Gemini
-        let modelName = 'gemini-1.5-flash';
-        if (config.defaultModel) {
-            const cleanModel = config.defaultModel.replace(/^["']|["']$/g, '').toLowerCase();
-            if (cleanModel.includes('pro')) {
-                modelName = 'gemini-1.5-pro';
-            }
-        }
-        const model = genAI.getGenerativeModel({ model: modelName });
-        if (imageBase64) {
-            const base64Data = imageBase64.split(',')[1] || imageBase64;
-            const mimeType = imageBase64.match(/data:([^;]+);/)?.[1] || "image/jpeg";
-            const imagePart = {
-                inlineData: {
-                    data: base64Data,
-                    mimeType: mimeType
-                }
-            };
-            const result = await model.generateContent([prompt, imagePart]);
-            return result.response.text();
-        } else {
-            const result = await model.generateContent(prompt);
-            return result.response.text();
-        }
-    }
+    return res.text;
 };
 
 
@@ -696,8 +444,38 @@ Requirements:
 }
 `;
 
-    const text = await getAIResponse(prompt);
+    const text = await getAIResponse(prompt, undefined, { jsonMode: true });
     return robustParseJson(text);
+};
+
+/**
+ * Polishes all items of a day in a single batched AI request (prevents N serial calls & rate limits)
+ */
+export const polishDayItems = async (
+    dayItems: Array<{ id: string; title: string; description?: string; type: string }>,
+    destination?: string
+): Promise<Array<{ id: string; title: string; description: string }>> => {
+    if (!dayItems.length) return [];
+    const prompt = `
+You are a senior luxury travel copywriter. Polish ALL itinerary items for a single day into evocative, irresistible brochure copy.
+
+Destination: ${destination || 'Destination'}
+
+ITEMS TO POLISH:
+${JSON.stringify(dayItems.map(i => ({ id: i.id, type: i.type, title: i.title, description: i.description || '' })))}
+
+Requirements:
+- Preserve each item's exact "id".
+- Make each "title" clear, premium, and concise.
+- Write a vivid, sensory 2-sentence "description" for each item.
+- Return ONLY a valid JSON array:
+[
+  { "id": "exact-item-id", "title": "Polished Title", "description": "Evocative description..." }
+]
+`;
+    const text = await getAIResponse(prompt, undefined, { jsonMode: true, timeoutMs: 30000 });
+    const parsed = robustParseJson(text);
+    return Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : []);
 };
 
 /**
@@ -1074,111 +852,34 @@ export const generatePackingChecklist = async (
     return generatePackingChecklistSmartLogic(destination, days, weather, activityLevel, category);
   }
 
-  const prompt = `
-  You are an expert travel assistant for SHRAWELLO Travel Hub.
-  Generate a detailed packing checklist for a trip to "${destination}" for ${days} days.
-  The weather will be: ${weather}.
-  The planned activity level is: ${activityLevel}.
-  The trip/itinerary category is: ${category}.
-
-  Analyze the trip duration (${days} days), destination climate (${weather}), and activity profile (${activityLevel}) with careful reasoning.
-
-  Return ONLY a valid raw JSON object formatted exactly as below (no markdown formatting, no code fences, no leading text):
-  {
-    "reasoning": "A concise 2-sentence logical explanation detailing why these specific clothing quantities, weather protection gear, and activity items were selected for this ${days}-day trip to ${destination}.",
-    "items": [
-      {
-        "category": "Clothing",
-        "items": [
-          { "name": "Light t-shirts", "qty": "5", "checked": false },
-          { "name": "Comfortable jeans", "qty": "2", "checked": false }
-        ]
-      },
-      {
-        "category": "Toiletries",
-        "items": [
-          { "name": "Toothbrush & Paste", "qty": "1 set", "checked": false }
-        ]
-      },
-      {
-        "category": "Documents & Money",
-        "items": [
-          { "name": "Passport & Visas", "qty": "1 set", "checked": false }
-        ]
-      },
-      {
-        "category": "Electronics",
-        "items": [
-          { "name": "Power Bank 10000mAh", "qty": "1", "checked": false }
-        ]
-      }
-    ]
-  }
-  `;
-
   try {
-    const config = await getOpenRouterConfig();
-    let text = '';
-
-    if (config.enabled && config.apiKey) {
-      // Call OpenRouter with selected free model or fallback queue
-      const callOpenRouterDirect = async (model: string): Promise<string> => {
-        const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Authorization": `Bearer ${config.apiKey}`,
-            "Content-Type": "application/json",
-            "HTTP-Referer": window.location.origin,
-            "X-Title": "Shrawello Travel Hub"
-          },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: "user", content: prompt }]
-          })
-        });
-
-        if (!res.ok) {
-          throw new Error(`OpenRouter (${res.status}): ${await res.text()}`);
-        }
-        const data = await res.json();
-        return data.choices?.[0]?.message?.content || '';
-      };
-
-      try {
-        text = await callOpenRouterDirect(selectedModel);
-      } catch (err) {
-        console.warn(`[AI] Selected model ${selectedModel} failed, trying OpenRouter dynamic free router fallback:`, err);
-        try {
-          text = await callOpenRouterDirect('openrouter/free');
-        } catch (orErr) {
-          console.warn("[AI] Dynamic router failed, trying Gemma 4 26B fallback:", orErr);
-          text = await callOpenRouterDirect('google/gemma-4-26b-a4b-it:free');
-        }
-      }
-    } else {
-      // Direct call fallback
-      text = await getAIResponse(prompt);
-    }
-
+    const res = await api.aiPackingChecklist({
+      destination,
+      days,
+      weather,
+      activityLevel,
+      category,
+      model: selectedModel,
+    });
+    const text = res?.text || '';
     const parsed = robustParseJson(text);
     if (parsed && Array.isArray(parsed)) {
       return {
         reasoning: `AI Reasoning (${days} Days in ${destination}): Curated ${days}-day packing checklist for ${weather} weather and ${activityLevel} activities.`,
-        modelUsed: selectedModel,
+        modelUsed: res?.model || selectedModel,
         items: parsed
       };
     } else if (parsed && parsed.items && Array.isArray(parsed.items)) {
       return {
         reasoning: parsed.reasoning || `AI Reasoning (${days} Days in ${destination}): Customized items for ${weather} and ${activityLevel}.`,
-        modelUsed: selectedModel,
+        modelUsed: res?.model || selectedModel,
         items: parsed.items
       };
     }
 
-    // Fallback to Smart Reasoning Engine if JSON parsing didn't return standard format
     return generatePackingChecklistSmartLogic(destination, days, weather, activityLevel, category);
   } catch (error) {
-    console.warn("OpenRouter Free AI call failed, falling back to Smart Reasoning Engine:", error);
+    console.warn("AI packing checklist proxy failed, falling back to Smart Reasoning Engine:", error);
     return generatePackingChecklistSmartLogic(destination, days, weather, activityLevel, category);
   }
 };

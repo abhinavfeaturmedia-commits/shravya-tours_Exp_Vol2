@@ -47,6 +47,9 @@ export interface Package {
   notIncluded?: string[];
   builderData?: any;               // Raw Itinerary Builder state for editing
   proposalStatus?: 'Draft' | 'Sent' | 'Viewed' | 'Approved' | 'Changes Requested';
+  proposalViewedAt?: string | null;
+  proposalRespondedAt?: string | null;
+  proposalFeedback?: string | null;
   addons?: { id: string; label: string; price: number }[]; // Per-package configurable add-ons
   itinerary_status?: string;
   client_name?: string | null;
@@ -503,6 +506,8 @@ export interface Customer {
   preferences?: CustomerPreference;
   notes?: CustomerNote[];
   prefix?: string;
+  anniversaryDate?: string;
+  vacationMonth?: string;
   dob?: string;
   altPhone?: string;
   whatsapp?: string;
@@ -823,6 +828,7 @@ export interface MasterTransport {
   type: MasterTransportType;
   capacity: number;
   baseRate: number;
+  rateType?: 'per_day' | 'per_km';
   image?: string;
   status: 'Active' | 'Inactive';
 }
@@ -967,12 +973,14 @@ export interface PricingItem {
   sellPrice: number; // Auto-calculated: netCost * (1 + baseMarkupPercent/100) + extraMarkupFlat
 }
 
+export type TaxMode = 'total' | 'markup' | 'none';
 export interface TaxConfig {
   cgstPercent: number;
   sgstPercent: number;
   igstPercent: number;
   tcsPercent: number;
-  gstOnTotal: boolean; // If true, GST on (net + markup). If false, GST on markup only.
+  gstOnTotal: boolean; // Legacy flag: true -> GST on total, false -> none unless taxMode='markup'
+  taxMode?: TaxMode;   // 'total' (GST on full package), 'markup' (GST on margin only), 'none'
 }
 
 export const DEFAULT_TAX_CONFIG: TaxConfig = {
@@ -980,7 +988,8 @@ export const DEFAULT_TAX_CONFIG: TaxConfig = {
   sgstPercent: 2.5,
   igstPercent: 0,
   tcsPercent: 0,
-  gstOnTotal: true
+  gstOnTotal: true,
+  taxMode: 'total'
 };
 
 export interface ItineraryPricing {

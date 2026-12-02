@@ -375,6 +375,7 @@ export const BrandSelect = React.forwardRef<HTMLSelectElement, BrandSelectProps>
         ? createPortal(
             isMobileViewport ? (
               <div
+                data-portal-popup="true"
                 className="fixed inset-0 z-[500] flex items-end justify-center bg-slate-950/60 backdrop-blur-sm animate-in fade-in duration-150"
                 onClick={() => closeMenu(true)}
               >
@@ -431,6 +432,7 @@ export const BrandSelect = React.forwardRef<HTMLSelectElement, BrandSelectProps>
             ) : (
               <div
                 ref={panelRef}
+                data-portal-popup="true"
                 role="listbox"
                 id={listboxId}
                 aria-label={labelText || rest['aria-label'] || placeholder}
@@ -471,7 +473,7 @@ export const BrandSelect = React.forwardRef<HTMLSelectElement, BrandSelectProps>
                 {optionListBody}
               </div>
             ),
-            document.body
+            triggerRef.current?.closest('dialog') || document.body
           )
         : null;
 

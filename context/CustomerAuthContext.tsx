@@ -1,6 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import { decodeJwtPayload, isJwtExpired } from '../src/lib/jwtUtils';
 
 export const CUSTOMER_JWT_KEY = 'shrawello_customer_jwt';
+const CUSTOMER_PROFILE_CACHE_KEY = 'shrawello_customer_profile_cache';
 const API_BASE = import.meta.env.VITE_API_URL || '';
 
 export interface CustomerProfile {
@@ -33,6 +35,7 @@ export interface RegisterData {
   password: string;
   phone: string;
   whatsapp?: string;
+  referralCode?: string;
 }
 
 const CustomerAuthContext = (globalThis as any).__SHRAWELLO_CUSTOMER_AUTH_CONTEXT__ ?? ((globalThis as any).__SHRAWELLO_CUSTOMER_AUTH_CONTEXT__ = createContext<CustomerAuthContextType | undefined>(undefined));
@@ -47,7 +50,9 @@ async function apiFetch(path: string, options: RequestInit = {}) {
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.error || `API Error: ${res.status}`);
+    const err = new Error(errBody.error || `API Error: ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -74,35 +79,78 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const fetchProfile = useCallback(async () => {
     const data = await apiFetch('/api/customer/me');
-    setCustomer(mapCustomer(data));
+    const mapped = mapCustomer(data);
+    setCustomer(mapped);
+    try { localStorage.setItem(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(mapped)); } catch {}
   }, []);
 
-  useEffect(() => {
-    const init = async () => {
-      try {
-        const token = localStorage.getItem(CUSTOMER_JWT_KEY);
-        if (!token) { setLoading(false); return; }
-        const payload = JSON.parse(atob(token.split('.')[1]));
-        if (payload.exp && payload.exp * 1000 < Date.now()) {
-          localStorage.removeItem(CUSTOMER_JWT_KEY);
-          setLoading(false);
-          return;
-        }
-        if (payload.role !== 'customer') {
-          localStorage.removeItem(CUSTOMER_JWT_KEY);
-          setLoading(false);
-          return;
-        }
-        await fetchProfile();
-      } catch {
-        localStorage.removeItem(CUSTOMER_JWT_KEY);
+  const initializeCustomerAuth = useCallback(async () => {
+    try {
+      const token = localStorage.getItem(CUSTOMER_JWT_KEY);
+      if (!token) {
         setCustomer(null);
-      } finally {
         setLoading(false);
+        return;
+      }
+      const payload = decodeJwtPayload(token);
+      if (!payload || isJwtExpired(payload) || payload.role !== 'customer') {
+        localStorage.removeItem(CUSTOMER_JWT_KEY);
+        localStorage.removeItem(CUSTOMER_PROFILE_CACHE_KEY);
+        setCustomer(null);
+        setLoading(false);
+        return;
+      }
+
+      try {
+        await fetchProfile();
+      } catch (err: any) {
+        if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
+          localStorage.removeItem(CUSTOMER_JWT_KEY);
+          localStorage.removeItem(CUSTOMER_PROFILE_CACHE_KEY);
+          setCustomer(null);
+          return;
+        }
+        // Keep session alive during temporary network/5xx blips
+        try {
+          const cachedRaw = localStorage.getItem(CUSTOMER_PROFILE_CACHE_KEY);
+          const cached = cachedRaw ? JSON.parse(cachedRaw) : null;
+          if (cached && (!payload.email || cached.email?.toLowerCase() === payload.email.toLowerCase())) {
+            setCustomer(cached);
+            return;
+          }
+        } catch {}
+        if (payload.email) {
+          setCustomer({
+            id: Number(payload.id || 0),
+            name: payload.email.split('@')[0],
+            email: payload.email,
+            phone: '',
+          });
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchProfile]);
+
+  useEffect(() => {
+    initializeCustomerAuth();
+  }, [initializeCustomerAuth]);
+
+  // Sync customer login/logout across browser tabs
+  useEffect(() => {
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CUSTOMER_JWT_KEY) return;
+      if (!e.newValue) {
+        localStorage.removeItem(CUSTOMER_PROFILE_CACHE_KEY);
+        setCustomer(null);
+      } else {
+        initializeCustomerAuth();
       }
     };
-    init();
-  }, [fetchProfile]);
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [initializeCustomerAuth]);
 
   const login = useCallback(async (email: string, password: string): Promise<boolean> => {
     const data = await apiFetch('/api/customer/auth/login', {
@@ -110,7 +158,9 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       body: JSON.stringify({ email, password }),
     });
     localStorage.setItem(CUSTOMER_JWT_KEY, data.token);
-    setCustomer(mapCustomer(data.customer));
+    const mapped = mapCustomer(data.customer);
+    setCustomer(mapped);
+    try { localStorage.setItem(CUSTOMER_PROFILE_CACHE_KEY, JSON.stringify(mapped)); } catch {}
     return true;
   }, []);
 
@@ -124,6 +174,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const logout = useCallback(() => {
     localStorage.removeItem(CUSTOMER_JWT_KEY);
+    localStorage.removeItem(CUSTOMER_PROFILE_CACHE_KEY);
     setCustomer(null);
   }, []);
 

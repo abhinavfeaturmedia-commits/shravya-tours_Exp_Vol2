@@ -666,10 +666,11 @@ export const Operations: React.FC = () => {
     
     // Transport assignment states
     const [driverVendorId, setDriverVendorId] = useState('');
-    const [driverCost, setDriverCost] = useState('');
     const [driverName, setDriverName] = useState('');
     const [driverPhone, setDriverPhone] = useState('');
     const [vehicleNumber, setVehicleNumber] = useState('');
+    const [transportVendorError, setTransportVendorError] = useState('');
+    const [isAssigningDriver, setIsAssigningDriver] = useState(false);
     
     // Guide assignment states
     const [guideVendorId, setGuideVendorId] = useState('');
@@ -695,10 +696,10 @@ export const Operations: React.FC = () => {
         const guide = booking.supplierBookings?.find(sb => sb.serviceType === 'Guide' || sb.serviceType?.includes('Guide'));
 
         setDriverVendorId(transport?.vendorId || '');
-        setDriverCost(transport?.cost ? String(transport.cost) : '');
         setDriverName(transport?.driverName || '');
         setDriverPhone(transport?.driverPhone || '');
         setVehicleNumber(transport?.vehicleNumber || '');
+        setTransportVendorError('');
 
         setGuideVendorId(guide?.vendorId || '');
         setGuideCost(guide?.cost ? String(guide.cost) : '');
@@ -734,52 +735,62 @@ export const Operations: React.FC = () => {
     };
 
     const handleAssignDriver = async () => {
-        if (!selectedBookingForPrep || !driverVendorId) return;
-        const costVal = parseFloat(driverCost) || 0;
-        if (costVal < 0) { toast.error('Cost cannot be negative'); return; }
+        if (!selectedBookingForPrep || isAssigningDriver) return;
+        if (!driverVendorId) {
+            setTransportVendorError('Please select a transport agency or vendor.');
+            document.getElementById('transport-vendor-select')?.focus();
+            return;
+        }
+        setTransportVendorError('');
+        setIsAssigningDriver(true);
+        try {
+            const existingTransport = selectedBookingForPrep.supplierBookings?.find(sb => sb.serviceType === 'Transport' || sb.serviceType?.includes('Transport'));
+            if (existingTransport) {
+                // Omit cost on update so any supplier cost entered in Bookings is preserved
+                await updateSupplierBooking(selectedBookingForPrep.id, existingTransport.id, {
+                    vendorId: driverVendorId,
+                    driverName: driverName || undefined,
+                    driverPhone: driverPhone || undefined,
+                    vehicleNumber: vehicleNumber || undefined,
+                });
+            } else {
+                const newSb: SupplierBooking = {
+                    id: `SB-TR-${Date.now()}`,
+                    bookingId: selectedBookingForPrep.id,
+                    vendorId: driverVendorId,
+                    serviceType: 'Transport',
+                    cost: 0,
+                    paidAmount: 0,
+                    paymentStatus: 'Unpaid',
+                    bookingStatus: 'Confirmed',
+                    notes: 'Assigned via Operations Console',
+                    driverName: driverName || undefined,
+                    driverPhone: driverPhone || undefined,
+                    vehicleNumber: vehicleNumber || undefined,
+                };
+                await addSupplierBooking(selectedBookingForPrep.id, newSb);
+            }
 
-        const existingTransport = selectedBookingForPrep.supplierBookings?.find(sb => sb.serviceType === 'Transport' || sb.serviceType?.includes('Transport'));
-        if (existingTransport) {
-            await updateSupplierBooking(selectedBookingForPrep.id, existingTransport.id, {
-                vendorId: driverVendorId,
-                cost: costVal,
-                driverName: driverName || undefined,
-                driverPhone: driverPhone || undefined,
-                vehicleNumber: vehicleNumber || undefined,
-            });
-        } else {
-            const newSb: SupplierBooking = {
-                id: `SB-TR-${Date.now()}`,
-                bookingId: selectedBookingForPrep.id,
-                vendorId: driverVendorId,
-                serviceType: 'Transport',
-                cost: costVal,
-                paidAmount: 0,
-                paymentStatus: 'Unpaid',
-                bookingStatus: 'Confirmed',
-                notes: 'Assigned via Operations Console',
-                driverName: driverName || undefined,
-                driverPhone: driverPhone || undefined,
-                vehicleNumber: vehicleNumber || undefined,
-            };
-            await addSupplierBooking(selectedBookingForPrep.id, newSb);
-        }
+            const bookingUpdates: any = {};
+            if (whatsappGroupUrl !== (selectedBookingForPrep.whatsappGroupUrl || '')) {
+                bookingUpdates.whatsappGroupUrl = whatsappGroupUrl;
+            }
+            const newDuration = parseInt(modalDurationDays) || 0;
+            if (newDuration > 0 && newDuration !== (selectedBookingForPrep.durationDays ?? 0)) {
+                bookingUpdates.durationDays = newDuration;
+            }
+            if (Object.keys(bookingUpdates).length > 0) {
+                await updateBooking(selectedBookingForPrep.id, bookingUpdates as any);
+            }
 
-        const bookingUpdates: any = {};
-        if (whatsappGroupUrl !== (selectedBookingForPrep.whatsappGroupUrl || '')) {
-            bookingUpdates.whatsappGroupUrl = whatsappGroupUrl;
+            toast.success(existingTransport ? 'Driver updated' : 'Driver assigned');
+            await refreshData?.();
+            setPrepModalOpen(false);
+        } catch {
+            toast.error('Failed to confirm transport assignment');
+        } finally {
+            setIsAssigningDriver(false);
         }
-        const newDuration = parseInt(modalDurationDays) || 0;
-        if (newDuration > 0 && newDuration !== (selectedBookingForPrep.durationDays ?? 0)) {
-            bookingUpdates.durationDays = newDuration;
-        }
-        if (Object.keys(bookingUpdates).length > 0) {
-            await updateBooking(selectedBookingForPrep.id, bookingUpdates as any);
-        }
-
-        toast.success(existingTransport ? 'Driver updated' : 'Driver assigned');
-        await refreshData?.();
-        setPrepModalOpen(false);
     };
 
     const handleAssignGuide = async () => {
@@ -2071,54 +2082,98 @@ export const Operations: React.FC = () => {
 
                         <div className="space-y-5">
                             {/* Section 1: Driver / Transport */}
-                            <div className="bg-slate-50 dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-3">
-                                <h4 className="text-xs font-black uppercase text-blue-600 dark:text-blue-400 flex items-center gap-1.5">
-                                    <Car size={14} /> Transport / Vehicle Assignment
+                            <form
+                                aria-labelledby="transport-assignment-heading"
+                                onSubmit={(e) => {
+                                    e.preventDefault();
+                                    handleAssignDriver();
+                                }}
+                                noValidate
+                                className="bg-slate-50 dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-3"
+                            >
+                                <h4 id="transport-assignment-heading" className="text-xs font-black uppercase text-blue-600 dark:text-blue-400 flex items-center gap-1.5">
+                                    <Car size={14} aria-hidden="true" /> Transport / Vehicle Assignment
                                 </h4>
                                 <div>
-                                    <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Transport Agency / Vendor</label>
+                                    <label htmlFor="transport-vendor-select" className="block text-[11px] font-bold text-slate-500 uppercase mb-1">
+                                        Transport Agency / Vendor <span className="text-rose-500" aria-hidden="true">*</span>
+                                    </label>
                                     <BrandSelect
+                                        id="transport-vendor-select"
+                                        name="transportVendorId"
+                                        required
                                         value={driverVendorId}
-                                        onChange={(e) => setDriverVendorId(e.target.value)}
-                                        className="w-full px-3.5 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none text-xs font-bold text-slate-800 dark:text-slate-200"
+                                        onChange={(e) => {
+                                            setDriverVendorId(e.target.value);
+                                            if (e.target.value) setTransportVendorError('');
+                                        }}
+                                        className="w-full px-3.5 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 text-xs font-bold text-slate-800 dark:text-slate-200"
                                     >
                                         <option value="">-- Select Transport Vendor --</option>
                                         {transportVendors.map((v: any) => (
                                             <option key={v.id} value={v.id}>{v.name} ({v.location})</option>
                                         ))}
                                     </BrandSelect>
+                                    {transportVendorError && (
+                                        <p id="transport-vendor-error" role="alert" className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 mt-1">
+                                            {transportVendorError}
+                                        </p>
+                                    )}
                                 </div>
 
                                 <div className="grid grid-cols-2 gap-2.5">
                                     <div>
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Driver Name</label>
-                                        <input type="text" value={driverName} onChange={(e) => setDriverName(e.target.value)} placeholder="e.g. Ramesh Kumar" className="w-full px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none text-xs" />
+                                        <label htmlFor="transport-driver-name" className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Driver Name</label>
+                                        <input
+                                            id="transport-driver-name"
+                                            name="driverName"
+                                            type="text"
+                                            autoComplete="off"
+                                            value={driverName}
+                                            onChange={(e) => setDriverName(e.target.value)}
+                                            placeholder="e.g. Ramesh Kumar"
+                                            className="w-full px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 text-xs"
+                                        />
                                     </div>
                                     <div>
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Driver Phone</label>
-                                        <input type="tel" value={driverPhone} onChange={(e) => setDriverPhone(e.target.value)} placeholder="+91 98765 43210" className="w-full px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none text-xs" />
+                                        <label htmlFor="transport-driver-phone" className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Driver Phone</label>
+                                        <input
+                                            id="transport-driver-phone"
+                                            name="driverPhone"
+                                            type="tel"
+                                            inputMode="tel"
+                                            autoComplete="off"
+                                            value={driverPhone}
+                                            onChange={(e) => setDriverPhone(e.target.value)}
+                                            placeholder="+91 98765 43210"
+                                            className="w-full px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 text-xs"
+                                        />
                                     </div>
                                 </div>
 
-                                <div className="grid grid-cols-2 gap-2.5">
-                                    <div>
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Vehicle Number</label>
-                                        <input type="text" value={vehicleNumber} onChange={(e) => setVehicleNumber(e.target.value)} placeholder="e.g. HP 01 AB 1234" className="w-full px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none text-xs" />
-                                    </div>
-                                    <div>
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Cost (₹)</label>
-                                        <input type="number" value={driverCost} onChange={(e) => setDriverCost(e.target.value)} placeholder="0" className="w-full px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none text-xs" />
-                                    </div>
+                                <div>
+                                    <label htmlFor="transport-vehicle-number" className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Vehicle Number</label>
+                                    <input
+                                        id="transport-vehicle-number"
+                                        name="vehicleNumber"
+                                        type="text"
+                                        autoComplete="off"
+                                        spellCheck={false}
+                                        value={vehicleNumber}
+                                        onChange={(e) => setVehicleNumber(e.target.value)}
+                                        placeholder="e.g. HP 01 AB 1234"
+                                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 text-xs"
+                                    />
                                 </div>
 
                                 <button
-                                    onClick={handleAssignDriver}
-                                    disabled={!driverVendorId}
-                                    className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs transition-colors disabled:opacity-50 shadow-xs"
+                                    type="submit"
+                                    disabled={isAssigningDriver}
+                                    className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs transition-colors disabled:opacity-50 shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                                 >
-                                    Confirm Transport Assignment
+                                    {isAssigningDriver ? 'Saving Transport Assignment...' : 'Confirm Transport Assignment'}
                                 </button>
-                            </div>
+                            </form>
 
                             {/* Section 2: Tour Guide / Escort */}
                             <div className="bg-slate-50 dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-800 space-y-3">

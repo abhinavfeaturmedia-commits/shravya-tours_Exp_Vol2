@@ -1,9 +1,9 @@
-import React, { useState, useMemo, useEffect } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useState, useMemo } from 'react';
 import { useData } from '../../../context/DataContext';
-import { useItinerary, ItineraryItem, ServiceType } from '../ItineraryContext';
+import { createSafeId, useItinerary, ItineraryItem, ServiceType } from '../ItineraryContext';
 import { MasterHotel, MasterActivity, MasterTransport, MasterTransportType } from '../../../types';
 import BrandSelect from '../../ui/BrandSelect';
+import { NativeDialog } from '../../ui/NativeDialog';
 import { 
     X, Search, Hotel, Bike, Car, Plane, StickyNote, Plus, MapPin, Star, 
     Clock, Users, ArrowRight, Shield, UserCheck, Globe, Save, CheckCircle2, 
@@ -14,9 +14,10 @@ interface ServiceSelectorProps {
     day: number;
     onClose: () => void;
     initialTab?: ServiceType;
+    suggestedLocationId?: string;
 }
 
-export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, initialTab = 'hotel' }) => {
+export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, initialTab = 'hotel', suggestedLocationId }) => {
     const { addItem, tripDetails, items } = useItinerary();
     const {
         masterHotels, masterActivities, masterTransports, masterLocations,
@@ -24,9 +25,11 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
         masterMealPlans, masterRoomTypes
     } = useData();
 
+    const partySize = Math.max(1, (tripDetails.adults || 2) + (tripDetails.children || 0));
+
     const [activeTab, setActiveTab] = useState<ServiceType>(initialTab);
     const [searchTerm, setSearchTerm] = useState('');
-    const [showAll, setShowAll] = useState(false);
+    const [filterScope, setFilterScope] = useState<'day' | 'trip' | 'all'>(() => (suggestedLocationId ? 'day' : 'trip'));
 
     // Filter Chips state
     const [hotelRatingFilter, setHotelRatingFilter] = useState<'all' | '5' | '4' | '3'>('all');
@@ -60,14 +63,22 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
     const [newTransType, setNewTransType] = useState<MasterTransportType>('SUV');
     const [newTransCapacity, setNewTransCapacity] = useState('6');
     const [newTransBaseRate, setNewTransBaseRate] = useState('');
+    const [newTransRateType, setNewTransRateType] = useState<'per_day' | 'per_km'>('per_day');
 
     // Form state for Flight details
     const [flightTitle, setFlightTitle] = useState('Flight: Departure to Destination');
+    const [flightFrom, setFlightFrom] = useState('');
+    const [flightTo, setFlightTo] = useState('');
     const [flightAirline, setFlightAirline] = useState('IndiGo');
     const [flightNo, setFlightNo] = useState('6E-512');
     const [flightDepTime, setFlightDepTime] = useState('10:30');
     const [flightDuration, setFlightDuration] = useState('2h 15m');
     const [flightCost, setFlightCost] = useState('4500');
+    const [flightQty, setFlightQty] = useState(() => String(partySize));
+
+    // Custom Note state
+    const [customNoteTitle, setCustomNoteTitle] = useState('');
+    const [customNoteText, setCustomNoteText] = useState('');
 
     // Custom-entry form state for visa/guide
     const [customTitle, setCustomTitle] = useState('');
@@ -81,17 +92,18 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
     const dayActivitiesCount = useMemo(() => dayItems.filter(i => i.type === 'activity').length, [dayItems]);
     const dayTotalNetCost = useMemo(() => dayItems.reduce((sum, item) => sum + (item.netCost || 0) * (item.quantity || 1), 0), [dayItems]);
 
-    // Collect all destination location IDs and names for this trip bidirectionally
-    const { tripLocationSet, dayLocationName } = useMemo(() => {
-        const set = new Set<string>();
+    // Collect day-specific AND full-trip location IDs/names bidirectionally
+    const { tripLocationSet, dayLocationSet, dayLocationName } = useMemo(() => {
+        const tripSet = new Set<string>();
+        const daySet = new Set<string>();
         let dayLocName = '';
 
-        const addLocationValue = (val?: string) => {
+        const addLocationValue = (targetSet: Set<string>, val?: string) => {
             if (!val || typeof val !== 'string') return;
             const trimmed = val.trim();
             if (!trimmed) return;
-            set.add(trimmed);
-            set.add(trimmed.toLowerCase());
+            targetSet.add(trimmed);
+            targetSet.add(trimmed.toLowerCase());
 
             (masterLocations || []).forEach(loc => {
                 if (!loc) return;
@@ -100,26 +112,37 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                 const idMatch = locIdStr && locIdStr.toLowerCase() === trimmed.toLowerCase();
                 const nameMatch = locNameStr && locNameStr.toLowerCase() === trimmed.toLowerCase();
                 if (idMatch || nameMatch) {
-                    if (locIdStr) { set.add(locIdStr); set.add(locIdStr.toLowerCase()); }
-                    if (locNameStr) { set.add(locNameStr); set.add(locNameStr.toLowerCase()); }
-                    if (loc.region) { const regStr = String(loc.region); set.add(regStr); set.add(regStr.toLowerCase()); }
+                    if (locIdStr) { targetSet.add(locIdStr); targetSet.add(locIdStr.toLowerCase()); }
+                    if (locNameStr) { targetSet.add(locNameStr); targetSet.add(locNameStr.toLowerCase()); }
+                    if (loc.region) { const regStr = String(loc.region); targetSet.add(regStr); targetSet.add(regStr.toLowerCase()); }
                 }
             });
         };
 
-        addLocationValue(tripDetails?.destination);
+        addLocationValue(tripSet, tripDetails?.destination);
         const legs = tripDetails?.destinations || [];
-        legs.forEach(d => addLocationValue(d?.locationId));
+        legs.forEach(d => addLocationValue(tripSet, d?.locationId));
 
-        let accumulatedDays = 0;
-        for (const leg of legs) {
-            if (!leg) continue;
-            accumulatedDays += (leg.nights || 1);
-            if (day <= accumulatedDays + 1) {
-                const legLocId = leg.locationId ? String(leg.locationId).toLowerCase() : '';
-                const locObj = (masterLocations || []).find(l => l && (String(l.id || '') === leg.locationId || (l.name && String(l.name).toLowerCase() === legLocId)));
-                dayLocName = locObj?.name || leg.locationId || '';
-                break;
+        if (suggestedLocationId) {
+            addLocationValue(daySet, suggestedLocationId);
+            const matchedDayLoc = (masterLocations || []).find(
+                l => l && (String(l.id) === String(suggestedLocationId) || l.name?.toLowerCase() === String(suggestedLocationId).toLowerCase())
+            );
+            dayLocName = matchedDayLoc?.name || suggestedLocationId;
+        }
+
+        if (!dayLocName && legs.length > 0) {
+            let accumulatedDays = 0;
+            for (const leg of legs) {
+                if (!leg) continue;
+                accumulatedDays += Math.max(0, leg.nights ?? 0);
+                if (day <= accumulatedDays + 1) {
+                    const legLocId = leg.locationId ? String(leg.locationId).toLowerCase() : '';
+                    const locObj = (masterLocations || []).find(l => l && (String(l.id || '') === leg.locationId || (l.name && String(l.name).toLowerCase() === legLocId)));
+                    dayLocName = locObj?.name || leg.locationId || '';
+                    addLocationValue(daySet, leg.locationId);
+                    break;
+                }
             }
         }
 
@@ -127,10 +150,11 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
             const destStr = String(tripDetails.destination).toLowerCase();
             const primaryLoc = (masterLocations || []).find(l => l && (String(l.id || '') === tripDetails.destination || (l.name && String(l.name).toLowerCase() === destStr)));
             dayLocName = primaryLoc?.name || tripDetails.destination || '';
+            addLocationValue(daySet, tripDetails.destination);
         }
 
-        return { tripLocationSet: set, dayLocationName: dayLocName };
-    }, [tripDetails?.destination, tripDetails?.destinations, masterLocations, day]);
+        return { tripLocationSet: tripSet, dayLocationSet: daySet, dayLocationName: dayLocName };
+    }, [tripDetails?.destination, tripDetails?.destinations, masterLocations, day, suggestedLocationId]);
 
     const getLocName = (locId?: string) => {
         if (!locId) return '—';
@@ -138,38 +162,40 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
         return masterLocations?.find(l => l && (String(l.id || '') === locId || (l.name && String(l.name).toLowerCase() === target)))?.name || locId || '—';
     };
 
-    const matchesLocation = (itemLocId?: string) => {
+    const matchesScopeLocation = (itemLocId?: string) => {
+        if (filterScope === 'all') return true;
         if (!itemLocId) return true;
         const trimmed = String(itemLocId).trim();
-        if (tripLocationSet.size === 0) return true;
-        return tripLocationSet.has(trimmed) || tripLocationSet.has(trimmed.toLowerCase());
+        const activeSet = filterScope === 'day' && dayLocationSet.size > 0 ? dayLocationSet : tripLocationSet;
+        if (activeSet.size === 0) return true;
+        return activeSet.has(trimmed) || activeSet.has(trimmed.toLowerCase());
     };
 
     // Filtered lists
     const filteredHotels = useMemo(() => {
         const query = (searchTerm || '').toLowerCase();
         let active = (masterHotels ?? []).filter(h => h && h.status === 'Active' && (h.name || '').toLowerCase().includes(query));
-        if (!showAll && tripLocationSet.size > 0) {
-            active = active.filter(h => matchesLocation(h.locationId));
+        if (filterScope !== 'all') {
+            active = active.filter(h => matchesScopeLocation(h.locationId));
         }
         if (hotelRatingFilter !== 'all') {
             const rNum = parseInt(hotelRatingFilter, 10);
             active = active.filter(h => Math.floor(h.rating) === rNum);
         }
         return active;
-    }, [masterHotels, searchTerm, showAll, tripLocationSet, hotelRatingFilter]);
+    }, [masterHotels, searchTerm, filterScope, tripLocationSet, dayLocationSet, hotelRatingFilter]);
 
     const filteredActivities = useMemo(() => {
         const query = (searchTerm || '').toLowerCase();
         let active = (masterActivities ?? []).filter(a => a && a.status === 'Active' && (a.name || '').toLowerCase().includes(query));
-        if (!showAll && tripLocationSet.size > 0) {
-            active = active.filter(a => matchesLocation(a.locationId));
+        if (filterScope !== 'all') {
+            active = active.filter(a => matchesScopeLocation(a.locationId));
         }
         if (actCategoryFilter !== 'all') {
             active = active.filter(a => a.category === actCategoryFilter);
         }
         return active;
-    }, [masterActivities, searchTerm, showAll, tripLocationSet, actCategoryFilter]);
+    }, [masterActivities, searchTerm, filterScope, tripLocationSet, dayLocationSet, actCategoryFilter]);
 
     const filteredTransports = useMemo(() => {
         const query = (searchTerm || '').toLowerCase();
@@ -198,7 +224,7 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
         const qty = tripDetails.roomsCount || 1;
 
         return {
-            id: `hotel-${Date.now()}`,
+            id: createSafeId('hotel'),
             type: 'hotel',
             day,
             title: hotel.name,
@@ -216,7 +242,7 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
     };
 
     const createActivityItem = (activity: MasterActivity): Omit<ItineraryItem, 'sellPrice'> => ({
-        id: `act-${Date.now()}`,
+        id: createSafeId('act'),
         type: 'activity',
         day,
         title: activity.name,
@@ -231,17 +257,19 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
     });
 
     const createTransportItem = (transport: MasterTransport): Omit<ItineraryItem, 'sellPrice'> => {
-        const isPerKm = (transport.baseRate || 0) < 100;
+        const isPerKm = transport.rateType
+            ? transport.rateType === 'per_km'
+            : ((transport.baseRate || 0) > 0 && (transport.baseRate || 0) < 100);
         const calculatedNetCost = isPerKm 
             ? Math.max(2200, (transport.baseRate || 15) * 80) 
             : (transport.baseRate || 3500);
 
         const desc = isPerKm 
             ? `${transport.type} (${transport.capacity} Seats) · ₹${transport.baseRate}/km (Std 80km Day Package)`
-            : `${transport.type} (Capacity: ${transport.capacity} Seats)`;
+            : `${transport.type} (Capacity: ${transport.capacity} Seats) · Per-Day Rate`;
 
         return {
-            id: `trans-${Date.now()}`,
+            id: createSafeId('trans'),
             type: 'transport',
             day,
             title: transport.name,
@@ -256,21 +284,25 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
     };
 
     const createFlightItem = (): Omit<ItineraryItem, 'sellPrice'> => ({
-        id: `flight-${Date.now()}`,
+        id: createSafeId('flight'),
         type: 'flight',
         day,
         title: flightTitle || `${flightAirline} ${flightNo}`,
-        description: `${flightAirline} (${flightNo}) · ${flightDuration}`,
+        description: `${flightAirline} (${flightNo}) · ${flightDuration}${flightFrom && flightTo ? ` · ${flightFrom} → ${flightTo}` : ''}`,
         netCost: parseFloat(flightCost) || 0,
         baseMarkupPercent: 10,
         extraMarkupFlat: 0,
-        quantity: 1,
+        quantity: Math.max(1, parseInt(flightQty, 10) || partySize),
         time: flightDepTime || '10:00',
-        duration: flightDuration || '2h'
+        duration: flightDuration || '2h',
+        fromLocation: flightFrom.trim() || undefined,
+        toLocation: flightTo.trim() || undefined,
+        airline: flightAirline.trim() || undefined,
+        flightNumber: flightNo.trim() || undefined,
     });
 
     const createNoteItem = (customText?: string, titleText?: string): Omit<ItineraryItem, 'sellPrice'> => ({
-        id: `note-${Date.now()}`,
+        id: createSafeId('note'),
         type: 'note',
         day,
         title: titleText || 'Travel Note',
@@ -298,13 +330,14 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
         setNewTransType('SUV');
         setNewTransCapacity('6');
         setNewTransBaseRate('');
+        setNewTransRateType('per_day');
     };
 
     const handleCreateMasterHotel = async () => {
         if (!newHotelName.trim()) return;
-        const locId = newHotelLocation || tripDetails.destination || (masterLocations?.[0]?.id ?? '');
+        const locId = newHotelLocation || suggestedLocationId || tripDetails.destination || (masterLocations?.[0]?.id ?? '');
         const hotelObj: MasterHotel = {
-            id: `HTL-${Date.now()}`,
+            id: createSafeId('HTL'),
             name: newHotelName.trim(),
             locationId: locId,
             rating: parseFloat(newHotelRating) || 5,
@@ -321,9 +354,9 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
 
     const handleCreateMasterActivity = async () => {
         if (!newActName.trim()) return;
-        const locId = newActLocation || tripDetails.destination || (masterLocations?.[0]?.id ?? '');
+        const locId = newActLocation || suggestedLocationId || tripDetails.destination || (masterLocations?.[0]?.id ?? '');
         const actObj: MasterActivity = {
-            id: `ACT-${Date.now()}`,
+            id: createSafeId('ACT'),
             name: newActName.trim(),
             locationId: locId,
             duration: newActDuration.trim() || '2 Hours',
@@ -340,11 +373,12 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
     const handleCreateMasterTransport = async () => {
         if (!newTransName.trim()) return;
         const transObj: MasterTransport = {
-            id: `TRN-${Date.now()}`,
+            id: createSafeId('TRN'),
             name: newTransName.trim(),
             type: newTransType,
             capacity: parseInt(newTransCapacity) || 4,
             baseRate: parseFloat(newTransBaseRate) || 0,
+            rateType: newTransRateType,
             status: 'Active'
         };
         await addMasterTransport(transObj);
@@ -358,9 +392,9 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
         const costVal = parseFloat(customCost) || 0;
 
         if (saveToMaster) {
-            const locId = tripDetails.destination || (masterLocations?.[0]?.id ?? '');
+            const locId = suggestedLocationId || tripDetails.destination || (masterLocations?.[0]?.id ?? '');
             const actObj: MasterActivity = {
-                id: `ACT-${Date.now()}`,
+                id: createSafeId('ACT'),
                 name: customTitle.trim(),
                 locationId: locId,
                 duration: type === 'visa' ? 'Instant' : 'Full Day',
@@ -372,7 +406,7 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
         }
 
         handleAdd({
-            id: `${type}-${Date.now()}`,
+            id: createSafeId(type),
             type,
             day,
             title: customTitle.trim(),
@@ -380,7 +414,7 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
             netCost: costVal,
             baseMarkupPercent: 10,
             extraMarkupFlat: 0,
-            quantity: 1,
+            quantity: type === 'visa' ? partySize : 1,
             time: '09:00'
         });
         setCustomTitle('');
@@ -406,18 +440,18 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
         { title: 'Checkout & Airport Drop', desc: 'Complete checkout by 11:00 AM before departure airport transfer.' }
     ];
 
-    const [mounted, setMounted] = useState(false);
-    useEffect(() => setMounted(true), []);
-
     const showSearch = ['hotel', 'activity', 'transport'].includes(activeTab);
     const showDestFilter = ['hotel', 'activity'].includes(activeTab);
-    const hasDestFilter = showDestFilter && tripLocationSet.size > 0;
-    const isFiltered = hasDestFilter && !showAll;
+    const hasDestFilter = showDestFilter && (dayLocationSet.size > 0 || tripLocationSet.size > 0);
+    const isFiltered = hasDestFilter && filterScope !== 'all';
 
-    const content = (
-        <div className="fixed inset-0 z-[9995] flex items-center justify-center bg-slate-950/75 backdrop-blur-md p-3 sm:p-4 animate-in fade-in duration-200">
-            {/* Sized appropriately: max-w-3xl, max-h-[80vh] so it never exceeds screen and leaves comfortable margins */}
-            <div className="bg-white dark:bg-[#121B22] w-full max-w-2xl sm:max-w-3xl max-h-[80vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800">
+    return (
+        <NativeDialog
+            isOpen={true}
+            onClose={onClose}
+            ariaLabel={`Add Services to Day ${day}`}
+            className="max-w-2xl sm:max-w-3xl w-full max-h-[85vh] rounded-2xl bg-white dark:bg-[#121B22] border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+        >
 
                 {/* ── TOP HEADER BAR ── */}
                 <div className="px-4 py-2.5 sm:px-5 sm:py-3 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center bg-slate-50/80 dark:bg-[#16222C] shrink-0">
@@ -471,7 +505,7 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                     onClick={() => {
                                         setActiveTab(tab.id);
                                         setSearchTerm('');
-                                        setShowAll(false);
+                                        setFilterScope(suggestedLocationId ? 'day' : 'trip');
                                         setCustomTitle('');
                                         setCustomCost('');
                                         setShowMasterCreateModal(null);
@@ -561,13 +595,37 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                             </div>
 
                             {hasDestFilter && (
-                                <button
-                                    onClick={() => setShowAll(v => !v)}
-                                    className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 shrink-0"
-                                >
-                                    <Globe size={11} />
-                                    {isFiltered ? `${dayLocationName || 'City'} Only (Show All)` : 'All Masters'}
-                                </button>
+                                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-0.5 rounded-lg border border-slate-200 dark:border-slate-700 shrink-0">
+                                    {dayLocationSet.size > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setFilterScope('day')}
+                                            className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all ${
+                                                filterScope === 'day' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                                            }`}
+                                        >
+                                            Day: {dayLocationName || 'City'}
+                                        </button>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => setFilterScope('trip')}
+                                        className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all ${
+                                            filterScope === 'trip' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                                        }`}
+                                    >
+                                        Route
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setFilterScope('all')}
+                                        className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all ${
+                                            filterScope === 'all' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                                        }`}
+                                    >
+                                        All
+                                    </button>
+                                </div>
                             )}
                         </div>
                     )}
@@ -611,13 +669,37 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                             </div>
 
                             {hasDestFilter && (
-                                <button
-                                    onClick={() => setShowAll(v => !v)}
-                                    className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 shrink-0"
-                                >
-                                    <Globe size={11} />
-                                    {isFiltered ? `${dayLocationName || 'City'} Only (Show All)` : 'All Masters'}
-                                </button>
+                                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-0.5 rounded-lg border border-slate-200 dark:border-slate-700 shrink-0">
+                                    {dayLocationSet.size > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setFilterScope('day')}
+                                            className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all ${
+                                                filterScope === 'day' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                                            }`}
+                                        >
+                                            Day: {dayLocationName || 'City'}
+                                        </button>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => setFilterScope('trip')}
+                                        className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all ${
+                                            filterScope === 'trip' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                                        }`}
+                                    >
+                                        Route
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setFilterScope('all')}
+                                        className={`px-2 py-0.5 rounded text-[10px] font-bold transition-all ${
+                                            filterScope === 'all' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-300'
+                                        }`}
+                                    >
+                                        All
+                                    </button>
+                                </div>
                             )}
                         </div>
                     )}
@@ -737,10 +819,13 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                         <div className="flex flex-col gap-2">
                             {filteredTransports.map(trans => {
                                 const isAdded = recentlyAddedIds.includes(trans.id);
-                                const isPerKm = (trans.baseRate || 0) < 100;
+                                const isPerKm = trans.rateType
+                                    ? trans.rateType === 'per_km'
+                                    : ((trans.baseRate || 0) > 0 && (trans.baseRate || 0) < 100);
                                 const estPackage = isPerKm 
                                     ? Math.max(2200, (trans.baseRate || 15) * 80) 
                                     : (trans.baseRate || 3500);
+                                const fitsParty = (trans.capacity || 4) >= partySize;
 
                                 return (
                                     <div 
@@ -751,7 +836,6 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                                 : 'border-slate-200/80 dark:border-slate-800 hover:border-emerald-500/50'
                                         }`}
                                     >
-                                        {/* Left: Vehicle Icon + Details */}
                                         <div className="flex items-center gap-3 min-w-0 flex-1">
                                             <div className="w-14 h-12 min-w-[56px] min-h-[48px] max-w-[56px] max-h-[48px] rounded-lg bg-gradient-to-br from-emerald-50 to-teal-50 dark:from-emerald-950/40 dark:to-teal-950/20 border border-emerald-100 dark:border-emerald-800/40 flex items-center justify-center text-emerald-600 dark:text-emerald-400 shrink-0">
                                                 <Car size={20} />
@@ -767,6 +851,13 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                                     </span>
                                                     <span className="text-[10px] sm:text-[11px] font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1 shrink-0">
                                                         <Users size={10} /> {trans.capacity} Seats
+                                                    </span>
+                                                    <span className={`text-[9px] font-black px-1.5 py-0.5 rounded border shrink-0 ${
+                                                        fitsParty
+                                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                                                    }`}>
+                                                        {fitsParty ? `✓ Fits ${partySize} Pax` : `⚠ Tight for ${partySize} Pax`}
                                                     </span>
                                                 </div>
 
@@ -947,6 +1038,29 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
 
                                     <div className="grid grid-cols-2 gap-2">
                                         <div>
+                                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">From Airport / City</label>
+                                            <input
+                                                type="text"
+                                                value={flightFrom}
+                                                onChange={e => setFlightFrom(e.target.value)}
+                                                placeholder="e.g. DEL (Delhi)"
+                                                className="w-full bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-white outline-none"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">To Airport / City</label>
+                                            <input
+                                                type="text"
+                                                value={flightTo}
+                                                onChange={e => setFlightTo(e.target.value)}
+                                                placeholder="e.g. SXR (Srinagar)"
+                                                className="w-full bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-white outline-none"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <div>
                                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Airline</label>
                                             <input
                                                 type="text"
@@ -968,14 +1082,13 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                         </div>
                                     </div>
 
-                                    <div className="grid grid-cols-3 gap-2">
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                                         <div>
                                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Dep Time</label>
                                             <input
-                                                type="text"
+                                                type="time"
                                                 value={flightDepTime}
                                                 onChange={e => setFlightDepTime(e.target.value)}
-                                                placeholder="10:30"
                                                 className="w-full bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-white outline-none"
                                             />
                                         </div>
@@ -990,12 +1103,22 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                             />
                                         </div>
                                         <div>
-                                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Cost (₹)</label>
+                                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Per-Pax Cost (₹)</label>
                                             <input
                                                 type="number"
                                                 value={flightCost}
                                                 onChange={e => setFlightCost(e.target.value)}
                                                 placeholder="4500"
+                                                className="w-full bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-white outline-none"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Passengers</label>
+                                            <input
+                                                type="number"
+                                                min={1}
+                                                value={flightQty}
+                                                onChange={e => setFlightQty(e.target.value)}
                                                 className="w-full bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-white outline-none"
                                             />
                                         </div>
@@ -1006,7 +1129,7 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                         className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-1.5 mt-2"
                                     >
                                         <Plus size={14} strokeWidth={3} />
-                                        <span>Add Flight to Day {day}</span>
+                                        <span>Add Flight ({flightQty} Pax) to Day {day}</span>
                                     </button>
                                 </div>
                             </div>
@@ -1053,18 +1176,51 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
 
                     {/* 7. NOTES & LOGISTICS TAB */}
                     {activeTab === 'note' && (
-                        <div className="py-1 space-y-2">
-                            <div className="text-center max-w-md mx-auto mb-1">
-                                <h3 className="text-sm font-black text-slate-900 dark:text-white">Preset Travel Tips & Logistics</h3>
-                                <p className="text-slate-400 text-[11px]">Click any preset row below to instantly add it to Day {day}.</p>
+                        <div className="py-1 space-y-4">
+                            {/* Custom Note Creation Box */}
+                            <div className="bg-amber-50/70 dark:bg-slate-800/60 p-3.5 rounded-2xl border border-amber-200 dark:border-slate-700 space-y-2.5">
+                                <h3 className="text-xs font-black uppercase tracking-wider text-amber-900 dark:text-amber-300 flex items-center gap-1.5">
+                                    <StickyNote size={13} /> Write Custom Note / Day Advisory
+                                </h3>
+                                <input
+                                    type="text"
+                                    value={customNoteTitle}
+                                    onChange={e => setCustomNoteTitle(e.target.value)}
+                                    placeholder="Note title (e.g. Early Morning Ferry Instructions)"
+                                    className="w-full bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-amber-400"
+                                />
+                                <textarea
+                                    rows={2}
+                                    value={customNoteText}
+                                    onChange={e => setCustomNoteText(e.target.value)}
+                                    placeholder="Enter custom logistics note, dress code, or timing reminder..."
+                                    className="w-full bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-200 outline-none focus:ring-2 focus:ring-amber-400 resize-none"
+                                />
+                                <button
+                                    type="button"
+                                    disabled={!customNoteTitle.trim() && !customNoteText.trim()}
+                                    onClick={() => {
+                                        handleAdd(createNoteItem(customNoteText.trim() || customNoteTitle.trim(), customNoteTitle.trim() || 'Travel Note'));
+                                        setCustomNoteTitle('');
+                                        setCustomNoteText('');
+                                    }}
+                                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 disabled:opacity-40 text-white font-black text-xs rounded-xl flex items-center gap-1.5 shadow-xs"
+                                >
+                                    <Plus size={13} strokeWidth={3} /> Add Custom Note to Day {day}
+                                </button>
+                            </div>
+
+                            <div className="text-center max-w-md mx-auto">
+                                <h4 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-300">Or Pick a Quick Preset</h4>
                             </div>
 
                             <div className="flex flex-col gap-1.5">
                                 {notePresets.map((preset, idx) => (
-                                    <div
+                                    <button
                                         key={idx}
+                                        type="button"
                                         onClick={() => handleAdd(createNoteItem(preset.desc, preset.title))}
-                                        className="bg-white dark:bg-[#18232D] px-3.5 py-2 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:border-amber-400 hover:shadow-xs transition-all cursor-pointer group flex items-center justify-between gap-3"
+                                        className="w-full text-left bg-white dark:bg-[#18232D] px-3.5 py-2 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:border-amber-400 hover:shadow-xs transition-all cursor-pointer group flex items-center justify-between gap-3"
                                     >
                                         <div className="min-w-0 flex-1">
                                             <h5 className="font-bold text-xs text-slate-900 dark:text-white group-hover:text-amber-600 dark:group-hover:text-amber-400 transition-colors flex items-center gap-1.5">
@@ -1078,7 +1234,7 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                                 <Plus size={12} className="stroke-[3]" /> Add
                                             </span>
                                         </div>
-                                    </div>
+                                    </button>
                                 ))}
                             </div>
                         </div>
@@ -1107,16 +1263,20 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                             className="px-4 py-2 bg-slate-900 hover:bg-slate-800 dark:bg-amber-500 dark:hover:bg-amber-600 text-white dark:text-slate-950 font-bold text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-1.5"
                         >
                             <Check size={13} className="stroke-[3]" />
-                            <span>Done & Return to Day {day}</span>
+                            <span>Done &amp; Return to Day {day}</span>
                         </button>
                     </div>
                 </div>
-            </div>
 
             {/* ── INLINE MASTER CREATION SUB-MODAL ── */}
-            {showMasterCreateModal && (
-                <div className="fixed inset-0 z-[9998] bg-slate-950/70 backdrop-blur-md flex items-center justify-center p-3 animate-in fade-in duration-200">
-                    <div className="bg-white dark:bg-[#1A2633] w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden border border-slate-200 dark:border-slate-800 animate-in zoom-in-95 duration-200 max-h-[80vh] flex flex-col">
+            <NativeDialog
+                isOpen={Boolean(showMasterCreateModal)}
+                onClose={() => setShowMasterCreateModal(null)}
+                ariaLabel={`Add new ${showMasterCreateModal || 'service'} to Master catalog`}
+                className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#1A2633] shadow-2xl overflow-hidden border border-slate-200 dark:border-slate-800 max-h-[85vh] flex flex-col"
+            >
+                {showMasterCreateModal && (
+                    <>
                         <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center bg-slate-50 dark:bg-[#0B1116]">
                             <div className="flex items-center gap-2">
                                 <span className="p-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-900/20 text-indigo-600">
@@ -1127,7 +1287,9 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                 </h4>
                             </div>
                             <button
+                                type="button"
                                 onClick={() => setShowMasterCreateModal(null)}
+                                aria-label="Close Master Creation Dialog"
                                 className="size-7 rounded-full hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center justify-center text-slate-400"
                             >
                                 <X size={15} />
@@ -1330,34 +1492,46 @@ export const ServiceSelector: React.FC<ServiceSelectorProps> = ({ day, onClose, 
                                             />
                                         </div>
                                     </div>
-                                    <div>
-                                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Rate per Day / Base Rate (₹)</label>
-                                        <input
-                                            type="number"
-                                            value={newTransBaseRate}
-                                            onChange={e => setNewTransBaseRate(e.target.value)}
-                                            placeholder="e.g. 3500"
-                                            className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none text-slate-900 dark:text-white"
-                                        />
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <div>
+                                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Rate Basis</label>
+                                            <BrandSelect
+                                                value={newTransRateType}
+                                                onChange={e => setNewTransRateType(e.target.value as 'per_day' | 'per_km')}
+                                                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none text-slate-900 dark:text-white"
+                                            >
+                                                <option value="per_day">Per Day Charter</option>
+                                                <option value="per_km">Per Kilometer (₹/km)</option>
+                                            </BrandSelect>
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                                                {newTransRateType === 'per_km' ? 'Rate per km (₹)' : 'Rate per Day (₹)'}
+                                            </label>
+                                            <input
+                                                type="number"
+                                                value={newTransBaseRate}
+                                                onChange={e => setNewTransBaseRate(e.target.value)}
+                                                placeholder={newTransRateType === 'per_km' ? 'e.g. 22' : 'e.g. 3500'}
+                                                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none text-slate-900 dark:text-white"
+                                            />
+                                        </div>
                                     </div>
                                     <button
                                         onClick={handleCreateMasterTransport}
                                         disabled={!newTransName.trim()}
                                         className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-1.5 mt-2"
                                     >
-                                        <Save size={13} /> Save to Master & Add to Day {day}
+                                        <Save size={13} /> Save to Master &amp; Add to Day {day}
                                     </button>
                                 </>
                             )}
                         </div>
-                    </div>
-                </div>
-            )}
-        </div>
+                    </>
+                )}
+            </NativeDialog>
+        </NativeDialog>
     );
-
-    if (!mounted) return null;
-    return createPortal(content, document.body);
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────

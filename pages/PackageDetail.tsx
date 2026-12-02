@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useData } from '../context/DataContext';
 import { useAuth } from '../context/AuthContext';
+import { useSettings } from '../context/SettingsContext';
 import { Lead, Package, CommissionType, PackageVideo } from '../types';
 import { SEO } from '../components/ui/SEO';
 import { OptimizedImage } from '../components/ui/OptimizedImage';
@@ -14,6 +15,7 @@ import { formatPrice, formatPriceCompact, getLocationName, formatTripDuration, g
 import { getEmbedUrl, getVideoThumbnail } from '../utils/videoUtils';
 import { copyToClipboard } from '../utils/clipboard';
 import { addDaysToDateStr } from '../utils/tourReadiness';
+import { downloadPackageItineraryPdf } from '../utils/packageItineraryPdfAdapter';
 import { useCustomerAuth, CUSTOMER_JWT_KEY } from '../context/CustomerAuthContext';
 import { BorderBeam } from 'border-beam';
 import { BrandSelect } from '../components/ui/BrandSelect';
@@ -23,8 +25,9 @@ export const PackageDetail: React.FC = () => {
   const { id: rawId } = useParams<{ id: string }>();
   const id = useMemo(() => (rawId ? rawId.split('?')[0] : ''), [rawId]);
   const navigate = useNavigate();
-  const { packages, masterLocations, addLead, trendingDestinations, updatePackage, cmsGallery, cmsPosts } = useData();
+  const { packages, masterLocations, masterMealPlans, masterRoomTypes, addLead, trendingDestinations, updatePackage, cmsGallery, cmsPosts } = useData();
   const { hasPermission } = useAuth();
+  const { settings } = useSettings();
   
   const { customer, isAuthenticated } = useCustomerAuth();
   const [isWishlisted, setIsWishlisted] = useState(false);
@@ -223,6 +226,7 @@ export const PackageDetail: React.FC = () => {
   const [timeLeft, setTimeLeft] = useState({ days: 0, hours: 0, minutes: 0, seconds: 0 });
   const [offerExpired, setOfferExpired] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
 
   const rawTour = packages.find(p => p.id === id);
 
@@ -262,19 +266,39 @@ export const PackageDetail: React.FC = () => {
     }
   }, [tour?.id, tour?.groupSize]);
 
+  // Cover / front-card thumbnail URLs (must stay on cards only, excluded from details page photos)
+  const coverImageUrls = useMemo(() => {
+    const set = new Set<string>();
+    if (tour?.image) set.add(tour.image.trim());
+    if (tour?.builderData?.tripDetails?.coverImage) {
+      set.add(String(tour.builderData.tripDetails.coverImage).trim());
+    }
+    return set;
+  }, [tour?.image, tour?.builderData?.tripDetails?.coverImage]);
+
+  // Gallery photos shown on Package Details page (excludes front cover thumbnail)
+  const detailGallery = useMemo(() => {
+    if (!tour?.gallery || !Array.isArray(tour.gallery)) return [];
+    return tour.gallery.filter((url) => {
+      if (!url || typeof url !== 'string') return false;
+      const trimmed = url.trim();
+      return trimmed.length > 0 && !coverImageUrls.has(trimmed);
+    });
+  }, [tour?.gallery, coverImageUrls]);
+
   // Aspect ratio of the first image in the gallery
   const [firstImageRatio, setFirstImageRatio] = useState(1.777); // Default 16:9
   useEffect(() => {
-    if (tour?.gallery && tour.gallery.length > 0) {
+    if (detailGallery.length > 0) {
       const img = new window.Image();
-      img.src = tour.gallery[0];
+      img.src = detailGallery[0];
       img.onload = () => {
         if (img.naturalWidth && img.naturalHeight) {
           setFirstImageRatio(img.naturalWidth / img.naturalHeight);
         }
       };
     }
-  }, [tour?.gallery]);
+  }, [detailGallery]);
 
   // Find if this package is linked to a trending destination
   const linkedDest = useMemo(() => {
@@ -284,48 +308,48 @@ export const PackageDetail: React.FC = () => {
 
   // Preload adjacent images in background
   useEffect(() => {
-    if (tour && tour.gallery && tour.gallery.length > 1) {
+    if (detailGallery.length > 1) {
       const preload = (url: string) => {
         if (!url) return;
         const img = new window.Image();
         img.src = url;
       };
-      const nextIndex = (carouselIndex + 1) % tour.gallery.length;
-      const prevIndex = (carouselIndex - 1 + tour.gallery.length) % tour.gallery.length;
-      preload(tour.gallery[nextIndex]);
-      preload(tour.gallery[prevIndex]);
+      const nextIndex = (carouselIndex + 1) % detailGallery.length;
+      const prevIndex = (carouselIndex - 1 + detailGallery.length) % detailGallery.length;
+      preload(detailGallery[nextIndex]);
+      preload(detailGallery[prevIndex]);
     }
-  }, [carouselIndex, tour]);
+  }, [carouselIndex, detailGallery]);
 
   // Preload adjacent lightbox images
   useEffect(() => {
-    if (isLightboxOpen && tour && tour.gallery && tour.gallery.length > 1) {
+    if (isLightboxOpen && detailGallery.length > 1) {
       const preload = (url: string) => {
         if (!url) return;
         const img = new window.Image();
         img.src = url;
       };
-      const nextIndex = (currentImageIndex + 1) % tour.gallery.length;
-      const prevIndex = (currentImageIndex - 1 + tour.gallery.length) % tour.gallery.length;
-      preload(tour.gallery[nextIndex]);
-      preload(tour.gallery[prevIndex]);
+      const nextIndex = (currentImageIndex + 1) % detailGallery.length;
+      const prevIndex = (currentImageIndex - 1 + detailGallery.length) % detailGallery.length;
+      preload(detailGallery[nextIndex]);
+      preload(detailGallery[prevIndex]);
     }
-  }, [currentImageIndex, isLightboxOpen, tour]);
+  }, [currentImageIndex, isLightboxOpen, detailGallery]);
 
   // Auto-advance mobile carousel
   useEffect(() => {
-    if (!tour || tour.gallery.length <= 1) return;
+    if (detailGallery.length <= 1) return;
     const autoPlay = setInterval(() => {
       goCarousel('right');
     }, 4500);
     return () => clearInterval(autoPlay);
-  }, [tour, carouselIndex]);
+  }, [detailGallery.length, carouselIndex]);
 
   const goCarousel = (dir: 'left' | 'right') => {
-    if (!tour || tour.gallery.length <= 1) return;
+    if (detailGallery.length <= 1) return;
     const nextIdx = dir === 'right'
-      ? (carouselIndex + 1) % tour.gallery.length
-      : (carouselIndex - 1 + tour.gallery.length) % tour.gallery.length;
+      ? (carouselIndex + 1) % detailGallery.length
+      : (carouselIndex - 1 + detailGallery.length) % detailGallery.length;
     
     setCarouselIndex(nextIdx);
     if (mobileScrollRef.current) {
@@ -338,7 +362,7 @@ export const PackageDetail: React.FC = () => {
   };
 
   const goCarouselTo = (idx: number) => {
-    if (!tour || idx === carouselIndex) return;
+    if (idx === carouselIndex || detailGallery.length === 0) return;
     setCarouselIndex(idx);
     if (mobileScrollRef.current) {
       const container = mobileScrollRef.current;
@@ -352,7 +376,7 @@ export const PackageDetail: React.FC = () => {
   const handleMobileScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const container = e.currentTarget;
     const index = Math.round(container.scrollLeft / container.clientWidth);
-    if (index !== carouselIndex && index >= 0 && index < (tour?.gallery.length || 0)) {
+    if (index !== carouselIndex && index >= 0 && index < detailGallery.length) {
       setCarouselIndex(index);
     }
   };
@@ -371,10 +395,10 @@ export const PackageDetail: React.FC = () => {
     const isLeftSwipe = distance > 50;
     const isRightSwipe = distance < -50;
 
-    if (isLeftSwipe && tour) {
-      setCurrentImageIndex(prev => (prev + 1) % tour.gallery.length);
-    } else if (isRightSwipe && tour) {
-      setCurrentImageIndex(prev => (prev - 1 + tour.gallery.length) % tour.gallery.length);
+    if (isLeftSwipe && detailGallery.length > 0) {
+      setCurrentImageIndex(prev => (prev + 1) % detailGallery.length);
+    } else if (isRightSwipe && detailGallery.length > 0) {
+      setCurrentImageIndex(prev => (prev - 1 + detailGallery.length) % detailGallery.length);
     }
     setLightboxTouchStart(null);
     setLightboxTouchEnd(null);
@@ -411,15 +435,15 @@ export const PackageDetail: React.FC = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isLightboxOpen) {
         if (e.key === 'Escape') setIsLightboxOpen(false);
-        if (e.key === 'ArrowRight') setCurrentImageIndex(prev => (prev + 1) % (tour?.gallery.length || 1));
-        if (e.key === 'ArrowLeft') setCurrentImageIndex(prev => (prev - 1 + (tour?.gallery.length || 1)) % (tour?.gallery.length || 1));
+        if (e.key === 'ArrowRight') setCurrentImageIndex(prev => (prev + 1) % (detailGallery.length || 1));
+        if (e.key === 'ArrowLeft') setCurrentImageIndex(prev => (prev - 1 + (detailGallery.length || 1)) % (detailGallery.length || 1));
       } else if (bookingModal) {
         if (e.key === 'Escape') setBookingModal(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isLightboxOpen, bookingModal, tour]);
+  }, [isLightboxOpen, bookingModal, detailGallery.length]);
 
   // Pricing & Add-ons Configuration
   const DEFAULT_ADDONS = [
@@ -551,17 +575,19 @@ export const PackageDetail: React.FC = () => {
         partnerCommissionType: tour.partnerCommissionType || 'Percentage',
         partnerCommissionValue: tour.partnerCommissionValue !== undefined && tour.partnerCommissionValue !== null ? tour.partnerCommissionValue : '',
         addons: tour.addons || [],
-        gallery: tour.gallery || [],
+        gallery: detailGallery,
         pricingMode: tour.pricingMode || 'group',
         videos: tour.videos || []
       });
     }
-  }, [tour, isAdminEditOpen, ageLimitsList, cancellationPolicy, paymentPolicy, faqs]);
+  }, [tour, isAdminEditOpen, ageLimitsList, cancellationPolicy, paymentPolicy, faqs, detailGallery]);
 
   const handleSaveAll = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!tour) return;
     try {
+      const coverUrl = (editForm.image || '').trim();
+      const cleanedGallery = editForm.gallery.filter(url => url && url.trim() !== coverUrl);
       const packageData: Partial<Package> = {
         title: editForm.title,
         location: editForm.location,
@@ -586,7 +612,7 @@ export const PackageDetail: React.FC = () => {
         partnerCommissionType: editForm.partnerCommissionValue === '' ? null : editForm.partnerCommissionType,
         partnerCommissionValue: editForm.partnerCommissionValue === '' ? null : Number(editForm.partnerCommissionValue),
         addons: editForm.addons,
-        gallery: editForm.gallery,
+        gallery: cleanedGallery,
         videos: editForm.videos,
         builderData: {
           ...(tour.builderData || {}),
@@ -752,7 +778,7 @@ export const PackageDetail: React.FC = () => {
     "@type": "TouristTrip",
     "name": tour.title,
     "description": stripHtml(tour.overview || tour.description || ''),
-    "image": makeAbsoluteUrl(tour.gallery?.[0] || tour.image || ''),
+    "image": makeAbsoluteUrl(detailGallery[0] || tour.image || ''),
     "offers": {
       "@type": "Offer",
       "price": activeOccupancy.price,
@@ -944,8 +970,59 @@ export const PackageDetail: React.FC = () => {
     }
   };
 
-  const handleGetPdf = () => {
-    window.print();
+  const handleGetPdf = async () => {
+    if (!tour || isGeneratingPdf) return;
+    setIsGeneratingPdf(true);
+    const toastId = toast.loading('Generating your branded PDF itinerary...');
+    try {
+      let resolvedTour = tour;
+      if (!resolvedTour.builderData && !directFetchDone && id) {
+        try {
+          const fetched = await api.getPackageById(id);
+          if (fetched) {
+            setFullPackageData(fetched);
+            resolvedTour = {
+              ...resolvedTour,
+              ...fetched,
+              builderData: fetched.builderData ?? resolvedTour.builderData,
+            };
+          }
+        } catch {
+          // Fall back cleanly to resolvedTour catalog details if full fetch fails
+        }
+      }
+
+      const { adults, children } = parseGuestCounts();
+      const selectedAddonLabels = selectedAddons
+        .map((addonId) => addonsList.find((a) => a.id === addonId)?.label)
+        .filter((label): label is string => Boolean(label));
+
+      await downloadPackageItineraryPdf({
+        pkg: resolvedTour,
+        finalPrice: calculateTotal(),
+        guestCount: headcount,
+        adults,
+        children,
+        pricePerPax: perPersonPrice,
+        startDate: bookingData.date || undefined,
+        selectedTierLabel: `${currentHotelTier.name} (${currentHotelTier.stars})`,
+        selectedOccupancyId: activeOccupancy?.id,
+        selectedOccupancyLabel: activeOccupancy?.label,
+        selectedAddonLabels,
+        masterLocations,
+        masterMealPlans,
+        masterRoomTypes,
+        settings,
+      });
+      toast.dismiss(toastId);
+      toast.success('Itinerary PDF downloaded!');
+    } catch (err: any) {
+      console.error('Package PDF generation failed:', err);
+      toast.dismiss(toastId);
+      toast.error('Could not generate PDF: ' + (err?.message || 'Please try again.'));
+    } finally {
+      setIsGeneratingPdf(false);
+    }
   };
 
   const starMultiplier = useMemo(() => {
@@ -1393,7 +1470,7 @@ export const PackageDetail: React.FC = () => {
         )}
 
         {/* Lightbox Modal */}
-        {isLightboxOpen && (
+        {isLightboxOpen && detailGallery.length > 0 && (
           <div 
             className="fixed inset-0 z-[300] bg-black/95 backdrop-blur-2xl flex items-center justify-center animate-in fade-in duration-300 touch-none" 
             onClick={() => setIsLightboxOpen(false)}
@@ -1406,28 +1483,29 @@ export const PackageDetail: React.FC = () => {
             </button>
 
             <button
-              onClick={(e) => { e.stopPropagation(); setCurrentImageIndex(prev => (prev - 1 + tour.gallery.length) % tour.gallery.length); }}
+              onClick={(e) => { e.stopPropagation(); setCurrentImageIndex(prev => (prev - 1 + detailGallery.length) % detailGallery.length); }}
               className="absolute left-4 md:left-8 p-3 md:p-5 text-white/70 hover:text-white transition-colors bg-white/5 hover:bg-white/10 rounded-full z-40 backdrop-blur-sm"
             >
               <span className="material-symbols-outlined text-3xl">arrow_back</span>
             </button>
 
             <OptimizedImage
-              src={tour.gallery[currentImageIndex]}
+              src={detailGallery[currentImageIndex] || detailGallery[0]}
               alt={`Gallery ${currentImageIndex + 1}`}
+              loading="eager"
               className="max-h-[85vh] max-w-[95vw] md:max-w-[85vw] rounded-lg shadow-2xl select-none animate-in zoom-in-95 duration-300"
               onClick={(e) => e.stopPropagation()}
             />
 
             <button
-              onClick={(e) => { e.stopPropagation(); setCurrentImageIndex(prev => (prev + 1) % tour.gallery.length); }}
+              onClick={(e) => { e.stopPropagation(); setCurrentImageIndex(prev => (prev + 1) % detailGallery.length); }}
               className="absolute right-4 md:right-8 p-3 md:p-5 text-white/70 hover:text-white transition-colors bg-white/5 hover:bg-white/10 rounded-full z-40 backdrop-blur-sm"
             >
               <span className="material-symbols-outlined text-3xl">arrow_forward</span>
             </button>
 
             <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex gap-3 z-40 px-4 py-2 bg-black/20 backdrop-blur-md rounded-full">
-              {tour.gallery.map((_, idx) => (
+              {detailGallery.map((_, idx) => (
                 <button
                   key={idx}
                   onClick={(e) => { e.stopPropagation(); setCurrentImageIndex(idx); }}
@@ -1556,18 +1634,24 @@ export const PackageDetail: React.FC = () => {
 
           {/* === PDF REFERENCE MASTHEAD GALLERY (Left Hero + Right 3-Photos + Review Bubble) === */}
           <div className="mb-6">
-            {tour.gallery.length === 0 ? (
+            {detailGallery.length === 0 ? (
               <div className="w-full rounded-[2rem] bg-slate-100 dark:bg-slate-800/50 flex flex-col items-center justify-center gap-3 border-2 border-dashed border-slate-200 dark:border-slate-700" style={{ height: '440px' }}>
                 <span className="material-symbols-outlined text-5xl text-slate-300 dark:text-slate-600">image_not_supported</span>
                 <p className="text-sm font-semibold text-slate-400 dark:text-slate-500">No photos available yet</p>
               </div>
-            ) : tour.gallery.length === 1 ? (
+            ) : detailGallery.length === 1 ? (
               <div
                 className="relative w-full rounded-[2rem] overflow-hidden shadow-xl cursor-pointer group max-h-[460px]"
                 style={{ aspectRatio: firstImageRatio }}
                 onClick={() => openLightbox(0)}
               >
-                <OptimizedImage src={tour.gallery[0]} alt={tour.title} className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105" />
+                <OptimizedImage
+                  src={detailGallery[0]}
+                  alt={tour.title}
+                  loading="eager"
+                  {...({ fetchpriority: 'high' } as any)}
+                  className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
+                />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" />
                 {/* Review Bubble on single image */}
                 <div className="absolute bottom-6 left-6 max-w-xs sm:max-w-sm bg-black/65 backdrop-blur-md border border-white/20 rounded-2xl p-3.5 text-white shadow-2xl pointer-events-none">
@@ -1594,7 +1678,7 @@ export const PackageDetail: React.FC = () => {
                     className="flex overflow-x-auto snap-x snap-mandatory scroll-smooth scrollbar-none h-full"
                     style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
                   >
-                    {tour.gallery.map((img, idx) => (
+                    {detailGallery.map((img, idx) => (
                       <div 
                         key={idx} 
                         className="w-full h-full shrink-0 snap-center cursor-pointer"
@@ -1602,7 +1686,9 @@ export const PackageDetail: React.FC = () => {
                       >
                         <OptimizedImage 
                           src={img} 
-                          alt={`${tour.title} — ${idx + 1}`} 
+                          alt={`${tour.title} — ${idx + 1}`}
+                          loading={idx === 0 ? 'eager' : 'lazy'}
+                          {...({ fetchpriority: idx === 0 ? 'high' : 'low' } as any)}
                           className="w-full h-full object-cover" 
                         />
                       </div>
@@ -1611,10 +1697,10 @@ export const PackageDetail: React.FC = () => {
                   <div className="absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-transparent pointer-events-none" />
                   <div className="absolute top-4 left-4 px-3 py-1.5 bg-black/50 backdrop-blur-md rounded-full text-white text-xs font-bold flex items-center gap-1.5 shadow-lg">
                     <span className="material-symbols-outlined text-[14px]">photo_library</span>
-                    {carouselIndex + 1} / {tour.gallery.length}
+                    {carouselIndex + 1} / {detailGallery.length}
                   </div>
                   <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 bg-black/30 backdrop-blur-md rounded-full">
-                    {tour.gallery.map((_, idx) => (
+                    {detailGallery.map((_, idx) => (
                       <button
                         key={idx}
                         onClick={() => goCarouselTo(idx)}
@@ -1635,8 +1721,10 @@ export const PackageDetail: React.FC = () => {
                     className="col-span-7 h-full relative cursor-pointer overflow-hidden group select-none"
                   >
                     <OptimizedImage
-                      src={tour.gallery[0]}
+                      src={detailGallery[0]}
                       alt={`${tour.title} — Main`}
+                      loading="eager"
+                      {...({ fetchpriority: 'high' } as any)}
                       className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent pointer-events-none" />
@@ -1665,7 +1753,7 @@ export const PackageDetail: React.FC = () => {
                       className="row-span-1 relative cursor-pointer overflow-hidden group rounded-2xl"
                     >
                       <OptimizedImage
-                        src={tour.gallery[1] || tour.gallery[0]}
+                        src={detailGallery[1] || detailGallery[0]}
                         alt={`${tour.title} — 2`}
                         className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
                       />
@@ -1678,7 +1766,7 @@ export const PackageDetail: React.FC = () => {
                         className="relative cursor-pointer overflow-hidden group rounded-2xl"
                       >
                         <OptimizedImage
-                          src={tour.gallery[2] || tour.gallery[0]}
+                          src={detailGallery[2] || detailGallery[0]}
                           alt={`${tour.title} — 3`}
                           className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
                         />
@@ -1689,7 +1777,7 @@ export const PackageDetail: React.FC = () => {
                         className="relative cursor-pointer overflow-hidden group rounded-2xl"
                       >
                         <OptimizedImage
-                          src={tour.gallery[3] || tour.gallery[1] || tour.gallery[0]}
+                          src={detailGallery[3] || detailGallery[1] || detailGallery[0]}
                           alt={`${tour.title} — 4`}
                           className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
                         />
@@ -1704,7 +1792,7 @@ export const PackageDetail: React.FC = () => {
                             className="px-3.5 py-1.5 bg-white/95 dark:bg-slate-900/95 hover:bg-white text-slate-900 dark:text-white rounded-full font-black text-xs shadow-lg flex items-center gap-1.5 transition-transform active:scale-95"
                           >
                             <span className="material-symbols-outlined text-[15px]">photo_library</span>
-                            <span>+{Math.max(1, tour.gallery.length - 4)} Photos &gt;</span>
+                            <span>+{Math.max(1, detailGallery.length - 4)} Photos &gt;</span>
                           </button>
                         </div>
                       </div>
@@ -2071,10 +2159,21 @@ export const PackageDetail: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleGetPdf}
-                    className="px-6 py-3 rounded-full border-2 border-slate-300 dark:border-slate-700 hover:border-primary dark:hover:border-primary text-slate-700 dark:text-slate-200 hover:text-primary font-bold text-xs uppercase tracking-wider flex items-center gap-2 transition-all shadow-xs hover:shadow-md active:scale-95 bg-white dark:bg-[#151d29]"
+                    disabled={isGeneratingPdf}
+                    aria-busy={isGeneratingPdf}
+                    className="itinerary-action-btn px-6 py-3 rounded-full border-2 border-slate-300 dark:border-slate-700 hover:border-primary dark:hover:border-primary disabled:opacity-70 disabled:cursor-wait text-slate-700 dark:text-slate-200 hover:text-primary font-bold text-xs uppercase tracking-wider flex items-center gap-2 shadow-xs hover:shadow-md bg-white dark:bg-[#151d29] cursor-pointer"
                   >
-                    <span className="material-symbols-outlined text-base text-primary">description</span>
-                    Get PDF Itinerary
+                    {isGeneratingPdf ? (
+                      <>
+                        <progress aria-label="Generating PDF" className="itinerary-pdf-spinner text-primary" />
+                        Generating PDF...
+                      </>
+                    ) : (
+                      <>
+                        <span className="material-symbols-outlined text-base text-primary">description</span>
+                        Get PDF Itinerary
+                      </>
+                    )}
                   </button>
                 </div>
               </section>
@@ -2598,10 +2697,21 @@ export const PackageDetail: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleGetPdf}
-                      className="w-full border-2 border-slate-300 dark:border-slate-700 hover:border-slate-400 dark:hover:border-slate-600 text-slate-800 dark:text-slate-200 font-bold py-3 rounded-xl transition-all active:scale-95 text-xs flex items-center justify-center gap-2 cursor-pointer bg-white dark:bg-[#151d29]"
+                      disabled={isGeneratingPdf}
+                      aria-busy={isGeneratingPdf}
+                      className="itinerary-action-btn w-full border-2 border-slate-300 dark:border-slate-700 hover:border-slate-400 dark:hover:border-slate-600 disabled:opacity-70 disabled:cursor-wait text-slate-800 dark:text-slate-200 font-bold py-3 rounded-xl text-xs flex items-center justify-center gap-2 cursor-pointer bg-white dark:bg-[#151d29]"
                     >
-                      <span className="material-symbols-outlined text-[18px] text-primary">description</span>
-                      Get PDF Itinerary
+                      {isGeneratingPdf ? (
+                        <>
+                          <progress aria-label="Generating PDF" className="itinerary-pdf-spinner text-primary" />
+                          Generating PDF...
+                        </>
+                      ) : (
+                        <>
+                          <span className="material-symbols-outlined text-[18px] text-primary">description</span>
+                          Get PDF Itinerary
+                        </>
+                      )}
                     </button>
 
                     {/* WhatsApp Fast Chat CTA */}
@@ -2994,11 +3104,22 @@ export const PackageDetail: React.FC = () => {
               <button
                 type="button"
                 onClick={handleGetPdf}
-                className="px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151d29] text-slate-700 dark:text-slate-200 font-bold text-[11px] flex items-center gap-1 active:scale-95 transition-all shadow-xs"
+                disabled={isGeneratingPdf}
+                aria-busy={isGeneratingPdf}
+                className="itinerary-action-btn px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#151d29] disabled:opacity-70 disabled:cursor-wait text-slate-700 dark:text-slate-200 font-bold text-[11px] flex items-center gap-1.5 shadow-xs cursor-pointer"
                 title="Get PDF Itinerary"
               >
-                <span className="material-symbols-outlined text-sm text-primary">description</span>
-                PDF
+                {isGeneratingPdf ? (
+                  <>
+                    <progress aria-label="Generating PDF" className="itinerary-pdf-spinner text-primary" />
+                    PDF...
+                  </>
+                ) : (
+                  <>
+                    <span className="material-symbols-outlined text-sm text-primary">description</span>
+                    PDF
+                  </>
+                )}
               </button>
 
               <button
@@ -3164,8 +3285,11 @@ export const PackageDetail: React.FC = () => {
                           <ImageUpload
                             value={editForm.image}
                             onChange={url => setEditForm(prev => ({ ...prev, image: url }))}
-                            label="Cover Image"
+                            label="Cover Image (Card Thumbnail Only)"
                           />
+                          <p className="text-[11px] text-slate-400 pl-1">
+                            Shown only on package listing cards &amp; thumbnails — not inside the Package Details photo gallery.
+                          </p>
                         </div>
                         <div className="space-y-1">
                           <label className="block text-xs font-bold uppercase text-slate-500 pl-1">Full Overview</label>

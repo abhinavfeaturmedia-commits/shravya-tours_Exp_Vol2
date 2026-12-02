@@ -13,6 +13,7 @@ import {
 } from '../types';
 import { DeletionRequestModal } from '../components/ui/DeletionRequestModal';
 import { useAuth } from './AuthContext';
+import { decodeJwtPayload } from '../src/lib/jwtUtils';
 
 // Storage helpers
 const STORAGE_KEY = 'shravya_data';
@@ -573,8 +574,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const token = localStorage.getItem('shravya_jwt');
       if (!token) return false;
-      const payload = JSON.parse(atob(token.split('.')[1]));
-      return payload.role !== 'admin' && payload.id !== 999;
+      const payload = decodeJwtPayload(token);
+      return !!payload && payload.role !== 'admin' && payload.id !== 999;
     } catch {
       return false;
     }
@@ -737,7 +738,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } else if (bulkRes.master_terms_templates) {
           setMasterTermsTemplates(prev => prev.length > 0 ? prev : INITIAL_TERMS_TEMPLATES);
         }
-        if (bulkRes.proposals) setProposals(bulkRes.proposals);
+        if (bulkRes.proposals) setProposals(bulkRes.proposals.map(api.mapProposal));
         if (bulkRes.daily_targets) setDailyTargets(bulkRes.daily_targets.map(api.mapDailyTarget));
         if (bulkRes.time_sessions) setTimeSessions(bulkRes.time_sessions);
         if (bulkRes.assignment_rules) setAssignmentRules(bulkRes.assignment_rules);

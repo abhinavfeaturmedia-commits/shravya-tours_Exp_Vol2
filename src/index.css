@@ -56,6 +56,19 @@ body {
     white-space: nowrap !important;
 }
 
+/* Visually hidden toggle/file input rendered via adjacent styled control + peer focus-visible ring */
+.visually-hidden-input {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: nowrap !important;
+}
+
 /* High-contrast keyboard focus ring without cluttering pointer clicks */
 :where(a:any-link, button, summary, select, input, textarea, [tabindex]):focus-visible {
     outline: 2px solid #C9732A;
@@ -71,12 +84,28 @@ body {
 /* Native top-layer <dialog> transitions with @starting-style and exit fallback */
 dialog.confirm-dialog,
 dialog.search-dialog,
-dialog.selector-dialog {
+dialog.selector-dialog,
+dialog.portal-dialog {
     opacity: 0;
     transition-property: opacity, transform, display, overlay;
     transition-duration: 0.22s;
     transition-timing-function: ease-out;
     transition-behavior: allow-discrete;
+}
+
+/* Zero-specificity layout defaults so Tailwind max-w-* classes on PortalDialog always win */
+:where(dialog.portal-dialog) {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    background: transparent;
+    border: none;
+    padding: 0;
+    width: calc(100% - 2rem);
+    max-width: 32rem;
+    max-height: calc(100dvh - 2rem);
+    overflow: visible;
+    color: inherit;
 }
 
 dialog:modal {
@@ -93,7 +122,8 @@ dialog:modal {
 
 dialog.confirm-dialog::backdrop,
 dialog.search-dialog::backdrop,
-dialog.selector-dialog::backdrop {
+dialog.selector-dialog::backdrop,
+dialog.portal-dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
     background-color: rgba(15, 23, 42, 0);
@@ -106,14 +136,17 @@ dialog.selector-dialog::backdrop {
 
 dialog.confirm-dialog[open]:where(:not([data-closing])),
 dialog.search-dialog[open],
-dialog.selector-dialog[open] {
+dialog.selector-dialog[open],
+dialog.portal-dialog[open] {
     opacity: 1;
+    transform: none;
 }
 
 @starting-style {
     dialog.confirm-dialog[open]:where(:not([data-closing])),
     dialog.search-dialog[open],
-    dialog.selector-dialog[open] {
+    dialog.selector-dialog[open],
+    dialog.portal-dialog[open] {
         opacity: 0;
     }
 }
@@ -136,15 +169,17 @@ dialog.selector-dialog[open] {
 
 dialog.confirm-dialog[open]:where(:not([data-closing]))::backdrop,
 dialog.search-dialog[open]::backdrop,
-dialog.selector-dialog[open]::backdrop {
-    background-color: rgba(15, 23, 42, 0.65);
-    backdrop-filter: blur(6px);
+dialog.selector-dialog[open]::backdrop,
+dialog.portal-dialog[open]::backdrop {
+    background-color: rgba(15, 23, 42, 0.58);
+    backdrop-filter: blur(5px);
 }
 
 @starting-style {
     dialog.confirm-dialog[open]:where(:not([data-closing]))::backdrop,
     dialog.search-dialog[open]::backdrop,
-    dialog.selector-dialog[open]::backdrop {
+    dialog.selector-dialog[open]::backdrop,
+    dialog.portal-dialog[open]::backdrop {
         background-color: rgba(15, 23, 42, 0);
     }
 }
@@ -153,9 +188,11 @@ dialog.selector-dialog[open]::backdrop {
     dialog.confirm-dialog,
     dialog.search-dialog,
     dialog.selector-dialog,
+    dialog.portal-dialog,
     dialog.confirm-dialog::backdrop,
     dialog.search-dialog::backdrop,
-    dialog.selector-dialog::backdrop {
+    dialog.selector-dialog::backdrop,
+    dialog.portal-dialog::backdrop {
         transition-duration: 0.08s;
     }
 }
@@ -451,4 +488,308 @@ dialog.festive-reward-dialog[open]:where(:not([data-closing]))::backdrop {
     dialog.festive-reward-dialog {
         border: 2px solid CanvasText;
     }
+}
+
+/* ── Interactive Itinerary Proposal Styles (Modern Web Guidance compliant) ── */
+.itinerary-section {
+    scroll-margin-top: 8.5rem;
+}
+
+.itinerary-nav-scroller {
+    display: flex;
+    overflow-x: auto;
+    scroll-snap-type: inline proximity;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+}
+
+.itinerary-nav-scroller::-webkit-scrollbar {
+    display: none;
+}
+
+.itinerary-nav-scroller > * {
+    flex: none;
+    scroll-snap-align: start;
+}
+
+/* Native <details> smooth disclosure without breaking Find-in-page */
+.itinerary-details > summary {
+    list-style: none;
+    cursor: pointer;
+}
+
+.itinerary-details > summary::-webkit-details-marker {
+    display: none;
+}
+
+.itinerary-details::details-content {
+    interpolate-size: allow-keywords;
+    overflow: clip;
+    contain: layout;
+}
+
+.itinerary-details:not([open])::details-content {
+    block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .itinerary-details::details-content {
+        transition: block-size, content-visibility, display;
+        transition-duration: 0.26s;
+        transition-timing-function: cubic-bezier(0.23, 1, 0.32, 1);
+        transition-behavior: allow-discrete;
+    }
+}
+
+/* Native top-layer <dialog> for Booking Lock, Change Request & Photo Lightbox */
+dialog.itinerary-dialog {
+    opacity: 0;
+    padding: 0;
+    border: 0;
+    margin: auto;
+    background: transparent;
+    max-width: min(34rem, calc(100vw - 1.5rem));
+    width: 100%;
+    transition-property: opacity, transform, display, overlay;
+    transition-duration: 0.22s;
+    transition-timing-function: cubic-bezier(0.23, 1, 0.32, 1);
+    transition-behavior: allow-discrete;
+}
+
+dialog.itinerary-lightbox {
+    opacity: 0;
+    padding: 0;
+    border: 0;
+    margin: auto;
+    background: transparent;
+    max-width: min(72rem, calc(100vw - 1.5rem));
+    width: 100%;
+    transition-property: opacity, transform, display, overlay;
+    transition-duration: 0.22s;
+    transition-timing-function: cubic-bezier(0.23, 1, 0.32, 1);
+    transition-behavior: allow-discrete;
+}
+
+dialog.itinerary-dialog:modal,
+dialog.itinerary-lightbox:modal {
+    overscroll-behavior: contain;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    dialog.itinerary-dialog,
+    dialog.itinerary-lightbox {
+        transform: scale(0.96) translateY(8px);
+    }
+}
+
+dialog.itinerary-dialog::backdrop,
+dialog.itinerary-lightbox::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: rgba(15, 23, 42, 0);
+    backdrop-filter: blur(0px);
+    transition-property: background-color, backdrop-filter, display, overlay;
+    transition-duration: 0.22s;
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
+}
+
+dialog.itinerary-dialog[open],
+dialog.itinerary-lightbox[open] {
+    opacity: 1;
+}
+
+@starting-style {
+    dialog.itinerary-dialog[open],
+    dialog.itinerary-lightbox[open] {
+        opacity: 0;
+    }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    dialog.itinerary-dialog[open],
+    dialog.itinerary-lightbox[open] {
+        transform: scale(1) translateY(0);
+    }
+
+    @starting-style {
+        dialog.itinerary-dialog[open],
+        dialog.itinerary-lightbox[open] {
+            transform: scale(0.96) translateY(8px);
+        }
+    }
+}
+
+dialog.itinerary-dialog[open]::backdrop {
+    background-color: rgba(15, 23, 42, 0.68);
+    backdrop-filter: blur(6px);
+}
+
+dialog.itinerary-lightbox[open]::backdrop {
+    background-color: rgba(10, 12, 16, 0.92);
+    backdrop-filter: blur(8px);
+}
+
+@starting-style {
+    dialog.itinerary-dialog[open]::backdrop,
+    dialog.itinerary-lightbox[open]::backdrop {
+        background-color: rgba(15, 23, 42, 0);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    dialog.itinerary-dialog,
+    dialog.itinerary-lightbox,
+    dialog.itinerary-dialog::backdrop,
+    dialog.itinerary-lightbox::backdrop {
+        transition-duration: 0.08s;
+    }
+}
+
+/* Deferred form validation (:user-invalid + fallback) */
+.itinerary-field :is(input, textarea, select):is(:user-invalid, .user-invalid-fallback) {
+    border-color: #dc2626 !important;
+    background-color: #fef2f2 !important;
+}
+
+.itinerary-field :is(input, textarea, select):is(:user-invalid, .user-invalid-fallback) ~ .itinerary-error-msg {
+    display: flex;
+}
+
+.itinerary-field :is(input, textarea, select):user-valid {
+    border-color: #16a34a;
+}
+
+.itinerary-error-msg {
+    display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .itinerary-hover-lift {
+        transition: transform 180ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 180ms ease;
+    }
+    .itinerary-hover-lift:hover {
+        transform: translateY(-2px);
+    }
+}
+
+/* Native indeterminate <progress> spinner for PDF download & async actions */
+@property --arc-start {
+    syntax: "<angle>";
+    inherits: false;
+    initial-value: 0deg;
+}
+@property --arc-end {
+    syntax: "<angle>";
+    inherits: false;
+    initial-value: 0deg;
+}
+@property --progress-dash-animation {
+    syntax: "*";
+    inherits: false;
+    initial-value: , itinerary-pdf-dash 3s ease-in-out infinite;
+}
+
+progress.itinerary-pdf-spinner:indeterminate::-webkit-progress-bar,
+progress.itinerary-pdf-spinner:indeterminate::-webkit-progress-value,
+progress.itinerary-pdf-spinner:indeterminate::-moz-progress-bar,
+progress.itinerary-pdf-spinner:indeterminate::slider-fill {
+    display: none;
+    background: none;
+}
+
+progress.itinerary-pdf-spinner:indeterminate {
+    --_from: calc(90deg + var(--arc-start, 0deg));
+    --_to: calc(90deg + var(--arc-end, 158deg));
+    --size: 14px;
+    --thickness: 2px;
+    --spinner-color: currentColor;
+    --track-color: color-mix(in srgb, currentColor 22%, transparent);
+    --spinner-duration: 1.5s;
+    --_used-spinner-duration: var(--spinner-duration);
+
+    position: relative;
+    display: inline-block;
+    flex-shrink: 0;
+    width: var(--size);
+    height: var(--size);
+    border-radius: 50%;
+    appearance: none;
+    vertical-align: middle;
+    background: conic-gradient(
+        from var(--_from),
+        var(--spinner-color) calc(var(--_to) - var(--_from)),
+        transparent 0
+    ) var(--track-color);
+    animation:
+        itinerary-pdf-spin var(--_used-spinner-duration) linear infinite
+        var(--progress-dash-animation, );
+}
+
+@supports (background-clip: border-area) {
+    progress.itinerary-pdf-spinner:indeterminate {
+        background-clip: border-area;
+        border: var(--thickness) solid transparent;
+        background-origin: border-box;
+    }
+}
+
+@supports not (background-clip: border-area) {
+    progress.itinerary-pdf-spinner:indeterminate {
+        --clip-boundary: calc(100% - var(--thickness));
+        mask-image: radial-gradient(
+            farthest-side,
+            transparent var(--clip-boundary),
+            black var(--clip-boundary)
+        );
+        border: 0;
+    }
+}
+
+@media (forced-colors: active) {
+    progress.itinerary-pdf-spinner:indeterminate {
+        forced-color-adjust: none;
+        --spinner-color: CanvasText;
+        --track-color: Canvas;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    progress.itinerary-pdf-spinner:indeterminate {
+        --_used-spinner-duration: 6s;
+        --progress-dash-animation: ;
+        --arc-end: 158deg;
+    }
+}
+
+@keyframes itinerary-pdf-spin {
+    to {
+        rotate: 1turn;
+    }
+}
+
+@keyframes itinerary-pdf-dash {
+    from {
+        --arc-start: 0deg;
+        --arc-end: 3deg;
+    }
+    50% {
+        --arc-start: 100deg;
+        --arc-end: 358deg;
+    }
+    to {
+        --arc-start: 360deg;
+        --arc-end: 363deg;
+    }
+}
+
+.itinerary-action-btn {
+    transition: box-shadow 150ms ease-out, scale 150ms ease-out, background-color 150ms ease-out, border-color 150ms ease-out;
+}
+.itinerary-action-btn:active:not(:disabled) {
+    scale: 0.97;
+}
+.itinerary-action-btn:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 3px;
 }

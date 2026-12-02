@@ -1,9 +1,29 @@
 import React, { createContext, useContext, useState, ReactNode, useMemo, useCallback, useEffect } from 'react';
-import { MasterHotel, MasterActivity, MasterTransport, CurrencyCode, TaxConfig, DEFAULT_TAX_CONFIG, RoomSharingType, MealPlanCode } from '../../types';
+import {
+    MasterHotel,
+    MasterActivity,
+    MasterTransport,
+    CurrencyCode,
+    TaxConfig,
+    TaxMode,
+    DEFAULT_TAX_CONFIG,
+    RoomSharingType,
+    MealPlanCode,
+} from '../../types';
+import {
+    DEFAULT_CURRENCY_RATES,
+    CURRENCY_SYMBOLS as SHARED_CURRENCY_SYMBOLS,
+    CurrencyRateMap,
+    convertFromINR,
+    formatCurrencyAmount,
+} from '../../utils/currencyUtils';
+import { normalizeTimeTo24h, parseTimeToMinutes } from '../../utils/timeUtils';
+import { useSettings } from '../../context/SettingsContext';
 
 // --- Types ---
 
 export interface FAQItem {
+    id?: string;
     q: string;
     a: string;
 }
@@ -21,14 +41,14 @@ export interface ItineraryItem {
     netCost: number;
     baseMarkupPercent: number;
     extraMarkupFlat: number;
-    sellPrice: number; // Computed: netCost * (1 + baseMarkupPercent/100) + extraMarkupFlat
+    sellPrice: number; // Computed: (netCost * (1 + baseMarkupPercent/100) + extraMarkupFlat) * quantity
     quantity: number;
 
     // Specifics
     time?: string;
     duration?: string;
 
-    // Master Data Link (masterData NOT persisted — re-fetched at runtime)
+    // Master Data Link (masterData NOT persisted — resolved dynamically by masterId)
     masterId?: string;
     masterData?: MasterHotel | MasterActivity | MasterTransport | any;
     roomTypeId?: string;
@@ -44,15 +64,11 @@ export interface ItineraryItem {
 }
 
 export interface DayMeta {
+    theme?: string;
     image?: string;
     notes?: string;
+    location?: string;
 }
-
-// Helper to calculate sell price
-export const calculateSellPrice = (netCost: number, baseMarkupPercent: number, extraMarkupFlat: number, quantity: number = 1): number => {
-    const markedUp = netCost * (1 + baseMarkupPercent / 100) + extraMarkupFlat;
-    return Math.round(markedUp * quantity * 100) / 100;
-};
 
 export interface TripDestination {
     locationId: string;
@@ -66,7 +82,7 @@ export interface TripDetails {
     days: number;
     nights: number;
     destination: string; // Legacy fallback / Primary destination
-    destinations?: TripDestination[]; // New Multi-Destination array
+    destinations?: TripDestination[]; // Multi-Destination array
     coverImage: string;
     gallery: string[];   // Additional package-level photo gallery
     adults: number;
@@ -75,32 +91,53 @@ export interface TripDetails {
     notIncluded: string[];
     // Itinerary V2 fields
     clientName?: string;          // Client this itinerary is built for
-    clientId?: string;            // Linked lead/booking ID
+    clientId?: string;            // Linked lead/customer ID
     itineraryStatus?: string;     // Draft | Sent | Confirmed
     validityDays?: number;        // Quote validity in days (0 = no expiry)
     termsAndConditions?: string;  // Per-itinerary T&C text
-    roomSharing?: RoomSharingType; // Tour package default room sharing (e.g. 'Triple')
+    roomSharing?: RoomSharingType; // Tour package default room sharing
     mealPlanId?: string;          // Tour package default meal plan ID
     mealPlanCode?: MealPlanCode;  // Tour package default meal plan code (e.g. 'MAP', 'CP')
     roomsCount?: number;          // Calculated or custom room count
     extraBedNotes?: string;       // Extra mattress/bed arrangement notes
+    // V3 Sales & Catalog fields
+    pricingMode?: 'group' | 'per_person';
+    discountAmount?: number;      // Flat discount in INR before tax
+    discountNote?: string;
+    overview?: string;
+    description?: string;
+    theme?: string;
+    tag?: string;
+    highlights?: string[];
+    isPublicCatalog?: boolean;    // False = Private client quote (Inactive), True = Active public catalog
+    completedDays?: number[];     // Persisted day completion badges
 }
 
-// Currency exchange rates (base: INR)
-export const CURRENCY_RATES: Record<CurrencyCode, number> = {
-    INR: 1,
-    USD: 0.012,
-    AED: 0.044,
-    EUR: 0.011,
-    GBP: 0.0095
+// Re-export currency constants for backward compatibility
+export const CURRENCY_RATES: Record<CurrencyCode, number> = DEFAULT_CURRENCY_RATES;
+export const CURRENCY_SYMBOLS: Record<CurrencyCode, string> = SHARED_CURRENCY_SYMBOLS;
+
+export const createSafeId = (prefix: string = 'item'): string => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `${prefix}-${crypto.randomUUID()}`;
+    }
+    return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 };
 
-export const CURRENCY_SYMBOLS: Record<CurrencyCode, string> = {
-    INR: '₹',
-    USD: '$',
-    AED: 'د.إ',
-    EUR: '€',
-    GBP: '£'
+export { normalizeTimeTo24h, parseTimeToMinutes };
+
+// Helper to calculate sell price
+export const calculateSellPrice = (netCost: number, baseMarkupPercent: number, extraMarkupFlat: number, quantity: number = 1): number => {
+    const markedUp = netCost * (1 + baseMarkupPercent / 100) + extraMarkupFlat;
+    return Math.round(markedUp * quantity * 100) / 100;
+};
+
+export const resolveTaxMode = (taxConfig?: TaxConfig): TaxMode => {
+    if (!taxConfig) return 'total';
+    if (taxConfig.taxMode === 'total' || taxConfig.taxMode === 'markup' || taxConfig.taxMode === 'none') {
+        return taxConfig.taxMode;
+    }
+    return taxConfig.gstOnTotal ? 'total' : 'none';
 };
 
 interface ItineraryContextType {
@@ -109,16 +146,22 @@ interface ItineraryContextType {
     tripDetails: TripDetails;
     items: ItineraryItem[];
     currency: CurrencyCode;
+    fxRates: CurrencyRateMap;
     taxConfig: TaxConfig;
     packageMarkupPercent: number;
     packageMarkupFlat: number;
     dayMeta: Record<number, DayMeta>;
     faqs: FAQItem[];
     extraBuilderData: Record<string, any>;
+    isDirty: boolean;
 
     // Computed
     subtotal: number;
+    totalNetCost: number;
+    itemMarkupTotal: number;
     packageMarkupAmount: number;
+    discountAmount: number;
+    preTaxTotal: number;
     taxAmount: number;
     grandTotal: number;
 
@@ -136,12 +179,16 @@ interface ItineraryContextType {
     removeItem: (id: string) => void;
     replaceAllItems: (items: Omit<ItineraryItem, 'sellPrice'>[]) => void;
     reorderItems: (destDay: number, sourceId: string, destIndex: number) => void;
+    sortDayByTime: (day: number) => void;
     duplicateDay: (sourceDay: number, targetDay: number) => void;
     setCurrency: (currency: CurrencyCode) => void;
+    setCustomFxRate: (currency: CurrencyCode, rateFromInr: number) => void;
     updateTaxConfig: (config: Partial<TaxConfig>) => void;
     setPackageMarkup: (percent: number, flat: number) => void;
+    applyCategoryMarkup: (type: ServiceType | 'all', percent: number) => void;
     loadPackage: (pkg: any, masterLocations?: any[]) => void;
     clearDraft: () => void;
+    markSaved: () => void;
     setFaqs: React.Dispatch<React.SetStateAction<FAQItem[]>>;
 
     // Helpers
@@ -165,18 +212,17 @@ export const useItinerary = () => {
     return context;
 };
 
-// --- Provider ---
+// --- URL & Draft Scoping Helpers ---
 
-// Helper to read ?edit=<id> from browser URL (supports BrowserRouter & HashRouter)
-const getUrlEditId = (): string | null => {
+const getUrlQueryParam = (key: string): string | null => {
     try {
         const searchParams = new URLSearchParams(window.location.search);
-        const fromSearch = searchParams.get('edit');
+        const fromSearch = searchParams.get(key);
         if (fromSearch) return fromSearch;
         const hash = window.location.hash || '';
         const qIdx = hash.indexOf('?');
         if (qIdx !== -1) {
-            return new URLSearchParams(hash.slice(qIdx + 1)).get('edit');
+            return new URLSearchParams(hash.slice(qIdx + 1)).get(key);
         }
     } catch {
         // Ignore URL parsing errors
@@ -184,14 +230,57 @@ const getUrlEditId = (): string | null => {
     return null;
 };
 
+const getDraftStorageKey = (): string => {
+    const editId = getUrlQueryParam('edit');
+    if (editId) return `itinerary_draft_pkg_${editId}`;
+    const leadId = getUrlQueryParam('leadId');
+    if (leadId) return `itinerary_draft_lead_${leadId}`;
+    return 'itinerary_draft_new';
+};
+
+const createDefaultTripDetails = (): TripDetails => ({
+    title: '',
+    startDate: new Date().toISOString().split('T')[0],
+    days: 4,
+    nights: 3,
+    destination: '',
+    coverImage: 'https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1?q=80&w=2070&auto=format&fit=crop',
+    gallery: [],
+    adults: 2,
+    children: 0,
+    included: ['Premium accommodation', 'Daily breakfast & dinner', 'Private transfers', 'Entry tickets', 'Expert guide'],
+    notIncluded: ['Airfare (International)', 'Personal expenses', 'Camera fees', 'Optional activities', 'Insurance'],
+    clientName: '',
+    clientId: '',
+    itineraryStatus: 'Draft',
+    validityDays: 7,
+    termsAndConditions: '',
+    roomSharing: 'Double',
+    mealPlanCode: 'CP',
+    roomsCount: 1,
+    extraBedNotes: '',
+    pricingMode: 'group',
+    discountAmount: 0,
+    discountNote: '',
+    overview: '',
+    description: '',
+    theme: 'Custom',
+    tag: '',
+    highlights: [],
+    isPublicCatalog: false,
+    completedDays: [],
+});
+
 export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+    const { settings } = useSettings();
+
     const savedDraft = useMemo(() => {
         try {
-            const draft = localStorage.getItem('itinerary_draft');
-            if (!draft) return null;
-            const parsed = JSON.parse(draft);
-            const urlEditId = getUrlEditId();
-            // Never hydrate a stale draft belonging to a different package when ?edit=<id> is in the URL
+            const scopedKey = getDraftStorageKey();
+            const urlEditId = getUrlQueryParam('edit');
+            const raw = localStorage.getItem(scopedKey) || (!urlEditId ? localStorage.getItem('itinerary_draft') : null);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
             if (urlEditId && String(parsed?.editPackageId || '') !== String(urlEditId)) {
                 return null;
             }
@@ -204,73 +293,107 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
     const [step, setStep] = useState(savedDraft?.step || 1);
     const [items, setItems] = useState<ItineraryItem[]>(savedDraft?.items || []);
     const [dayMeta, setDayMeta] = useState<Record<number, DayMeta>>(savedDraft?.dayMeta || {});
-    const [currency, setCurrency] = useState<CurrencyCode>(savedDraft?.currency || 'INR');
+    const [currency, setCurrencyState] = useState<CurrencyCode>(savedDraft?.currency || 'INR');
+    const [customFxRates, setCustomFxRates] = useState<CurrencyRateMap>(savedDraft?.customFxRates || {});
     const [taxConfig, setTaxConfig] = useState<TaxConfig>(savedDraft?.taxConfig || DEFAULT_TAX_CONFIG);
     const [packageMarkupPercent, setPackageMarkupPercent] = useState<number>(Number(savedDraft?.packageMarkupPercent) || 0);
     const [packageMarkupFlat, setPackageMarkupFlat] = useState<number>(Number(savedDraft?.packageMarkupFlat) || 0);
     const [editPackageId, setEditPackageId] = useState<string | undefined>(savedDraft?.editPackageId || undefined);
-    const [faqs, setFaqs] = useState<FAQItem[]>(savedDraft?.faqs || []);
+    const [faqs, setFaqsState] = useState<FAQItem[]>(() =>
+        (savedDraft?.faqs || []).map((f: FAQItem, idx: number) => ({
+            ...f,
+            id: f.id || `faq-${idx}-${Date.now()}`,
+        }))
+    );
     const [extraBuilderData, setExtraBuilderData] = useState<Record<string, any>>(savedDraft?.extraBuilderData || {});
+    const [tripDetails, setTripDetails] = useState<TripDetails>(savedDraft?.tripDetails || createDefaultTripDetails());
+    const [isDirty, setIsDirty] = useState<boolean>(Boolean(savedDraft?.isDirty));
 
-    const [tripDetails, setTripDetails] = useState<TripDetails>(savedDraft?.tripDetails || {
-        title: '',
-        startDate: new Date().toISOString().split('T')[0],
-        days: 4,
-        nights: 3,
-        destination: '',
-        coverImage: 'https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1?q=80&w=2070&auto=format&fit=crop',
-        gallery: [],
-        adults: 2,
-        children: 0,
-        included: ['Premium accommodation', 'Daily breakfast & dinner', 'Private transfers', 'Entry tickets', 'Expert guide'],
-        notIncluded: ['Airfare (International)', 'Personal expenses', 'Camera fees', 'Optional activities', 'Insurance'],
-        clientName: '',
-        clientId: '',
-        itineraryStatus: 'Draft',
-        validityDays: 7,
-        termsAndConditions: '',
-        roomSharing: 'Double',
-        mealPlanCode: 'CP',
-        roomsCount: 1,
-        extraBedNotes: '',
-    });
+    // Merge global FX rates from SettingsContext with per-itinerary overrides
+    const fxRates = useMemo<CurrencyRateMap>(() => ({
+        ...DEFAULT_CURRENCY_RATES,
+        ...(settings?.finance?.fxRates || {}),
+        ...(customFxRates || {}),
+    }), [settings?.finance?.fxRates, customFxRates]);
 
-    // Auto-save to localStorage (skip writing mismatched draft while ?edit=<id> is loading)
+    // Auto-save to scoped localStorage (skip mismatched draft while ?edit=<id> is still hydrating)
     useEffect(() => {
-        const urlEditId = getUrlEditId();
+        const urlEditId = getUrlQueryParam('edit');
         if (urlEditId && String(editPackageId || '') !== String(urlEditId)) {
             return;
         }
+        const storageKey = editPackageId
+            ? `itinerary_draft_pkg_${editPackageId}`
+            : getDraftStorageKey();
         const draft = {
-            step, items, dayMeta, currency, taxConfig, packageMarkupPercent, packageMarkupFlat, editPackageId, tripDetails, faqs, extraBuilderData
+            step,
+            items,
+            dayMeta,
+            currency,
+            customFxRates,
+            taxConfig,
+            packageMarkupPercent,
+            packageMarkupFlat,
+            editPackageId,
+            tripDetails,
+            faqs,
+            extraBuilderData,
+            isDirty,
         };
-        localStorage.setItem('itinerary_draft', JSON.stringify(draft));
-    }, [step, items, dayMeta, currency, taxConfig, packageMarkupPercent, packageMarkupFlat, editPackageId, tripDetails, faqs, extraBuilderData]);
+        try {
+            localStorage.setItem(storageKey, JSON.stringify(draft));
+        } catch {
+            // Ignore localStorage quota or private-browsing errors safely
+        }
+    }, [step, items, dayMeta, currency, customFxRates, taxConfig, packageMarkupPercent, packageMarkupFlat, editPackageId, tripDetails, faqs, extraBuilderData, isDirty]);
 
-    // Currency helpers (strict number coercion to banish NaN)
+    // Currency helpers
     const convertCurrency = useCallback((amountInINR: number | string): number => {
-        const num = Number(amountInINR);
-        const safeAmount = isNaN(num) ? 0 : num;
-        const rate = CURRENCY_RATES[currency] || 1;
-        return Math.round(safeAmount * rate);
-    }, [currency]);
+        return convertFromINR(amountInINR, currency, fxRates);
+    }, [currency, fxRates]);
 
     const formatCurrency = useCallback((amount: number | string): string => {
-        const num = Number(amount);
-        const safeAmount = isNaN(num) ? 0 : num;
-        const converted = Math.round(convertCurrency(safeAmount));
-        const symbol = CURRENCY_SYMBOLS[currency] || '₹';
-        return `${symbol}${converted.toLocaleString('en-IN')}`;
-    }, [currency, convertCurrency]);
+        return formatCurrencyAmount(amount, currency, fxRates);
+    }, [currency, fxRates]);
+
+    const setCurrency = useCallback((nextCurrency: CurrencyCode) => {
+        setCurrencyState(nextCurrency);
+        setIsDirty(true);
+    }, []);
+
+    const setCustomFxRate = useCallback((curr: CurrencyCode, rateFromInr: number) => {
+        if (curr === 'INR' || !Number.isFinite(rateFromInr) || rateFromInr <= 0) return;
+        setCustomFxRates(prev => ({ ...prev, [curr]: rateFromInr }));
+        setIsDirty(true);
+    }, []);
+
+    const setFaqs: React.Dispatch<React.SetStateAction<FAQItem[]>> = useCallback((updater) => {
+        setFaqsState(prev => {
+            const next = typeof updater === 'function' ? updater(prev) : updater;
+            return next.map(f => ({ ...f, id: f.id || createSafeId('faq') }));
+        });
+        setIsDirty(true);
+    }, []);
 
     // Calculate totals
-    const subtotal = useMemo(() => {
-        return items
-            .filter(i => i.type !== 'note' && i.type !== 'other')
-            .reduce((sum, item) => sum + (Number(item.sellPrice) || 0), 0);
-    }, [items]);
+    const billableItems = useMemo(
+        () => items.filter(i => i.type !== 'note' && i.type !== 'other'),
+        [items]
+    );
 
-    // Package-level markup: applied on top of item subtotal, before tax
+    const totalNetCost = useMemo(() => {
+        return billableItems.reduce((sum, item) => sum + ((Number(item.netCost) || 0) * (Number(item.quantity) || 1)), 0);
+    }, [billableItems]);
+
+    const subtotal = useMemo(() => {
+        return billableItems.reduce((sum, item) => sum + (Number(item.sellPrice) || 0), 0);
+    }, [billableItems]);
+
+    const itemMarkupTotal = useMemo(() => {
+        return Math.max(0, subtotal - totalNetCost);
+    }, [subtotal, totalNetCost]);
+
+    // Package-level markup: applied on top of item subtotal, before discount & tax
     const packageMarkupAmount = useMemo(() => {
         const safeSubtotal = Number(subtotal) || 0;
         const safePercent = Number(packageMarkupPercent) || 0;
@@ -278,24 +401,29 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         return Math.round(safeSubtotal * (safePercent / 100)) + safeFlat;
     }, [subtotal, packageMarkupPercent, packageMarkupFlat]);
 
+    const discountAmount = useMemo(() => {
+        return Math.max(0, Number(tripDetails.discountAmount) || 0);
+    }, [tripDetails.discountAmount]);
+
     const preTaxTotal = useMemo(() => {
-        return (Number(subtotal) || 0) + (Number(packageMarkupAmount) || 0);
-    }, [subtotal, packageMarkupAmount]);
+        return Math.max(0, (Number(subtotal) || 0) + (Number(packageMarkupAmount) || 0) - discountAmount);
+    }, [subtotal, packageMarkupAmount, discountAmount]);
 
     const taxAmount = useMemo(() => {
-        const { cgstPercent, sgstPercent, igstPercent, tcsPercent, gstOnTotal } = taxConfig || {};
+        const mode = resolveTaxMode(taxConfig);
+        if (mode === 'none') return 0;
 
-        // When the "Apply GST" checkbox is off, no tax applies at all
-        if (!gstOnTotal) return 0;
+        const { cgstPercent, sgstPercent, igstPercent, tcsPercent } = taxConfig || {};
+        const totalMargin = Math.max(0, itemMarkupTotal + (Number(packageMarkupAmount) || 0) - discountAmount);
+        const taxableBase = mode === 'markup' ? totalMargin : preTaxTotal;
 
-        const taxableBase = Number(preTaxTotal) || 0; // GST on the full pre-tax total
         const cgst = taxableBase * ((Number(cgstPercent) || 0) / 100);
         const sgst = taxableBase * ((Number(sgstPercent) || 0) / 100);
         const igst = taxableBase * ((Number(igstPercent) || 0) / 100);
-        const tcs  = taxableBase * ((Number(tcsPercent)  || 0) / 100);
+        const tcs = taxableBase * ((Number(tcsPercent) || 0) / 100);
 
         return Math.round((cgst + sgst + igst + tcs) * 100) / 100;
-    }, [preTaxTotal, taxConfig]);
+    }, [preTaxTotal, itemMarkupTotal, packageMarkupAmount, discountAmount, taxConfig]);
 
     const grandTotal = useMemo(() => {
         const safePreTax = Number(preTaxTotal) || 0;
@@ -306,19 +434,36 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
     const setPackageMarkup = useCallback((percent: number | string, flat: number | string) => {
         setPackageMarkupPercent(Number(percent) || 0);
         setPackageMarkupFlat(Number(flat) || 0);
+        setIsDirty(true);
+    }, []);
+
+    const applyCategoryMarkup = useCallback((type: ServiceType | 'all', percent: number) => {
+        const safePct = Number(percent) || 0;
+        setItems(prev => prev.map(item => {
+            if (item.type === 'note' || item.type === 'other') return item;
+            if (type !== 'all' && item.type !== type) return item;
+            const netCost = Number(item.netCost) || 0;
+            const quantity = Number(item.quantity) || 1;
+            const extraMarkupFlat = Number(item.extraMarkupFlat) || 0;
+            return {
+                ...item,
+                baseMarkupPercent: safePct,
+                sellPrice: calculateSellPrice(netCost, safePct, extraMarkupFlat, quantity),
+            };
+        }));
+        setIsDirty(true);
     }, []);
 
     const updateTripDetails = useCallback((details: Partial<TripDetails>) => {
         setTripDetails(prev => {
             const next = { ...prev, ...details };
-            // Auto-derive nights from days and vice versa (Fix 1.3)
             if (details.days !== undefined && details.nights === undefined) next.nights = Math.max(0, next.days - 1);
             if (details.nights !== undefined && details.days === undefined) next.days = next.nights + 1;
             return next;
         });
+        setIsDirty(true);
     }, []);
 
-    // Safely add 1 day (+1 night) while keeping existing destination legs and scheduled items intact
     const addDay = useCallback(() => {
         setTripDetails(prev => {
             const currentDays = Math.max(1, Number(prev.days) || 1);
@@ -338,7 +483,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 nextDests = [{
                     locationId: prev.destination || '',
                     nights: nextNights,
-                    order: 0
+                    order: 0,
                 }];
             }
 
@@ -349,9 +494,9 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 days: nextDays,
             };
         });
+        setIsDirty(true);
     }, []);
 
-    // Safely remove a specific day: drops items/meta for that day, shifts later days down by 1, and syncs destination leg nights
     const removeDay = useCallback((dayToRemove: number) => {
         setTripDetails(prev => {
             const currentDays = Math.max(1, Number(prev.days) || 1);
@@ -365,7 +510,6 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             let nextDestination = prev.destination;
 
             if (currentDests.length > 0) {
-                // Locate which destination leg owns dayToRemove
                 let cursorDay = 1;
                 let targetLegIdx = -1;
                 for (let i = 0; i < currentDests.length; i++) {
@@ -378,7 +522,6 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                     cursorDay += legSpan;
                 }
                 if (targetLegIdx === -1) {
-                    // Departure day (after all night spans): reduce the last leg with nights > 0
                     for (let i = currentDests.length - 1; i >= 0; i--) {
                         if ((Number(currentDests[i].nights) || 0) > 0) {
                             targetLegIdx = i;
@@ -396,7 +539,6 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                         idx === targetLegIdx ? { ...d, nights: targetNights - 1 } : d
                     );
                 } else if (currentDests.length > 1) {
-                    // Remove exhausted 1N / 0N leg in a multi-leg itinerary and re-index order
                     nextDests = currentDests
                         .filter((_, idx) => idx !== targetLegIdx)
                         .map((d, idx) => ({ ...d, order: idx }));
@@ -404,7 +546,6 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                         nextDestination = nextDests[0].locationId;
                     }
                 } else {
-                    // Single remaining leg going from 1N -> 0N (1-Day Excursion)
                     nextDests = [{ ...targetLeg, nights: 0 }];
                 }
 
@@ -412,6 +553,9 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             }
 
             const nextDays = nextNights === 0 ? 1 : nextNights + 1;
+            const shiftedCompleted = (prev.completedDays || [])
+                .filter(d => d !== dayToRemove)
+                .map(d => (d > dayToRemove ? d - 1 : d));
 
             return {
                 ...prev,
@@ -419,6 +563,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 destinations: nextDests,
                 nights: nextNights,
                 days: nextDays,
+                completedDays: shiftedCompleted,
             };
         });
 
@@ -437,26 +582,28 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             });
             return next;
         });
+        setIsDirty(true);
     }, []);
 
     const addItem = useCallback((item: Omit<ItineraryItem, 'sellPrice'>) => {
         const netCost = Number(item.netCost) || 0;
-        const quantity = Number(item.quantity) || 1;
+        const quantity = Math.max(1, Number(item.quantity) || 1);
         const baseMarkupPercent = Number(item.baseMarkupPercent) || 0;
         const extraMarkupFlat = Number(item.extraMarkupFlat) || 0;
-        
+
         const sellPrice = calculateSellPrice(netCost, baseMarkupPercent, extraMarkupFlat, quantity);
-        // Strip masterData from stored item to prevent JSON bloat (Fix 3.3)
         const { masterData, ...safeItem } = item as any;
         safeItem.netCost = netCost;
         safeItem.quantity = quantity;
         safeItem.baseMarkupPercent = baseMarkupPercent;
         safeItem.extraMarkupFlat = extraMarkupFlat;
+        if (safeItem.time) safeItem.time = normalizeTimeTo24h(safeItem.time);
 
         setItems(prev => {
             const dayItemCount = prev.filter(i => i.day === item.day).length;
             return [...prev, { ...safeItem, sellPrice, order: item.order ?? dayItemCount }];
         });
+        setIsDirty(true);
     }, []);
 
     const updateItem = useCallback((id: string, updates: Partial<Omit<ItineraryItem, 'sellPrice'>>) => {
@@ -464,77 +611,139 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             if (item.id !== id) return item;
             const updated = { ...item, ...updates };
             updated.netCost = Number(updated.netCost) || 0;
-            updated.quantity = Number(updated.quantity) || 1;
+            updated.quantity = Math.max(1, Number(updated.quantity) || 1);
             updated.baseMarkupPercent = Number(updated.baseMarkupPercent) || 0;
             updated.extraMarkupFlat = Number(updated.extraMarkupFlat) || 0;
+            if (updates.time !== undefined) {
+                updated.time = normalizeTimeTo24h(updates.time);
+            }
             updated.sellPrice = calculateSellPrice(updated.netCost, updated.baseMarkupPercent, updated.extraMarkupFlat, updated.quantity);
             return updated;
         }));
+        setIsDirty(true);
     }, []);
 
     const removeItem = useCallback((id: string) => {
         setItems(prev => prev.filter(item => item.id !== id));
+        setIsDirty(true);
     }, []);
 
     const replaceAllItems = useCallback((newItems: Omit<ItineraryItem, 'sellPrice'>[]) => {
-        setItems(newItems.map(item => {
-            // Strip masterData to keep builderData JSON lean (Fix 3.3)
+        setItems(newItems.map((item, idx) => {
             const { masterData, ...safeItem } = item as any;
+            const netCost = Number(item.netCost) || 0;
+            const quantity = Math.max(1, Number(item.quantity) || 1);
+            const baseMarkupPercent = Number(item.baseMarkupPercent) || 0;
+            const extraMarkupFlat = Number(item.extraMarkupFlat) || 0;
             return {
                 ...safeItem,
-                sellPrice: calculateSellPrice(item.netCost, item.baseMarkupPercent, item.extraMarkupFlat, item.quantity)
+                netCost,
+                quantity,
+                baseMarkupPercent,
+                extraMarkupFlat,
+                time: safeItem.time ? normalizeTimeTo24h(safeItem.time) : safeItem.time,
+                order: safeItem.order ?? idx,
+                sellPrice: calculateSellPrice(netCost, baseMarkupPercent, extraMarkupFlat, quantity),
             };
         }));
+        setIsDirty(true);
     }, []);
 
-    // Duplicate all items from sourceDay into targetDay with new IDs
+    // Duplicate items AND day metadata (theme, image, logistics notes) into targetDay
     const duplicateDay = useCallback((sourceDay: number, targetDay: number) => {
         setItems(prev => {
-            const sourceDayItems = prev.filter(i => i.day === sourceDay).sort((a, b) => (a.order || 0) - (b.order || 0));
+            const sourceDayItems = prev
+                .filter(i => i.day === sourceDay)
+                .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
             if (sourceDayItems.length === 0) return prev;
             const existingCount = prev.filter(i => i.day === targetDay).length;
             const duplicates: ItineraryItem[] = sourceDayItems.map((item, idx) => ({
                 ...item,
-                id: `dup-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+                id: createSafeId('dup'),
                 day: targetDay,
                 order: existingCount + idx,
             }));
             return [...prev, ...duplicates];
         });
+        setDayMeta(prev => {
+            const src = prev[sourceDay];
+            if (!src) return prev;
+            return {
+                ...prev,
+                [targetDay]: { ...src },
+            };
+        });
+        setIsDirty(true);
     }, []);
 
+    // Pure immutable reorder across or within days
     const reorderItems = useCallback((destDay: number, sourceId: string, destIndex: number) => {
         setItems(prev => {
-            const newItems = [...prev];
-            const sourceIndex = newItems.findIndex(i => i.id === sourceId);
-            if (sourceIndex === -1) return prev;
+            const sourceItem = prev.find(i => i.id === sourceId);
+            if (!sourceItem) return prev;
 
-            const [movedItem] = newItems.splice(sourceIndex, 1);
-            const sourceDay = movedItem.day; // Fix 1.2: save BEFORE reassigning
-            movedItem.day = destDay;
+            const sourceDay = sourceItem.day;
+            const movedClone: ItineraryItem = { ...sourceItem, day: destDay };
+            const remaining = prev.filter(i => i.id !== sourceId);
 
-            const destDayItems = newItems.filter(i => i.day === destDay).sort((a, b) => (a.order || 0) - (b.order || 0));
-            destDayItems.splice(destIndex, 0, movedItem);
-            destDayItems.forEach((item, idx) => { item.order = idx; });
+            const destDayItems = remaining
+                .filter(i => i.day === destDay)
+                .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+            const clampedIndex = Math.max(0, Math.min(destIndex, destDayItems.length));
+            destDayItems.splice(clampedIndex, 0, movedClone);
+            const destOrderMap = new Map<string, number>();
+            destDayItems.forEach((item, idx) => destOrderMap.set(item.id, idx));
 
-            // Re-normalize source day only if it was different (Fix 1.2: was always false before)
+            const sourceOrderMap = new Map<string, number>();
             if (sourceDay !== destDay) {
-                const sourceDayItems = newItems.filter(i => i.day === sourceDay).sort((a, b) => (a.order || 0) - (b.order || 0));
-                sourceDayItems.forEach((item, idx) => { item.order = idx; });
+                remaining
+                    .filter(i => i.day === sourceDay)
+                    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+                    .forEach((item, idx) => sourceOrderMap.set(item.id, idx));
             }
 
-            return newItems;
+            return [
+                ...remaining.map(item => {
+                    if (item.day === destDay && destOrderMap.has(item.id)) {
+                        return { ...item, order: destOrderMap.get(item.id) };
+                    }
+                    if (sourceDay !== destDay && item.day === sourceDay && sourceOrderMap.has(item.id)) {
+                        return { ...item, order: sourceOrderMap.get(item.id) };
+                    }
+                    return item;
+                }),
+                { ...movedClone, order: destOrderMap.get(movedClone.id) },
+            ];
         });
+        setIsDirty(true);
+    }, []);
+
+    const sortDayByTime = useCallback((day: number) => {
+        setItems(prev => {
+            const dayItems = prev
+                .filter(i => i.day === day)
+                .sort((a, b) => {
+                    const diff = parseTimeToMinutes(a.time) - parseTimeToMinutes(b.time);
+                    return diff !== 0 ? diff : ((a.order ?? 0) - (b.order ?? 0));
+                });
+            const orderMap = new Map<string, number>();
+            dayItems.forEach((item, idx) => orderMap.set(item.id, idx));
+            return prev.map(p => (p.day === day && orderMap.has(p.id) ? { ...p, order: orderMap.get(p.id) } : p));
+        });
+        setIsDirty(true);
     }, []);
 
     const getItemsForDay = useCallback((day: number) => {
-        return items.filter(i => i.day === day).sort((a, b) => (a.order || 0) - (b.order || 0));
+        return items
+            .filter(i => i.day === day)
+            .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     }, [items]);
 
     const getDayMeta = useCallback((day: number) => dayMeta[day] || {}, [dayMeta]);
 
     const updateDayMeta = useCallback((day: number, meta: DayMeta) => {
         setDayMeta(prev => ({ ...prev, [day]: { ...prev[day], ...meta } }));
+        setIsDirty(true);
     }, []);
 
     const moveItem = useCallback((id: string, direction: 'up' | 'down') => {
@@ -542,56 +751,42 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             const targetItem = prev.find(i => i.id === id);
             if (!targetItem) return prev;
 
-            // Get all items for this day, sorted by current order
-            const dayItems = prev.filter(i => i.day === targetItem.day)
-                .sort((a, b) => (a.order || 0) - (b.order || 0));
+            const dayItems = prev
+                .filter(i => i.day === targetItem.day)
+                .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
             const index = dayItems.findIndex(i => i.id === id);
             if (index === -1) return prev;
 
-            // Calculate new orders if strictly needed, but let's just swap orders
-            const newItems = [...prev];
+            const swapTarget = direction === 'up' ? index - 1 : index + 1;
+            if (swapTarget < 0 || swapTarget >= dayItems.length) return prev;
 
-            if (direction === 'up' && index > 0) {
-                const itemA = dayItems[index];
-                const itemB = dayItems[index - 1];
+            const reorderedDayItems = [...dayItems];
+            [reorderedDayItems[index], reorderedDayItems[swapTarget]] = [reorderedDayItems[swapTarget], reorderedDayItems[index]];
 
-                // Swap their order values
-                // If orders are undefined or same, we need to re-index everything first
-                const orderA = itemA.order ?? index;
-                const orderB = itemB.order ?? (index - 1);
+            const orderMap = new Map<string, number>();
+            reorderedDayItems.forEach((item, idx) => orderMap.set(item.id, idx));
 
-                // If they are equal (collisions), rely on index
-                const newOrderA = orderB;
-                const newOrderB = orderA;
-
-                // But simpler: just re-assign order based on swapped index
-                // Let's re-normalize all orders for the day to be safe 0, 1, 2...
-                const reorderedDayItems = [...dayItems];
-                [reorderedDayItems[index], reorderedDayItems[index - 1]] = [reorderedDayItems[index - 1], reorderedDayItems[index]];
-
-                return prev.map(p => {
-                    const foundIndex = reorderedDayItems.findIndex(r => r.id === p.id);
-                    if (foundIndex !== -1) return { ...p, order: foundIndex };
-                    return p;
-                });
-            } else if (direction === 'down' && index < dayItems.length - 1) {
-                const reorderedDayItems = [...dayItems];
-                [reorderedDayItems[index], reorderedDayItems[index + 1]] = [reorderedDayItems[index + 1], reorderedDayItems[index]];
-
-                return prev.map(p => {
-                    const foundIndex = reorderedDayItems.findIndex(r => r.id === p.id);
-                    if (foundIndex !== -1) return { ...p, order: foundIndex };
-                    return p;
-                });
-            }
-
-            return prev;
+            return prev.map(p => (orderMap.has(p.id) ? { ...p, order: orderMap.get(p.id) } : p));
         });
+        setIsDirty(true);
     }, []);
 
     const updateTaxConfig = useCallback((config: Partial<TaxConfig>) => {
-        setTaxConfig(prev => ({ ...prev, ...config }));
+        setTaxConfig(prev => {
+            const next = { ...prev, ...config };
+            if (config.taxMode !== undefined) {
+                next.gstOnTotal = config.taxMode === 'total';
+            } else if (config.gstOnTotal !== undefined) {
+                next.taxMode = config.gstOnTotal ? 'total' : 'none';
+            }
+            return next;
+        });
+        setIsDirty(true);
+    }, []);
+
+    const markSaved = useCallback(() => {
+        setIsDirty(false);
     }, []);
 
     const loadPackage = useCallback((pkg: any, masterLocations?: any[]) => {
@@ -621,7 +816,6 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 }))
                 : [];
 
-            // Defensive recovery: ensure destination legs are populated if missing/empty
             if (normalizedDestinations.length === 0 && (resolvedPrimaryDest || safeNights > 0)) {
                 normalizedDestinations = [{
                     locationId: resolvedPrimaryDest,
@@ -630,8 +824,9 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 }];
             }
 
-            // Fix 1.4: ensure gallery is always an array
+            const resolvedCover = (td.coverImage || pkg.image || '').trim();
             setTripDetails({
+                ...createDefaultTripDetails(),
                 ...td,
                 title: td.title || pkg.title || '',
                 startDate: td.startDate || new Date().toISOString().split('T')[0],
@@ -640,31 +835,49 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 destination: resolvedPrimaryDest || normalizedDestinations[0]?.locationId || '',
                 destinations: normalizedDestinations,
                 termsAndConditions: td.termsAndConditions || pkg.terms_and_conditions || '',
-                gallery: td.gallery ?? [],
+                gallery: (td.gallery ?? []).filter((u: string) => u && u.trim() !== resolvedCover),
+                pricingMode: td.pricingMode || pkg.pricingMode || 'group',
+                overview: td.overview ?? pkg.overview ?? '',
+                description: td.description ?? pkg.description ?? '',
+                theme: td.theme ?? pkg.theme ?? 'Custom',
+                tag: td.tag ?? pkg.tag ?? '',
+                highlights: Array.isArray(td.highlights) ? td.highlights : (pkg.highlights?.map((h: any) => h.label).filter(Boolean) || []),
+                isPublicCatalog: td.isPublicCatalog ?? (pkg.status === 'Active'),
+                completedDays: Array.isArray(td.completedDays) ? td.completedDays : [],
             });
-            // Fix 1.1: recalculate sellPrice — master prices may have changed since last save
-            setItems((pkg.builderData.items || []).map((item: any) => ({
+            setItems((pkg.builderData.items || []).map((item: any, idx: number) => ({
                 ...item,
+                time: item.time ? normalizeTimeTo24h(item.time) : item.time,
+                order: item.order ?? idx,
                 sellPrice: calculateSellPrice(
                     Number(item.netCost) || 0,
                     Number(item.baseMarkupPercent) || 0,
                     Number(item.extraMarkupFlat) || 0,
-                    Number(item.quantity) || 1
-                )
+                    Math.max(1, Number(item.quantity) || 1)
+                ),
             })));
             setDayMeta(pkg.builderData.dayMeta || {});
-            setCurrency(pkg.builderData.currency || 'INR');
-            setTaxConfig(pkg.builderData.taxConfig || DEFAULT_TAX_CONFIG);
+            setCurrencyState(pkg.builderData.currency || 'INR');
+            setCustomFxRates(pkg.builderData.customFxRates || {});
+            const loadedTax = pkg.builderData.taxConfig || DEFAULT_TAX_CONFIG;
+            setTaxConfig({
+                ...DEFAULT_TAX_CONFIG,
+                ...loadedTax,
+                taxMode: resolveTaxMode(loadedTax),
+            });
             setPackageMarkupPercent(Number(pkg.builderData.packageMarkupPercent) || 0);
             setPackageMarkupFlat(Number(pkg.builderData.packageMarkupFlat) || 0);
-            setFaqs(pkg.builderData.faqs || []);
+            setFaqsState((pkg.builderData.faqs || []).map((f: FAQItem, idx: number) => ({
+                ...f,
+                id: f.id || `faq-${idx}-${Date.now()}`,
+            })));
 
-            // Preserve any extra builderData keys (e.g. ageLimits, cancellationPolicy, paymentPolicy)
             const {
                 tripDetails: _td,
                 items: _it,
                 dayMeta: _dm,
                 currency: _cur,
+                customFxRates: _fx,
                 taxConfig: _tc,
                 packageMarkupPercent: _pmp,
                 packageMarkupFlat: _pmf,
@@ -673,7 +886,6 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             } = pkg.builderData;
             setExtraBuilderData(restBuilderData || {});
         } else {
-            // Legacy / fallback migration — best effort (also recovers previously-cloned packages missing builderData)
             const resolvedDestId = resolveLocId(pkg.location);
             const guestsMatch = pkg.groupSize?.match(/(\d+)/);
             const guests = guestsMatch ? parseInt(guestsMatch[1]) : 2;
@@ -688,6 +900,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 : [];
 
             setTripDetails({
+                ...createDefaultTripDetails(),
                 title: pkg.title || '',
                 startDate: new Date().toISOString().split('T')[0],
                 days: safeDays,
@@ -704,9 +917,16 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 roomSharing: 'Double',
                 mealPlanCode: 'CP',
                 roomsCount: Math.max(1, Math.ceil(guests / 2)),
+                pricingMode: pkg.pricingMode || 'group',
+                overview: pkg.overview || '',
+                description: pkg.description || '',
+                theme: pkg.theme || 'Custom',
+                tag: pkg.tag || '',
+                highlights: pkg.highlights?.map((h: any) => h.label).filter(Boolean) || [],
+                isPublicCatalog: pkg.status === 'Active',
             });
 
-            const restoredDayMeta: Record<number, any> = {};
+            const restoredDayMeta: Record<number, DayMeta> = {};
             const newItems: ItineraryItem[] = [];
             (pkg.itinerary || []).forEach((dayObj: any, idx: number) => {
                 const dayNum = Number(dayObj.day) || (idx + 1);
@@ -719,11 +939,12 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                         const netCost = Number(safeItem.netCost) || 0;
                         const baseMarkupPercent = Number(safeItem.baseMarkupPercent) || 0;
                         const extraMarkupFlat = Number(safeItem.extraMarkupFlat) || 0;
-                        const quantity = Number(safeItem.quantity) || 1;
+                        const quantity = Math.max(1, Number(safeItem.quantity) || 1);
                         newItems.push({
                             ...safeItem,
-                            id: safeItem.id || `mig-${Date.now()}-${dayNum}-${itemIdx}-${Math.random().toString(36).slice(2, 5)}`,
+                            id: safeItem.id || createSafeId('mig'),
                             day: dayNum,
+                            time: safeItem.time ? normalizeTimeTo24h(safeItem.time) : safeItem.time,
                             netCost,
                             baseMarkupPercent,
                             extraMarkupFlat,
@@ -734,7 +955,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                     });
                 } else {
                     newItems.push({
-                        id: `mig-${Date.now()}-${dayNum}-${Math.random().toString(36).slice(2, 5)}`,
+                        id: createSafeId('mig'),
                         type: 'activity',
                         day: dayNum,
                         title: dayObj.title || `Day ${dayNum}`,
@@ -744,7 +965,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                         extraMarkupFlat: 0,
                         sellPrice: 0,
                         quantity: guests,
-                        order: 0
+                        order: 0,
                     });
                 }
             });
@@ -755,46 +976,42 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
 
             setItems(newItems);
             setDayMeta(restoredDayMeta);
-            setCurrency('INR');
+            setCurrencyState('INR');
+            setCustomFxRates({});
             setTaxConfig(DEFAULT_TAX_CONFIG);
             setPackageMarkupFlat(restoredSubtotal > 0 ? Math.max(0, (Number(pkg.price) || 0) - restoredSubtotal) : (Number(pkg.price) || 0));
             setPackageMarkupPercent(0);
-            setFaqs([]);
+            setFaqsState([]);
             setExtraBuilderData({});
         }
+        setIsDirty(false);
     }, []);
 
     const clearDraft = useCallback(() => {
-        localStorage.removeItem('itinerary_draft');
+        try {
+            localStorage.removeItem('itinerary_draft');
+            localStorage.removeItem('itinerary_draft_new');
+            localStorage.removeItem(getDraftStorageKey());
+            if (editPackageId) {
+                localStorage.removeItem(`itinerary_draft_pkg_${editPackageId}`);
+            }
+        } catch {
+            // ignore storage errors
+        }
         setStep(1);
         setItems([]);
         setDayMeta({});
+        setCurrencyState('INR');
+        setCustomFxRates({});
+        setTaxConfig(DEFAULT_TAX_CONFIG);
+        setPackageMarkupPercent(0);
+        setPackageMarkupFlat(0);
         setEditPackageId(undefined);
-        setFaqs([]);
+        setFaqsState([]);
         setExtraBuilderData({});
-        setTripDetails({
-            title: '',
-            startDate: new Date().toISOString().split('T')[0],
-            days: 4,
-            nights: 3,
-            destination: '',
-            coverImage: 'https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1?q=80&w=2070&auto=format&fit=crop',
-            gallery: [],
-            adults: 2,
-            children: 0,
-            included: ['Premium accommodation', 'Daily breakfast & dinner', 'Private transfers', 'Entry tickets', 'Expert guide'],
-            notIncluded: ['Airfare (International)', 'Personal expenses', 'Camera fees', 'Optional activities', 'Insurance'],
-            clientName: '',
-            clientId: '',
-            itineraryStatus: 'Draft',
-            validityDays: 7,
-            termsAndConditions: '',
-            roomSharing: 'Double',
-            mealPlanCode: 'CP',
-            roomsCount: 1,
-            extraBedNotes: '',
-        });
-    }, []);
+        setTripDetails(createDefaultTripDetails());
+        setIsDirty(false);
+    }, [editPackageId]);
 
     const value = useMemo(() => ({
         step,
@@ -803,14 +1020,20 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         tripDetails,
         items,
         currency,
+        fxRates,
         taxConfig,
         packageMarkupPercent,
         packageMarkupFlat,
         subtotal,
+        totalNetCost,
+        itemMarkupTotal,
         packageMarkupAmount,
+        discountAmount,
+        preTaxTotal,
         taxAmount,
         grandTotal,
         editPackageId,
+        isDirty,
         updateTripDetails,
         addDay,
         removeDay,
@@ -819,26 +1042,34 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         removeItem,
         replaceAllItems,
         reorderItems,
+        sortDayByTime,
         duplicateDay,
         getItemsForDay,
         getDayMeta,
         updateDayMeta,
         moveItem,
         setCurrency,
+        setCustomFxRate,
         updateTaxConfig,
         setPackageMarkup,
+        applyCategoryMarkup,
         loadPackage,
         clearDraft,
+        markSaved,
         formatCurrency,
         convertCurrency,
         dayMeta,
         faqs,
         setFaqs,
-        extraBuilderData
-    }), [step, tripDetails, items, currency, taxConfig, packageMarkupPercent, packageMarkupFlat,
-        subtotal, packageMarkupAmount, taxAmount, grandTotal, editPackageId,
-        updateTripDetails, addDay, removeDay, addItem, updateItem, removeItem, replaceAllItems, reorderItems, duplicateDay,
-        getItemsForDay, updateTaxConfig, setPackageMarkup, loadPackage, clearDraft, formatCurrency, convertCurrency, dayMeta, setEditPackageId, faqs, extraBuilderData]);
+        extraBuilderData,
+    }), [
+        step, tripDetails, items, currency, fxRates, taxConfig, packageMarkupPercent, packageMarkupFlat,
+        subtotal, totalNetCost, itemMarkupTotal, packageMarkupAmount, discountAmount, preTaxTotal, taxAmount, grandTotal,
+        editPackageId, isDirty, updateTripDetails, addDay, removeDay, addItem, updateItem, removeItem, replaceAllItems,
+        reorderItems, sortDayByTime, duplicateDay, getItemsForDay, getDayMeta, updateDayMeta, moveItem, setCurrency,
+        setCustomFxRate, updateTaxConfig, setPackageMarkup, applyCategoryMarkup, loadPackage, clearDraft, markSaved,
+        formatCurrency, convertCurrency, dayMeta, faqs, setFaqs, extraBuilderData,
+    ]);
 
     return (
         <ItineraryContext.Provider value={value}>

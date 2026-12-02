@@ -5,6 +5,8 @@ import { formatPrice } from '../../utils/packageUtils';
 export interface CircuitDestination {
   id: string;
   name: string;
+  shortLabel: string;
+  labelOffset?: { dx: number; dy: number };
   tagline: string;
   category: 'spiritual' | 'himalayas' | 'coastal' | 'royal' | 'weekend';
   categoryLabel: string;
@@ -29,10 +31,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'kashmir',
     name: 'Kashmir & Valley of Bliss',
+    shortLabel: 'Kashmir',
+    labelOffset: { dx: 12, dy: -6 },
     tagline: 'Srinagar • Gulmarg • Pahalgam • Sonmarg',
     category: 'himalayas',
     categoryLabel: 'Himalayan Escape',
-    departureHubs: ['All', 'Delhi', 'Mumbai'],
+    departureHubs: ['Delhi', 'Mumbai'],
     x: 131,
     y: 87,
     duration: '5 Days / 4 Nights',
@@ -50,10 +54,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'himachal',
     name: 'Himachal Highland Trail',
+    shortLabel: 'Himachal',
+    labelOffset: { dx: 12, dy: 4 },
     tagline: 'Shimla • Manali • Solang Valley • Atal Tunnel',
     category: 'himalayas',
     categoryLabel: 'Himalayan Escape',
-    departureHubs: ['All', 'Delhi'],
+    departureHubs: ['Delhi'],
     x: 166,
     y: 132,
     duration: '6 Days / 5 Nights',
@@ -71,10 +77,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'varanasi-ayodhya',
     name: 'Divine Spiritual Circuit',
+    shortLabel: 'Varanasi',
+    labelOffset: { dx: 12, dy: 4 },
     tagline: 'Varanasi • Prayagraj • Ayodhya • Chitrakoot',
     category: 'spiritual',
     categoryLabel: 'Spiritual Trail',
-    departureHubs: ['All', 'Mumbai', 'Pune', 'Delhi'],
+    departureHubs: ['Mumbai', 'Pune', 'Delhi'],
     x: 253,
     y: 254,
     duration: '4 Days / 3 Nights',
@@ -93,10 +101,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'rajasthan',
     name: 'Royal Rajputana Heritage',
+    shortLabel: 'Rajasthan',
+    labelOffset: { dx: 12, dy: 4 },
     tagline: 'Jaipur • Jodhpur • Udaipur • Pushkar',
     category: 'royal',
     categoryLabel: 'Royal Heritage',
-    departureHubs: ['All', 'Delhi', 'Mumbai'],
+    departureHubs: ['Delhi', 'Mumbai'],
     x: 122,
     y: 232,
     duration: '6 Days / 5 Nights',
@@ -115,10 +125,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'maharashtra-jyotirlinga',
     name: 'Maharashtra Sacred Jyotirlinga & Shirdi',
+    shortLabel: 'Shirdi',
+    labelOffset: { dx: 12, dy: -6 },
     tagline: 'Trimbakeshwar • Bhimashankar • Grishneshwar • Shirdi',
     category: 'spiritual',
     categoryLabel: 'Spiritual Trail',
-    departureHubs: ['All', 'Mumbai', 'Pune'],
+    departureHubs: ['Mumbai', 'Pune'],
     x: 126,
     y: 353,
     duration: '5 Days / 4 Nights',
@@ -137,10 +149,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'mahabaleshwar',
     name: 'Mahabaleshwar & Panchgani Retreat',
+    shortLabel: 'Mahabaleshwar',
+    labelOffset: { dx: 12, dy: 8 },
     tagline: 'Strawberry Farms • Arthur Seat • Venna Lake',
     category: 'weekend',
     categoryLabel: 'Weekend Getaway',
-    departureHubs: ['All', 'Mumbai', 'Pune'],
+    departureHubs: ['Mumbai', 'Pune'],
     x: 114,
     y: 386,
     duration: '3 Days / 2 Nights',
@@ -159,10 +173,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'goa',
     name: 'Goa Coastal Serenity & Catamaran',
+    shortLabel: 'Goa',
+    labelOffset: { dx: 12, dy: 4 },
     tagline: 'North Goa Sunset • South Goa Heritage • Mandovi Cruise',
     category: 'coastal',
     categoryLabel: 'Beach & Coastal',
-    departureHubs: ['All', 'Mumbai', 'Pune'],
+    departureHubs: ['Mumbai', 'Pune'],
     x: 119,
     y: 431,
     duration: '4 Days / 3 Nights',
@@ -180,10 +196,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'kerala',
     name: 'Kerala Backwaters & Tea Gardens',
+    shortLabel: 'Kerala',
+    labelOffset: { dx: 12, dy: 4 },
     tagline: 'Munnar • Thekkady • Alleppey Houseboat',
     category: 'coastal',
     categoryLabel: 'Beach & Backwaters',
-    departureHubs: ['All', 'Mumbai', 'Delhi'],
+    departureHubs: ['Mumbai', 'Delhi'],
     x: 154,
     y: 524,
     duration: '6 Days / 5 Nights',
@@ -202,10 +220,12 @@ const DESTINATIONS: CircuitDestination[] = [
   {
     id: 'sikkim',
     name: 'Himalayan Bliss – Sikkim & Darjeeling',
+    shortLabel: 'Sikkim',
+    labelOffset: { dx: 12, dy: 4 },
     tagline: 'Gangtok • Tsomgo Lake • Darjeeling Toy Train',
     category: 'himalayas',
     categoryLabel: 'Himalayan Escape',
-    departureHubs: ['All', 'Delhi', 'Mumbai'],
+    departureHubs: ['Delhi', 'Mumbai'],
     x: 338,
     y: 217,
     duration: '5 Days / 4 Nights',
@@ -225,7 +245,10 @@ const DESTINATIONS: CircuitDestination[] = [
 
 export const InteractiveIndiaExplorer: React.FC<{
   onOpenConcierge?: () => void;
-}> = ({ onOpenConcierge }) => {
+  onRequestQuote?: (destination: string, packageId?: string) => void;
+  wishlistedIds?: string[];
+  onToggleWishlist?: (packageId: string) => void;
+}> = ({ onOpenConcierge, onRequestQuote, wishlistedIds = [], onToggleWishlist }) => {
   const [selectedMood, setSelectedMood] = useState<string>('all');
   const [selectedDeparture, setSelectedDeparture] = useState<string>('All');
   const [activeDestinationId, setActiveDestinationId] = useState<string>('varanasi-ayodhya');
@@ -235,14 +258,15 @@ export const InteractiveIndiaExplorer: React.FC<{
   const filteredDestinations = useMemo(() => {
     return DESTINATIONS.filter(d => {
       const matchesMood = selectedMood === 'all' || d.category === selectedMood;
-      const matchesDept = selectedDeparture === 'All' || d.departureHubs.includes(selectedDeparture) || d.departureHubs.includes('All');
+      const matchesDept = selectedDeparture === 'All' || d.departureHubs.includes(selectedDeparture);
       return matchesMood && matchesDept;
     });
   }, [selectedMood, selectedDeparture]);
 
-  // Current active spotlight destination
+  // Current active spotlight destination (keep synced with active filters)
   const activeDest = useMemo(() => {
-    return DESTINATIONS.find(d => d.id === activeDestinationId) || filteredDestinations[0] || DESTINATIONS[0];
+    const inFiltered = filteredDestinations.find(d => d.id === activeDestinationId);
+    return inFiltered || filteredDestinations[0] || DESTINATIONS.find(d => d.id === activeDestinationId) || DESTINATIONS[0];
   }, [activeDestinationId, filteredDestinations]);
 
   // Generate WhatsApp inquiry link with pre-filled message
@@ -382,8 +406,17 @@ export const InteractiveIndiaExplorer: React.FC<{
                 return (
                   <g
                     key={dest.id}
-                    className="cursor-pointer transition-transform duration-300"
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Select ${dest.name}`}
+                    className="cursor-pointer transition-transform duration-300 outline-none"
                     onClick={() => setActiveDestinationId(dest.id)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setActiveDestinationId(dest.id);
+                      }
+                    }}
                     onMouseEnter={() => setHoveredPin(dest.id)}
                     onMouseLeave={() => setHoveredPin(null)}
                     opacity={isFiltered ? 1 : 0.25}
@@ -420,15 +453,15 @@ export const InteractiveIndiaExplorer: React.FC<{
                     />
 
                     {/* Floating City Pill Label on Map */}
-                    <g transform={`translate(${dest.x + 12}, ${dest.y + 4})`}>
+                    <g transform={`translate(${dest.x + (dest.labelOffset?.dx ?? 12)}, ${dest.y + (dest.labelOffset?.dy ?? 4)})`}>
                       <rect
                         rx="4"
                         ry="4"
                         x="-2"
                         y="-10"
-                        width={dest.name.split(' ')[0].length * 7 + 14}
+                        width={dest.shortLabel.length * 6.2 + 14}
                         height="16"
-                        fill={isSelected ? '#1E293B' : 'rgba(255,255,255,0.92)'}
+                        fill={isSelected ? '#1E293B' : 'rgba(255,255,255,0.94)'}
                         stroke={isSelected ? '#C9732A' : '#E2D9CC'}
                         strokeWidth="1"
                         className="drop-shadow-xs"
@@ -441,7 +474,7 @@ export const InteractiveIndiaExplorer: React.FC<{
                         fill={isSelected ? '#FFFFFF' : '#334155'}
                         fontFamily="system-ui, -apple-system, sans-serif"
                       >
-                        {dest.name.split(' ')[0]}
+                        {dest.shortLabel}
                       </text>
                     </g>
                   </g>
@@ -475,13 +508,32 @@ export const InteractiveIndiaExplorer: React.FC<{
               <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/40 to-transparent" />
 
               {/* Badges on image */}
-              <div className="absolute top-4 left-4 right-4 flex items-center justify-between">
+              <div className="absolute top-4 left-4 right-4 flex items-center justify-between gap-2">
                 <span className="bg-[#C9732A] text-white text-[10px] font-black uppercase tracking-wider px-3 py-1 rounded-full shadow-sm">
                   {activeDest.categoryLabel}
                 </span>
-                <span className="bg-white/95 backdrop-blur-md text-slate-800 text-[10px] font-bold px-3 py-1 rounded-full shadow-sm">
-                  {activeDest.duration}
-                </span>
+                <div className="flex items-center gap-2">
+                  {activeDest.packageId && onToggleWishlist && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleWishlist(activeDest.packageId!)}
+                      aria-label={wishlistedIds.includes(activeDest.packageId) ? 'Remove from Wishlist' : 'Save to Wishlist'}
+                      className="size-8 rounded-full bg-white/95 backdrop-blur-md flex items-center justify-center shadow-sm text-red-500 hover:scale-105 transition-transform"
+                      title={wishlistedIds.includes(activeDest.packageId) ? 'Saved in Wishlist' : 'Save to Wishlist'}
+                    >
+                      <span
+                        className="material-symbols-outlined text-[18px]"
+                        style={{ fontVariationSettings: wishlistedIds.includes(activeDest.packageId) ? "'FILL' 1" : "'FILL' 0" }}
+                        aria-hidden="true"
+                      >
+                        favorite
+                      </span>
+                    </button>
+                  )}
+                  <span className="bg-white/95 backdrop-blur-md text-slate-800 text-[10px] font-bold px-3 py-1 rounded-full shadow-sm">
+                    {activeDest.duration}
+                  </span>
+                </div>
               </div>
 
               {/* Title & Tagline overlay */}
@@ -573,11 +625,13 @@ export const InteractiveIndiaExplorer: React.FC<{
 
                 {/* Custom Itinerary Quote */}
                 <button
-                  onClick={onOpenConcierge}
-                  className="py-3 px-3.5 bg-white hover:bg-slate-50 text-slate-700 border border-[#EDE8DF] rounded-xl text-xs font-bold transition-all flex items-center justify-center"
-                  title="Plan Custom Departure"
+                  type="button"
+                  onClick={() => (onRequestQuote ? onRequestQuote(activeDest.name, activeDest.packageId) : onOpenConcierge?.())}
+                  className="py-3 px-4 bg-white hover:bg-slate-50 text-slate-700 border border-[#EDE8DF] rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5"
+                  title="Request Custom Quote"
                 >
-                  <span className="material-symbols-outlined text-[18px]">tune</span>
+                  <span className="material-symbols-outlined text-[17px]" aria-hidden="true">tune</span>
+                  <span>Customize</span>
                 </button>
               </div>
 

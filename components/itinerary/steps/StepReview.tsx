@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useItinerary } from '../ItineraryContext';
 import { useData } from '../../../context/DataContext';
+import { useAuth } from '../../../context/AuthContext';
+import { useSettings } from '../../../context/SettingsContext';
 import { useNavigate } from 'react-router-dom';
 import { Package } from '../../../types';
 import { Save, ArrowLeft, MapPin, Calendar, Users, Printer, Share2, Check, DollarSign, ArrowRight, Loader2, Hotel, Car, FileText, Receipt, Tag, Clock, Download } from 'lucide-react';
@@ -10,23 +12,35 @@ import { formatTripDuration } from '../../../utils/packageUtils';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 
-import { generateLuxuryItineraryPDF } from '../../../utils/itineraryPdfGenerator';
+import { generateLuxuryItineraryPDF, ItineraryPdfTemplateId } from '../../../utils/itineraryPdfGenerator';
+import { PdfTemplateSelectorModal } from '../modals/PdfTemplateSelectorModal';
 interface Props {
     onBack?: () => void;
-    onSaved?: () => void;
+    onSaved?: (savedPackageId?: string) => void;
 }
 
 export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
     const {
-        tripDetails, items, grandTotal,
+        tripDetails, updateTripDetails, items, grandTotal, taxAmount,
         packageMarkupPercent, packageMarkupFlat, packageMarkupAmount,
-        setPackageMarkup, formatCurrency,
+        setPackageMarkup, formatCurrency, fxRates, markSaved, discountAmount, discountNote,
         editPackageId, setEditPackageId, currency, taxConfig, dayMeta, subtotal, faqs, extraBuilderData
     } = useItinerary();
 
     const { packages, addPackage, updatePackage, masterLocations, masterMealPlans, masterRoomTypes } = useData();
+    const { currentUser } = useAuth();
+    const { settings } = useSettings();
     const navigate = useNavigate();
     const [isSaving, setIsSaving] = useState(false);
+    const [showPdfTemplateModal, setShowPdfTemplateModal] = useState(false);
+    const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+    const [preferredTemplateId, setPreferredTemplateId] = useState<ItineraryPdfTemplateId>(() => {
+        try {
+            const saved = localStorage.getItem('shrawello_pdf_template_pref');
+            if (saved === 'portfolio' || saved === 'magazine' || saved === 'express') return saved;
+        } catch { /* ignore storage errors */ }
+        return 'portfolio';
+    });
 
     const getMealPlanLabel = (codeOrId?: string) => {
         if (!codeOrId) return 'CP (Continental Plan)';
@@ -125,8 +139,14 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
 
         try {
             const dayImages = Object.values(dayMeta || {}).map((m: any) => m.image).filter(Boolean);
-            const gallery = [tripDetails.coverImage, ...(tripDetails.gallery || []), ...dayImages]
-                .filter((url, i, s) => url && s.indexOf(url) === i);
+            const coverUrl = (tripDetails.coverImage || '').trim();
+            // Keep cover/thumbnail image separate from package details gallery photos
+            const cleanTripGallery = (tripDetails.gallery || [])
+                .map((url) => (typeof url === 'string' ? url.trim() : ''))
+                .filter((url, i, s) => url && url !== coverUrl && s.indexOf(url) === i);
+            const gallery = [...cleanTripGallery, ...dayImages]
+                .map((url) => (typeof url === 'string' ? url.trim() : ''))
+                .filter((url, i, s) => url && url !== coverUrl && s.indexOf(url) === i);
 
             const existingPkg = editPackageId
                 ? packages.find(p => String(p.id) === String(editPackageId))
@@ -134,8 +154,26 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
 
             const syncedTripDetails = {
                 ...tripDetails,
+                gallery: cleanTripGallery,
                 destination: primaryLocationId || tripDetails.destination,
             };
+
+            const resolvedDescription =
+                syncedTripDetails.description?.trim() ||
+                (existingPkg?.description && !existingPkg.description.startsWith('Custom itinerary for ')
+                    ? existingPkg.description
+                    : `Custom itinerary for ${syncedTripDetails.clientName || guestCount + ' Guests'}.`);
+
+            const resolvedOverview =
+                syncedTripDetails.overview?.trim() ||
+                (existingPkg?.overview && !existingPkg.overview.startsWith('A ')
+                    ? existingPkg.overview
+                    : `A ${formatTripDuration({ nights: syncedTripDetails.nights, days: syncedTripDetails.days })} journey to ${destinationName}.`);
+
+            const resolvedHighlights =
+                syncedTripDetails.highlights && syncedTripDetails.highlights.length > 0
+                    ? syncedTripDetails.highlights
+                    : items.slice(0, 4).map(i => ({ icon: 'star', label: i.title }));
 
             const packageData: Partial<Package> = {
                 title: syncedTripDetails.title,
@@ -143,20 +181,17 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                 groupSize: String(guestCount),
                 // Keep Master Location ID when available so Quick Edit dropdown stays matched
                 location: primaryLocationId || destinationName,
-                description: existingPkg?.description && !existingPkg.description.startsWith('Custom itinerary for ')
-                    ? existingPkg.description
-                    : `Custom itinerary for ${syncedTripDetails.clientName || guestCount + ' Guests'}.`,
+                description: resolvedDescription,
                 price: finalPrice,
                 image: syncedTripDetails.coverImage,
-                theme: existingPkg?.theme || 'Custom',
-                overview: existingPkg?.overview && !existingPkg.overview.startsWith('A ')
-                    ? existingPkg.overview
-                    : `A ${formatTripDuration({ nights: syncedTripDetails.nights, days: syncedTripDetails.days })} journey to ${destinationName}.`,
-                highlights: items.slice(0, 4).map(i => ({ icon: 'star', label: i.title })),
+                theme: syncedTripDetails.theme || existingPkg?.theme || 'Custom',
+                tag: syncedTripDetails.tag ?? existingPkg?.tag,
+                overview: resolvedOverview,
+                highlights: resolvedHighlights,
                 itinerary: generatePackageItinerary(),
                 gallery,
-                // Preserve Draft/Inactive status on existing/cloned packages instead of forcing Active
-                status: editPackageId ? (existingPkg?.status || 'Active') : 'Active',
+                // Keep private client quotes Inactive (hidden from public /packages, shareable via /itinerary/:id)
+                status: syncedTripDetails.isPublicCatalog ? 'Active' : 'Inactive',
                 included: syncedTripDetails.included || [],
                 notIncluded: syncedTripDetails.notIncluded || [],
                 // V2 columns — persisted directly to DB
@@ -173,24 +208,32 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                     items,
                     dayMeta,
                     currency,
+                    fxRates,
                     taxConfig,
+                    taxAmount,
                     packageMarkupPercent,
                     packageMarkupFlat,
+                    discountAmount,
+                    discountNote,
                     faqs,
+                    pdfTemplateId: preferredTemplateId,
                 },
             } as any;
 
+            let savedId = editPackageId || undefined;
             if (editPackageId) {
                 await updatePackage(editPackageId, packageData);
             } else {
                 const created = await addPackage(packageData as Package);
                 if (created?.id) {
+                    savedId = created.id;
                     setEditPackageId(created.id);
                 }
             }
 
-            toast.success(editPackageId ? 'Itinerary updated!' : 'Itinerary saved as package!');
-            onSaved?.();
+            markSaved();
+            toast.success(editPackageId ? 'Itinerary updated!' : 'Itinerary saved!');
+            onSaved?.(savedId);
         } catch (err: any) {
             toast.error(`Save failed: ${err?.message || 'Unknown error. Please try again.'}`);
         } finally {
@@ -206,11 +249,14 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
         sessionStorage.setItem('booking_quick_create', JSON.stringify({
             title: tripDetails.title,
             amount: finalPrice,
-            guests: `${(tripDetails.adults || 0) + (tripDetails.children || 0)} Guests`,
+            guests: `${guestCount} Guests`,
+            adults: tripDetails.adults || 0,
+            children: tripDetails.children || 0,
             date: tripDetails.startDate,
             packageId: editPackageId,
             type: 'Tour',
-            clientName: tripDetails.clientName || ''
+            clientName: tripDetails.clientName || '',
+            clientId: tripDetails.clientId || '',
         }));
         navigate('/admin/bookings');
         toast.success('Opening bookings — package details pre-filled.');
@@ -225,7 +271,9 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
         sessionStorage.setItem('invoice_quick_create', JSON.stringify({
             title: tripDetails.title,
             clientName: tripDetails.clientName || '',
+            clientId: tripDetails.clientId || '',
             amount: finalPrice,
+            currency,
             description: `Travel Itinerary: ${tripDetails.title} — ${formatTripDuration({ nights: tripDetails.nights, days: tripDetails.days })} to ${destinationName}`,
             packageId: editPackageId,
             adults: tripDetails.adults,
@@ -236,8 +284,20 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
         toast.success('Opening Invoice Editor — details pre-filled from itinerary.');
     };
 
-    const handleDownloadPDF = async () => {
-        const toastId = toast.loading('Generating executive 5-page luxury proposal PDF... Please wait.');
+    const handleDownloadPDF = async (templateId: ItineraryPdfTemplateId = preferredTemplateId) => {
+        if (isGeneratingPdf) return;
+        setPreferredTemplateId(templateId);
+        try {
+            localStorage.setItem('shrawello_pdf_template_pref', templateId);
+        } catch { /* ignore storage errors */ }
+
+        setIsGeneratingPdf(true);
+        const labelMap: Record<ItineraryPdfTemplateId, string> = {
+            portfolio: 'Executive Portfolio',
+            magazine: 'Wanderlust Magazine',
+            express: 'Express Mobile Brief',
+        };
+        const toastId = toast.loading(`Generating ${labelMap[templateId]} PDF... Please wait.`);
         try {
             await generateLuxuryItineraryPDF({
                 tripDetails,
@@ -254,19 +314,49 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                 masterRoomTypes,
                 getMealPlanShortName,
                 getRoomTypeName,
-                itineraryList: generatePackageItinerary()
+                itineraryList: generatePackageItinerary(),
+                dayMeta,
+                taxConfig,
+                taxAmount,
+                faqs,
+                validUntilDate: validUntilDate || undefined,
+                currency,
+                fxRates,
+                templateId,
+                specialist: currentUser ? {
+                    name: currentUser.name,
+                    role: currentUser.designationName || currentUser.role,
+                    phone: currentUser.phone,
+                    email: currentUser.email,
+                } : undefined,
+                companyInfo: {
+                    companyName: settings?.company?.companyName,
+                    email: settings?.company?.email,
+                    phone: settings?.company?.phone,
+                    website: settings?.company?.website,
+                    bankName: settings?.finance?.bankName,
+                    bankAccountName: settings?.finance?.bankAccountName,
+                    bankAccountNumber: settings?.finance?.bankAccountNumber,
+                    bankIfsc: settings?.finance?.bankIfsc,
+                    upiId: settings?.finance?.upiId,
+                    upiQrImage: settings?.finance?.upiQrImage,
+                },
             });
             toast.dismiss(toastId);
-            toast.success('Executive 5-Page Luxury Proposal PDF Generated & Downloaded!');
+            toast.success(`${labelMap[templateId]} PDF Downloaded!`);
+            setShowPdfTemplateModal(false);
         } catch (err: any) {
             console.error('PDF Error:', err);
             toast.dismiss();
             toast.error('PDF generation failed: ' + (err?.message || 'Unknown error'));
+        } finally {
+            setIsGeneratingPdf(false);
         }
     };
 
     const handleShareWhatsApp = () => {
-        const text = `Here is the itinerary for *${tripDetails.title}* \n📅 Start Date: ${tripDetails.startDate}\n\nPlease check the attached PDF for full details.`;
+        const shareLink = editPackageId ? `\n🔗 View Full Proposal: ${window.location.origin}/itinerary/${editPackageId}` : '';
+        const text = `Here is your itinerary for *${tripDetails.title}*\n📅 Start Date: ${tripDetails.startDate}\n💰 Total Quote: ${formatCurrency(finalPrice)}${shareLink}\n\nPlease check the attached PDF for full details.`;
         window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
     };
 
@@ -284,7 +374,7 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                         </button>
                     )}
                     <div className="ml-auto">
-                        <p className="text-xs font-black text-amber-600 uppercase tracking-widest">Step 4 of 4</p>
+                        <p className="text-xs font-black text-amber-600 uppercase tracking-widest">Step 5 of 5</p>
                     </div>
                 </div>
 
@@ -536,6 +626,23 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                         </div>
                     )}
 
+                    {/* Frequently Asked Questions */}
+                    {faqs && faqs.length > 0 && (
+                        <div className="mt-10 pt-8 border-t border-stone-200">
+                            <h3 className="text-[10px] font-black text-stone-400 uppercase tracking-widest mb-4">
+                                Frequently Asked Questions
+                            </h3>
+                            <div className="space-y-3">
+                                {faqs.map((faq, idx) => (
+                                    <div key={faq.id || idx} className="bg-stone-50 border border-stone-100 rounded-xl p-4">
+                                        <p className="text-xs font-black text-stone-900 mb-1">Q: {faq.question}</p>
+                                        <p className="text-xs text-stone-600 leading-relaxed whitespace-pre-line">{faq.answer}</p>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
                     {/* Terms & Conditions — Fix #14 */}
                     {tripDetails.termsAndConditions && (
                         <div className="mt-10 pt-8 border-t border-stone-200">
@@ -550,8 +657,8 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
 
                     {/* Footer */}
                     <div className="mt-16 pt-8 border-t border-stone-200 flex justify-between items-center text-stone-400 text-[10px] uppercase tracking-widest font-bold">
-                        <span>Generated by SHRAWELLO Travel Hub</span>
-                        <span>Page 1 of 1</span>
+                        <span>Prepared by {settings?.company?.companyName || 'SHRAWELLO Travel Hub'}</span>
+                        <span>{validUntilDate ? `Valid until ${validUntilDate}` : 'Custom Proposal'}</span>
                     </div>
                 </div>
             </div>
@@ -626,10 +733,52 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
 
                     <div className="h-px bg-stone-100" />
 
+                    {/* Discount / Round-off */}
+                    {discountAmount > 0 && (
+                        <div className="bg-rose-50 p-3 rounded-xl border border-rose-200 flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-rose-700 truncate">
+                                {discountNote?.trim() || 'Discount Applied'}
+                            </span>
+                            <span className="text-xs font-black text-rose-700 tabular-nums shrink-0">
+                                - {formatCurrency(discountAmount)}
+                            </span>
+                        </div>
+                    )}
+
                     {/* Grand Total */}
                     <div>
                         <label className="text-[10px] font-black uppercase text-stone-500 tracking-widest">Grand Total (incl. markup + tax)</label>
                         <div className="text-2xl md:text-3xl font-black text-stone-900 mt-1">{formatCurrency(finalPrice)}</div>
+                    </div>
+
+                    {/* Visibility switch: Private Client Quote vs Public Catalog */}
+                    <div className="p-3 bg-stone-50 border border-stone-200 rounded-xl flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                            <p className="text-xs font-black text-stone-800">
+                                {tripDetails.isPublicCatalog ? 'Public Website Package' : 'Private Client Quote'}
+                            </p>
+                            <p className="text-[11px] text-stone-500">
+                                {tripDetails.isPublicCatalog
+                                    ? 'Listed in public /packages catalog'
+                                    : 'Hidden from catalog; shareable via /itinerary link'}
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            role="switch"
+                            aria-checked={Boolean(tripDetails.isPublicCatalog)}
+                            onClick={() => updateTripDetails({ isPublicCatalog: !tripDetails.isPublicCatalog })}
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                                tripDetails.isPublicCatalog ? 'bg-emerald-600' : 'bg-stone-300'
+                            }`}
+                            aria-label="Toggle public website catalog visibility"
+                        >
+                            <span
+                                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                                    tripDetails.isPublicCatalog ? 'translate-x-6' : 'translate-x-1'
+                                }`}
+                            />
+                        </button>
                     </div>
                 </div>
 
@@ -641,7 +790,11 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                         className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-black rounded-xl shadow-lg shadow-emerald-600/20 transition-all flex items-center justify-center gap-2 active:scale-95 text-sm"
                     >
                         {isSaving ? <Loader2 size={18} className="animate-spin" /> : <Save size={18} />}
-                        {isSaving ? 'Saving…' : (editPackageId ? 'Update Package' : 'Save Package')}
+                        {isSaving
+                            ? 'Saving…'
+                            : editPackageId
+                                ? (tripDetails.isPublicCatalog ? 'Update Public Package' : 'Update Private Quote')
+                                : (tripDetails.isPublicCatalog ? 'Save & Publish Package' : 'Save Private Quote')}
                     </button>
                     <button
                         onClick={handleConvertToBooking}
@@ -668,15 +821,16 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                                 <ArrowLeft size={14} /> Edit
                             </button>
                         )}
-                        {/* Download PDF — Fix #1 */}
-                        <button onClick={handleDownloadPDF} className="w-full py-2.5 bg-white border border-stone-200 text-stone-500 font-bold rounded-xl hover:bg-stone-50 transition-all flex items-center justify-center gap-2 text-xs">
+                        {/* Download PDF — Opens 3-Template Style Picker */}
+                        <button type="button" onClick={() => setShowPdfTemplateModal(true)} className="w-full py-2.5 bg-white border border-stone-200 text-stone-700 font-bold rounded-xl hover:bg-stone-50 transition-all flex items-center justify-center gap-2 text-xs">
                             <Download size={14} /> Download PDF
                         </button>
                     </div>
                     <div className="flex gap-2">
                         <button
                             onClick={() => {
-                                const text = `🏝️ *Trip to ${destinationName}*\n📅 ${formatTripDuration({ nights: tripDetails.nights, days: tripDetails.days })} | ${guestCount} Guests\n💰 ₹${finalPrice.toLocaleString()}\n\n*Itinerary:*\n${items.map(item => `Day ${item.day}: ${item.title}`).join('\n')}\n\nBook now with SHRAWELLO Travel Hub! 🚀`;
+                                const shareLink = editPackageId ? `\n\n🔗 View Interactive Proposal: ${window.location.origin}/itinerary/${editPackageId}` : '';
+                                const text = `🏝️ *Trip to ${destinationName}*\n📅 ${formatTripDuration({ nights: tripDetails.nights, days: tripDetails.days })} | ${guestCount} Guests\n💰 ${formatCurrency(finalPrice)}\n\n*Itinerary:*\n${items.map(item => `Day ${item.day}: ${item.title}`).join('\n')}${shareLink}\n\nBook now with SHRAWELLO Travel Hub! 🚀`;
                                 copyToClipboard(text).then(success => {
                                     if (success) {
                                         toast.success('Itinerary copied to clipboard!');
@@ -702,7 +856,7 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                                 toast.error('Please Save the Package first to generate a Web Link');
                                 return;
                             }
-                            const url = `${window.location.origin}${window.location.pathname}#/itinerary/${editPackageId}`;
+                            const url = `${window.location.origin}/itinerary/${editPackageId}`;
                             copyToClipboard(url).then(success => {
                                 if (success) {
                                     toast.success('Web Link copied to clipboard!');
@@ -729,7 +883,8 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                 </div>
                 <div className="flex items-center gap-2">
                     <button
-                        onClick={handleDownloadPDF}
+                        type="button"
+                        onClick={() => setShowPdfTemplateModal(true)}
                         className="px-3.5 py-2 bg-stone-900 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-sm active:scale-95"
                     >
                         <Download size={14} /> PDF
@@ -749,6 +904,14 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                     </button>
                 </div>
             </div>
+
+            <PdfTemplateSelectorModal
+                isOpen={showPdfTemplateModal}
+                initialTemplateId={preferredTemplateId}
+                isGenerating={isGeneratingPdf}
+                onClose={() => setShowPdfTemplateModal(false)}
+                onConfirmDownload={(chosenTemplateId) => handleDownloadPDF(chosenTemplateId)}
+            />
         </div>
     );
 };

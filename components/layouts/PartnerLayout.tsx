@@ -24,9 +24,9 @@ export const PartnerLayout: React.FC = () => {
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
-      navigate('/partner/login', { replace: true });
+      navigate('/partner/login', { replace: true, state: { from: location } });
     }
-  }, [isLoading, isAuthenticated, navigate]);
+  }, [isLoading, isAuthenticated, navigate, location]);
 
   useEffect(() => {
     if (!isSidebarOpen) return;

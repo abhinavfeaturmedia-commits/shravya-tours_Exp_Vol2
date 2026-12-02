@@ -1,15 +1,33 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { usePartnerAuth } from '../../context/PartnerAuthContext';
 
 export const PartnerLogin: React.FC = () => {
-  const { login } = usePartnerAuth();
+  const { login, isAuthenticated, isLoading } = usePartnerAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const fromState = (location.state as any)?.from;
+  const rawFrom = fromState?.pathname ? `${fromState.pathname}${fromState.search || ''}` : '/partner/dashboard';
+  const from = rawFrom && !rawFrom.startsWith('/partner/login') && !rawFrom.startsWith('/partner/register')
+    ? rawFrom
+    : '/partner/dashboard';
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [showPass, setShowPass] = useState(false);
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-slate-950">
+        <div className="size-10 border-4 border-violet-500/30 border-t-violet-400 rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  if (isAuthenticated) {
+    return <Navigate to={from} replace />;
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -17,7 +35,7 @@ export const PartnerLogin: React.FC = () => {
     setLoading(true);
     try {
       await login(email, password);
-      navigate('/partner/dashboard', { replace: true });
+      navigate(from, { replace: true });
     } catch (err: any) {
       setError(err.message || 'Login failed');
     } finally {

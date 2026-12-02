@@ -15,6 +15,8 @@ import { normalisePhone } from '../../utils/phoneUtils';
 import { confirmAction } from '../../components/ui/ConfirmDialog';
 import BrandSelect from '../../components/ui/BrandSelect';
 import BrandDatePicker from '../../components/ui/BrandDatePicker';
+import { CelebrationsCard } from '../../components/admin/CelebrationsCard';
+import { buildFromCustomerLeadState } from '../../utils/customerHistoryUtils';
 
 // ─── Booking Match Helper ─────────────────────────────────────────────────────
 // Matches bookings to a customer using: DB foreign-key (strict) → email → phone.
@@ -336,23 +338,10 @@ export const Customers: React.FC = () => {
     };
 
     // Quick New Inquiry Navigation
-    const handleQuickInquiry = (c: Customer, e: React.MouseEvent) => {
-        e.stopPropagation();
+    const handleQuickInquiry = (c: Customer, e?: React.MouseEvent) => {
+        e?.stopPropagation();
         navigate('/admin/leads', {
-            state: {
-                fromCustomer: {
-                    id: c.id,
-                    name: c.name,
-                    email: c.email,
-                    phone: c.phone,
-                    altPhone: c.altPhone || '',
-                    whatsapp: c.whatsapp || '',
-                    isWhatsappSame: c.isWhatsappSame !== undefined ? c.isWhatsappSame : true,
-                    location: c.location || '',
-                    address: c.address || '',
-                    officeAddress: c.officeAddress || '',
-                }
-            }
+            state: { fromCustomer: buildFromCustomerLeadState(c) }
         });
     };
 
@@ -584,6 +573,13 @@ export const Customers: React.FC = () => {
                         </div>
                     </div>
                 </div>
+
+                {/* ─── Celebrate & Re-Book Reminders ─────────────────── */}
+                <CelebrationsCard
+                    customers={customers}
+                    bookings={bookings}
+                    onQuickInquiry={(cust) => handleQuickInquiry(cust)}
+                />
 
                 {/* ─── Main Content Card ───────────────────────────────── */}
                 <div className="bg-white dark:bg-[#151d29] rounded-[2rem] shadow-sm border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col min-h-[600px]">
@@ -1771,6 +1767,14 @@ const CustomerDetailsDrawer: React.FC<{
                                         <span className="font-semibold text-slate-800 dark:text-slate-200">{customer.dob ? new Date(customer.dob).toLocaleDateString('en-IN') : 'Not set'}</span>
                                     </div>
                                     <div>
+                                        <span className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Anniversary Date</span>
+                                        <span className="font-semibold text-slate-800 dark:text-slate-200">{customer.anniversaryDate ? new Date(customer.anniversaryDate).toLocaleDateString('en-IN') : 'Not set'}</span>
+                                    </div>
+                                    <div>
+                                        <span className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Preferred Vacation Month</span>
+                                        <span className="font-semibold text-slate-800 dark:text-slate-200">{customer.vacationMonth || 'Not set'}</span>
+                                    </div>
+                                    <div>
                                         <span className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Primary Email</span>
                                         <div className="flex items-center gap-2">
                                             <span className="font-semibold text-slate-800 dark:text-slate-200">{customer.email || '—'}</span>
@@ -2202,6 +2206,8 @@ const customerSchema = z.object({
     tags: z.string().optional(),
     prefix: z.string().optional(),
     dob: z.string().optional(),
+    anniversaryDate: z.string().optional(),
+    vacationMonth: z.string().optional(),
     altPhone: z.string().optional(),
     whatsapp: z.string().optional(),
     isWhatsappSame: z.boolean().optional(),
@@ -2232,6 +2238,8 @@ const AddEditCustomerModal: React.FC<{
             tags: '',
             prefix: '',
             dob: '',
+            anniversaryDate: '',
+            vacationMonth: '',
             altPhone: '',
             whatsapp: '',
             isWhatsappSame: false,
@@ -2263,6 +2271,8 @@ const AddEditCustomerModal: React.FC<{
                 tags: Array.isArray(customer.tags) ? customer.tags.join(', ') : (customer.tags || ''),
                 prefix: customer.prefix || '',
                 dob: customer.dob || '',
+                anniversaryDate: customer.anniversaryDate || '',
+                vacationMonth: customer.vacationMonth || '',
                 altPhone: customer.altPhone || '',
                 whatsapp: customer.whatsapp || '',
                 isWhatsappSame: !!customer.isWhatsappSame,
@@ -2341,7 +2351,7 @@ const AddEditCustomerModal: React.FC<{
                         </div>
                     </div>
 
-                    {/* Email and DOB */}
+                    {/* Email, DOB, Anniversary & Vacation Month */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
                         <div>
                             <label className="font-bold uppercase text-slate-500 block mb-1">Email Address</label>
@@ -2351,6 +2361,21 @@ const AddEditCustomerModal: React.FC<{
                         <div>
                             <label className="font-bold uppercase text-slate-500 block mb-1">Date of Birth</label>
                             <BrandDatePicker type="date" {...register('dob')} className="w-full rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-2.5 font-bold outline-none focus:ring-2 focus:ring-primary/50 text-slate-900 dark:text-white" />
+                        </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
+                        <div>
+                            <label className="font-bold uppercase text-slate-500 block mb-1">Anniversary Date</label>
+                            <BrandDatePicker type="date" {...register('anniversaryDate')} className="w-full rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-2.5 font-bold outline-none focus:ring-2 focus:ring-primary/50 text-slate-900 dark:text-white" />
+                        </div>
+                        <div>
+                            <label className="font-bold uppercase text-slate-500 block mb-1">Preferred Vacation Month</label>
+                            <BrandSelect {...register('vacationMonth')} className="w-full rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-2.5 font-bold outline-none focus:ring-2 focus:ring-primary/50 text-slate-900 dark:text-white">
+                                <option value="">Not specified</option>
+                                {['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'].map(m => (
+                                    <option key={m} value={m}>{m}</option>
+                                ))}
+                            </BrandSelect>
                         </div>
                     </div>
 

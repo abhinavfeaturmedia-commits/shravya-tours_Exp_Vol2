@@ -8,6 +8,7 @@
 import { extractTextFromPdf, ExtractedPdfData, fileToBase64, renderPdfPagesToImages } from './pdfExtractor';
 import { robustParseJson } from './gemini';
 import { api } from './api';
+import { normalizeTimeTo24h } from '../../utils/timeUtils';
 
 export interface ParsedItineraryItem {
   type: 'hotel' | 'activity' | 'transport' | 'flight' | 'guide' | 'note' | 'visa';
@@ -135,59 +136,7 @@ export const DMC_AI_MODELS: DmcAiModelOption[] = [
   }
 ];
 
-// Helper to safely parse database settings values whether string, JSON, or boolean
-const safeParseSetting = (val: any): any => {
-  if (val === undefined || val === null) return '';
-  if (typeof val === 'boolean' || typeof val === 'number') return val;
-  if (typeof val !== 'string') return val;
-  const trimmed = val.trim();
-  if (trimmed === 'true') return true;
-  if (trimmed === 'false') return false;
-  if (
-    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
-    (trimmed.startsWith('"') && trimmed.endsWith('"'))
-  ) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return trimmed;
-    }
-  }
-  return trimmed;
-};
-
-// ─── OpenRouter / AI Settings Helper ──────────────────────────────────────────
-
-const getOpenRouterConfig = async () => {
-  try {
-    const res = await api.getSettings();
-    const data = res?.data || [];
-    const config = {
-      enabled: false,
-      apiKey: '',
-      defaultModel: 'openrouter/free'
-    };
-    if (data && Array.isArray(data)) {
-      data.forEach((item: any) => {
-        if (item.key === 'integrations.openrouter.enabled') {
-          config.enabled = Boolean(safeParseSetting(item.value));
-        } else if (item.key === 'integrations.openrouter.apiKey') {
-          config.apiKey = String(safeParseSetting(item.value) || '').trim();
-        } else if (item.key === 'integrations.openrouter.defaultModel') {
-          config.defaultModel = String(safeParseSetting(item.value) || '').trim() || 'openrouter/free';
-        }
-      });
-    }
-    return config;
-  } catch (e) {
-    return {
-      enabled: false,
-      apiKey: '',
-      defaultModel: 'openrouter/free'
-    };
-  }
-};
+// Settings & AI provider keys are resolved server-side inside /api/ai/complete.
 
 // ─── AI Extraction Prompt ─────────────────────────────────────────────────────
 
@@ -344,127 +293,28 @@ async function callAiWithPrompt(
     forcedModel?: string;
   }
 ): Promise<{ text: string; modelUsed: string }> {
-  const config = await getOpenRouterConfig();
-  const hasImages = !!(options?.pdfImages && options.pdfImages.length > 0);
+  const forced = options?.forcedModel && options.forcedModel !== 'auto'
+    ? options.forcedModel.replace(/^["']|["']$/g, '').trim()
+    : '';
+  const firstImage = options?.pdfImages?.[0];
 
-  if (config.enabled && config.apiKey) {
-    const candidateModels: string[] = [];
+  const res = await api.aiComplete({
+    prompt,
+    model: forced,
+    jsonMode: true,
+    maxTokens: 4000,
+    timeoutMs: 45000,
+    ...(firstImage
+      ? { imageBase64: firstImage, mimeType: 'image/jpeg' }
+      : options?.pdfBase64
+        ? { imageBase64: options.pdfBase64, mimeType: 'application/pdf' }
+        : {}),
+  });
 
-    // 1. If user picked a model explicitly
-    if (options?.forcedModel && options.forcedModel !== 'auto') {
-      candidateModels.push(options.forcedModel.replace(/^["']|["']$/g, '').trim());
-    }
-
-    // 2. If images are provided (scanned brochure), prioritize vision model
-    if (hasImages) {
-      candidateModels.push('nvidia/nemotron-3.5-super-vl:free');
-    }
-
-    // 3. User configured default model
-    if (config.defaultModel && (!options?.forcedModel || options.forcedModel === 'auto')) {
-      candidateModels.push(config.defaultModel.replace(/^["']|["']$/g, '').trim());
-    }
-
-    // 4. Default frontier reasoning queue (prioritize fast, healthy free models)
-    candidateModels.push(
-      'openrouter/free',
-      'nvidia/nemotron-3-ultra-550b-a55b:free',
-      'nvidia/nemotron-3.5-super-vl:free',
-      'google/gemma-4-31b-it:free'
-    );
-
-    const uniqueModels = Array.from(new Set(candidateModels.filter(Boolean)));
-
-    for (const model of uniqueModels) {
-      try {
-        console.log(`[DMC PDF Parser] Trying OpenRouter model: ${model}`);
-
-        let messagesContent: any = prompt;
-        if (hasImages) {
-          messagesContent = [
-            { type: 'text', text: prompt },
-            ...options!.pdfImages!.slice(0, 4).map(img => ({
-              type: 'image_url',
-              image_url: { url: img }
-            }))
-          ];
-        }
-
-        const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${config.apiKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': window.location.origin,
-            'X-Title': 'Shrawello Travel Hub'
-          },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: 'user', content: messagesContent }]
-          })
-        });
-
-        if (!res.ok) {
-          const errText = await res.text();
-          console.warn(`[DMC PDF Parser] Model ${model} returned ${res.status}: ${errText}`);
-          continue;
-        }
-
-        const data = await res.json();
-        const content = data?.choices?.[0]?.message?.content;
-        if (content) {
-          return { text: content, modelUsed: `OpenRouter (${model})` };
-        }
-      } catch (err) {
-        console.warn(`[DMC PDF Parser] Model ${model} failed, trying next:`, err);
-      }
-    }
+  if (!res?.text) {
+    throw new Error('AI parsing service unavailable. Please check your OpenRouter or Gemini configuration in Settings.');
   }
-
-  // Direct Gemini fallback if VITE_GEMINI_API_KEY is present
-  const geminiKey = (import.meta as any).env?.VITE_GEMINI_API_KEY;
-  if (geminiKey) {
-    try {
-      console.log('[DMC PDF Parser] Calling direct Google Gemini 1.5 Flash...');
-      const { GoogleGenerativeAI } = await import('@google/generative-ai');
-      const genAI = new GoogleGenerativeAI(geminiKey);
-      const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-
-      let result;
-      if (hasImages && options?.pdfImages) {
-        const parts: any[] = [prompt];
-        options.pdfImages.slice(0, 4).forEach(img => {
-          const base64Data = img.split(',')[1] || img;
-          parts.push({
-            inlineData: {
-              data: base64Data,
-              mimeType: 'image/jpeg'
-            }
-          });
-        });
-        result = await model.generateContent(parts);
-      } else if (options?.pdfBase64) {
-        const base64Data = options.pdfBase64.split(',')[1] || options.pdfBase64;
-        result = await model.generateContent([
-          prompt,
-          {
-            inlineData: {
-              data: base64Data,
-              mimeType: 'application/pdf'
-            }
-          }
-        ]);
-      } else {
-        result = await model.generateContent(prompt);
-      }
-
-      return { text: result.response.text(), modelUsed: 'Google Gemini 1.5 Flash' };
-    } catch (geminiErr) {
-      console.warn('[DMC PDF Parser] Direct Gemini fallback failed:', geminiErr);
-    }
-  }
-
-  throw new Error('AI parsing service unavailable. Please check your OpenRouter API key in Settings.');
+  return { text: res.text, modelUsed: res.model || forced || 'server-ai' };
 }
 
 // ─── Deterministic Heuristic Regex Parser (Offline Fallback) ──────────────────
@@ -1162,11 +1012,20 @@ export async function parseDmcItinerary(
     const parsedJson = robustParseJson(aiResponseText);
 
     if (parsedJson && parsedJson.daysPlan && Array.isArray(parsedJson.daysPlan) && parsedJson.daysPlan.length > 0) {
+      const normalizedDaysPlan: ParsedDayPlan[] = parsedJson.daysPlan.map((dp: any) => ({
+        ...dp,
+        items: Array.isArray(dp?.items)
+          ? dp.items.map((it: any) => ({
+              ...it,
+              time: it?.time ? normalizeTimeTo24h(it.time, it.time) : '',
+            }))
+          : [],
+      }));
       return {
         title: parsedJson.title || fileName.replace(/\.pdf$/i, ''),
         destination: parsedJson.destination || 'Custom Tour',
-        days: Number(parsedJson.days) || parsedJson.daysPlan.length,
-        nights: Number(parsedJson.nights) || Math.max(1, (Number(parsedJson.days) || parsedJson.daysPlan.length) - 1),
+        days: Number(parsedJson.days) || normalizedDaysPlan.length,
+        nights: Number(parsedJson.nights) || Math.max(1, (Number(parsedJson.days) || normalizedDaysPlan.length) - 1),
         roomSharing: parsedJson.roomSharing || 'Double',
         mealPlanCode: parsedJson.mealPlanCode || 'MAP',
         roomsCount: parsedJson.roomsCount || (parsedJson.paxDetails?.adults ? Math.max(1, Math.ceil(parsedJson.paxDetails.adults / (parsedJson.roomSharing === 'Triple' ? 3 : parsedJson.roomSharing === 'Quad' ? 4 : parsedJson.roomSharing === 'Single' ? 1 : 2))) : 1),
@@ -1175,7 +1034,7 @@ export async function parseDmcItinerary(
         notIncluded: Array.isArray(parsedJson.notIncluded) ? parsedJson.notIncluded : [],
         termsAndConditions: parsedJson.termsAndConditions || '',
         faqs: Array.isArray(parsedJson.faqs) ? parsedJson.faqs : undefined,
-        daysPlan: parsedJson.daysPlan,
+        daysPlan: normalizedDaysPlan,
         pricing: parsedJson.pricing,
         paxDetails: parsedJson.paxDetails,
         source: 'ai',
@@ -1191,5 +1050,15 @@ export async function parseDmcItinerary(
 
   // 3. Fallback to deterministic heuristic parser if AI fails or returned invalid structure
   onProgress?.('Applying smart deterministic heuristic extractor...');
-  return parseDmcItineraryFallback(rawText, fileName);
+  const fallbackPkg = parseDmcItineraryFallback(rawText, fileName);
+  return {
+    ...fallbackPkg,
+    daysPlan: (fallbackPkg.daysPlan || []).map(dp => ({
+      ...dp,
+      items: (dp.items || []).map(it => ({
+        ...it,
+        time: it.time ? normalizeTimeTo24h(it.time, it.time) : '',
+      })),
+    })),
+  };
 }
