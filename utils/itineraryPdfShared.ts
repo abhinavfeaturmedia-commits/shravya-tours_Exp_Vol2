@@ -1,5 +1,15 @@
 import { jsPDF } from 'jspdf';
-import { CurrencyCode, MasterLocation, MasterMealPlan, MasterRoomType, TaxConfig } from '../types';
+import {
+    CancellationPolicyTier,
+    CancellationTone,
+    CurrencyCode,
+    ItineraryAddonItem,
+    MasterLocation,
+    MasterMealPlan,
+    MasterRoomType,
+    PaymentScheduleStep,
+    TaxConfig,
+} from '../types';
 import { calculateTransitMatrix, TransitMatrixResult } from './transitDistanceEngine';
 import { CurrencyRateMap, formatPdfCurrencyAmount } from './currencyUtils';
 
@@ -116,21 +126,25 @@ export const PORTFOLIO_THEME = {
 };
 
 export const MAGAZINE_THEME = {
-    ocean: [11, 79, 113] as RGB,        // #0B4F71 Shrawello Ocean Blue
-    oceanDark: [8, 47, 73] as RGB,      // #082F49 Deep Marine
-    oceanTint: [239, 247, 251] as RGB,  // #EFF7FB Coastal Mist
-    sunset: [232, 106, 40] as RGB,      // #E86A28 Shrawello Sunset Coral
-    sunsetDeep: [194, 75, 18] as RGB,   // #C24B12 Readable Orange
-    sunsetTint: [255, 244, 237] as RGB, // #FFF4ED Soft Apricot
-    ink: [15, 33, 46] as RGB,
+    ocean: [11, 79, 113] as RGB,         // #0B4F71 Shrawello Ocean Blue
+    oceanDark: [8, 47, 73] as RGB,       // #082F49 Deep Marine
+    oceanTint: [248, 246, 241] as RGB,   // #F8F6F1 Warm Editorial Linen
+    coolMist: [239, 247, 251] as RGB,    // #EFF7FB Soft Sea Tint
+    sunset: [222, 102, 42] as RGB,       // #DE662A Refined Terracotta Sunset
+    sunsetDeep: [176, 68, 18] as RGB,    // #B04412 High-contrast Terracotta
+    sunsetTint: [253, 245, 238] as RGB,  // #FDF5EE Warm Sandstone Tint
+    goldSoft: [232, 196, 128] as RGB,    // #E8C480 Champagne Gold for dark banners
+    ink: [18, 34, 46] as RGB,
     inkMid: [51, 65, 85] as RGB,
     inkMuted: [100, 116, 139] as RGB,
-    border: [214, 230, 239] as RGB,
-    borderSoft: [230, 238, 244] as RGB,
-    forest: [16, 128, 92] as RGB,
-    forestTint: [238, 250, 245] as RGB,
-    forestBorder: [178, 226, 208] as RGB,
-    roseDeep: [180, 42, 68] as RGB,
+    border: [226, 222, 212] as RGB,
+    borderSoft: [238, 235, 228] as RGB,
+    forest: [24, 116, 84] as RGB,
+    forestTint: [242, 250, 246] as RGB,
+    forestBorder: [186, 226, 206] as RGB,
+    roseDeep: [159, 18, 57] as RGB,
+    roseTint: [255, 245, 246] as RGB,
+    roseBorder: [242, 205, 212] as RGB,
     white: [255, 255, 255] as RGB,
 };
 
@@ -259,6 +273,607 @@ export const toTitleCase = (str: string): string => {
         .join(' ');
 };
 
+const BOILERPLATE_TITLE_RE = /^(?:total\s*package|package\s*total|grand\s*total|day[\-\s]*by[\-\s]*day\s*itinerary|detailed\s*itinerary|short\s*itinerary|custom(?:\s+(?:itinerary|package|tour|trip))?|untitled(?:\s+itinerary)?|itinerary|tour\s*package|travel\s*proposal|quotation|quote|costing|summary|n\/?a|-+)$/i;
+const REF_STOPWORDS = new Set(['THE', 'AND', 'FOR', 'WITH', 'TOUR', 'TRIP', 'PACKAGE', 'CUSTOM', 'TOTAL', 'BESPOKE', 'JOURNEY', 'ITINERARY', 'EDITION', 'CIRCUIT', 'ESCAPE', 'DAYS', 'NIGHTS']);
+
+/**
+ * Replaces boilerplate titles (e.g. "TOTAL PACKAGE", "Custom") with a clean destination-led title
+ * and generates a meaningful 4-letter reference seed.
+ */
+export const sanitizeDisplayTitle = (
+    rawTitle: string,
+    routeString: string,
+    totalDays: number,
+    totalNights: number
+): { title: string; refBase: string } => {
+    const cleanedTitle = cleanTitle(rawTitle || '').replace(/^[\s\-–—:|/]+/, '').trim();
+    const cleanedRoute = cleanTitle(routeString || '').replace(/^[\s\-–—:|/]+/, '').trim();
+
+    const looksBoilerplate = !cleanedTitle
+        || cleanedTitle.length < 3
+        || BOILERPLATE_TITLE_RE.test(cleanedTitle)
+        || /^(?:total|package|custom)\b/i.test(cleanedTitle) && cleanedTitle.split(/\s+/).length <= 3;
+
+    let finalTitle = cleanedTitle;
+    if (looksBoilerplate) {
+        const stops = cleanedRoute
+            .split(/\s*(?:->|•|\||,|\s-\s)\s*/g)
+            .map((s) => cleanText(s))
+            .filter((s) => s.length >= 2);
+        const uniqueStops = Array.from(new Set(stops));
+        if (uniqueStops.length >= 2) {
+            finalTitle = `${uniqueStops.slice(0, 3).join(' - ')} Sacred & Heritage Journey`;
+            const isSacredGuess = uniqueStops.some((s) => /varanasi|kashi|prayagraj|ayodhya|chitrakoot|shirdi|nashik|tirupati|haridwar|rishikesh|puri|dwarka|ujjain|mathura|vrindavan|bodhgaya|rameswaram|madurai/i.test(s));
+            if (!isSacredGuess) {
+                finalTitle = `${uniqueStops.slice(0, 3).join(' - ')} Signature Circuit`;
+            }
+        } else if (uniqueStops.length === 1) {
+            const durLabel = totalNights > 0 ? `${totalNights}N/${totalDays}D` : `${totalDays}D`;
+            finalTitle = `${uniqueStops[0]} ${durLabel} Escape`;
+        } else {
+            finalTitle = 'Bespoke Indian Heritage Journey';
+        }
+    }
+
+    const candidateSource = `${cleanedRoute} ${finalTitle}`.toUpperCase();
+    const meaningfulWords = candidateSource
+        .replace(/[^A-Z\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !REF_STOPWORDS.has(w));
+    const refBase = (meaningfulWords[0] || 'TRIP').slice(0, 4).padEnd(4, 'X');
+
+    return { title: finalTitle, refBase };
+};
+
+/**
+ * Clamps room count so imported years (e.g. 2027) or outlier integers never leak into accommodation summaries.
+ */
+export const clampRoomsCount = (
+    rawRooms: unknown,
+    adults: number,
+    totalGuests: number,
+    sharingType?: string
+): number => {
+    const saneAdults = Math.max(1, Number(adults) || Number(totalGuests) || 2);
+    const saneGuests = Math.max(saneAdults, Number(totalGuests) || saneAdults);
+    const maxSaneRooms = Math.max(10, saneGuests * 2);
+    const parsed = Number(rawRooms);
+
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= maxSaneRooms) {
+        return Math.round(parsed);
+    }
+
+    const sharing = String(sharingType || '').toLowerCase();
+    if (sharing.includes('single')) return saneGuests;
+    if (sharing.includes('triple')) return Math.max(1, Math.ceil(saneGuests / 3));
+    if (sharing.includes('quad')) return Math.max(1, Math.ceil(saneGuests / 4));
+    return Math.max(1, Math.ceil(saneGuests / 2));
+};
+
+/**
+ * Normalizes transport vehicle titles and removes duplicated "Dedicated" / "Private" qualifiers.
+ */
+export const formatFleetTitle = (rawFleet: string): string => {
+    const cleaned = cleanText(rawFleet || '').replace(/\s+/g, ' ').trim();
+    const core = cleaned
+        .replace(/^(?:(?:dedicated|private)\b[\s,-]*)+/i, '')
+        .replace(/\b(dedicated|private)\b\s*/gi, '')
+        .replace(/\b([a-z]{3,})\s+\1\b/gi, '$1')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return `Dedicated Private ${core || 'AC Vehicle'}`;
+};
+
+/**
+ * Formats 10-digit or +91 Indian phone numbers cleanly for proposal headers and signature cards.
+ */
+export const formatPhoneDisplay = (rawPhone: string): string => {
+    const cleaned = cleanText(rawPhone || '').trim();
+    const digits = cleaned.replace(/\D/g, '');
+    if (/^[6-9]\d{9}$/.test(digits)) {
+        return `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
+    }
+    if (/^91[6-9]\d{9}$/.test(digits)) {
+        return `+91 ${digits.slice(2, 7)} ${digits.slice(7)}`;
+    }
+    if (/^0[6-9]\d{9}$/.test(digits)) {
+        return `+91 ${digits.slice(1, 6)} ${digits.slice(6)}`;
+    }
+    return cleaned;
+};
+
+/**
+ * Strips leading punctuation, contradictory time-of-day prefixes (e.g. "Morning -" at 16:30),
+ * standalone bare city names, and dummy "Schedule for ..." placeholders from timeline lines.
+ */
+export const sanitizeTimelineCopy = (
+    rawItem: string,
+    timeStr = '',
+    knownCities: string[] = []
+): string => {
+    let text = cleanText(rawItem || '')
+        .replace(/^[\s\-–—•:|/]+/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!text) return '';
+
+    if (/^(?:schedule|itinerary|program)\s+for\b/i.test(text)) {
+        return '';
+    }
+
+    const hourMatch = String(timeStr || '').trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?/i);
+    if (hourMatch) {
+        let hour = parseInt(hourMatch[1], 10);
+        const mer = (hourMatch[3] || '').toUpperCase();
+        if (mer === 'PM' && hour < 12) hour += 12;
+        if (mer === 'AM' && hour === 12) hour = 0;
+
+        if (hour >= 12) {
+            text = text.replace(/^(?:early\s+morning|morning|dawn|sunrise)\b[\s\-–—:,/|]*/i, '').trim();
+        }
+        if (hour >= 17) {
+            text = text.replace(/^(?:afternoon|noon|midday)\b[\s\-–—:,/|]*/i, '').trim();
+        }
+        if (hour < 12) {
+            text = text.replace(/^(?:evening|late\s+evening|night)\b[\s\-–—:,/|]*/i, '').trim();
+        }
+    }
+
+    text = text.replace(/^[\s\-–—•:|/]+/, '').trim();
+    if (!text || text.length < 3) return '';
+
+    const normalizedText = text.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+    if (knownCities.some((c) => c.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim() === normalizedText)) {
+        return '';
+    }
+
+    return text;
+};
+
+export interface RegionalClassification {
+    isInternational: boolean;
+    isKerala: boolean;
+    isPilgrimage: boolean;
+    isMaharashtra: boolean;
+    isKashiCircuit: boolean;
+}
+
+/**
+ * Classifies the itinerary geography and theme so destination copy matches the booked route.
+ */
+export const classifyRegionalCircuit = (
+    fullSearchText: string,
+    destinationNames: string[],
+    titleText: string
+): RegionalClassification => {
+    const search = fullSearchText.toLowerCase();
+    const joinedDests = destinationNames.join(' ').toLowerCase();
+
+    const isInternational = /kazakhstan|almaty|astana|dubai|uae|thailand|bangkok|phuket|bali|indonesia|singapore|malaysia|vietnam|baku|azerbaijan|georgia|tbilisi|turkey|istanbul|europe|paris|switzerland|london|maldives|sri lanka|mauritius/i.test(search);
+    const isKerala = /kerala|munnar|thekkady|kumarakom|alleppey|alappuzha|kovalam|poovar|kanyakumari|trivandrum|thiruvananthapuram|kochi|cochin|ernakulam|wayanad/i.test(search);
+    const isKashiCircuit = !isInternational && /varanasi|kashi|prayagraj|allahabad|ayodhya|chitrakoot|sarnath|vindhyachal|gaya|bodhgaya|haridwar|rishikesh|mathura|vrindavan/i.test(search);
+    const isMaharashtra = !isInternational && (
+        /shirdi|bhimashankar|trimbak|grishneshwar|ellora|ajanta|pune|nashik|aurangabad/i.test(joinedDests + ' ' + search)
+        || (/maharashtra|ashtavinayak/i.test(search) && !isKashiCircuit)
+    );
+    const isPilgrimage = !isInternational && (
+        isKashiCircuit
+        || isMaharashtra
+        || destinationNames.some((d) => /tirupati|rameshwaram|madurai|puri|jagannath|kedarnath|badrinath|char dham|dwarka|somnath|amritsar|golden temple|vaishno devi|ujjain|mahakaleshwar|omkareshwar/i.test(d))
+        || /jyotirlinga|darshan|temple|pilgrimage|sacred|divine|dham|yatra|sangam|aarti/i.test(titleText)
+    );
+
+    return {
+        isInternational,
+        isKerala,
+        isPilgrimage,
+        isMaharashtra,
+        isKashiCircuit,
+    };
+};
+
+export const DEFAULT_PAYMENT_SCHEDULE: PaymentScheduleStep[] = [
+    {
+        id: 'pay-token',
+        title: '1. Advance Booking Token (25%)',
+        description: 'Confirms hotel allocations & dedicated private vehicle immediately.',
+    },
+    {
+        id: 'pay-balance',
+        title: '2. Balance Payment (75%)',
+        description: 'Payable 15 days prior to departure before final voucher dispatch.',
+    },
+];
+
+export const PAYMENT_SCHEDULE_PRESETS: Array<{ id: string; label: string; steps: PaymentScheduleStep[] }> = [
+    {
+        id: 'standard',
+        label: '25% / 75% Standard',
+        steps: DEFAULT_PAYMENT_SCHEDULE,
+    },
+    {
+        id: 'split_50',
+        label: '50% / 50% Equal Split',
+        steps: [
+            {
+                id: 'pay-50a',
+                title: '1. Confirmation Deposit (50%)',
+                description: 'Locks hotel inventory, transport permits & sightseeing slots immediately.',
+            },
+            {
+                id: 'pay-50b',
+                title: '2. Final Balance (50%)',
+                description: 'Due 10 days prior to travel before final voucher & chauffeur release.',
+            },
+        ],
+    },
+    {
+        id: 'three_step',
+        label: '30% / 40% / 30% Installments',
+        steps: [
+            {
+                id: 'pay-30a',
+                title: '1. Booking Token (30%)',
+                description: 'Initiates hotel room blocking and dedicated transport reservation.',
+            },
+            {
+                id: 'pay-40b',
+                title: '2. Mid-Milestone (40%)',
+                description: 'Payable 25 days before check-in upon hotel confirmation vouchers.',
+            },
+            {
+                id: 'pay-30c',
+                title: '3. Final Settlement (30%)',
+                description: 'Payable 7 days prior to departure before chauffeur assignment.',
+            },
+        ],
+    },
+    {
+        id: 'full_advance',
+        label: '100% Instant Confirmation',
+        steps: [
+            {
+                id: 'pay-100a',
+                title: '1. Full Package Settlement (100%)',
+                description: 'Required upon confirmation for peak-season or last-minute travel dates.',
+            },
+            {
+                id: 'pay-100b',
+                title: '2. Instant Voucher Guarantee',
+                description: 'All hotel confirmations and fleet dispatch details issued within 24 hours.',
+            },
+        ],
+    },
+];
+
+export const DEFAULT_CANCELLATION_TIERS: CancellationPolicyTier[] = [
+    { id: 'can-1', windowLabel: '30+ Days Before', feeLabel: '10% Fee', subLabel: 'Standard fee', tone: 'emerald' },
+    { id: 'can-2', windowLabel: '15 - 29 Days', feeLabel: '25% Cancellation', subLabel: 'Of package value', tone: 'ocean' },
+    { id: 'can-3', windowLabel: '7 - 14 Days', feeLabel: '50% Cancellation', subLabel: 'Of package value', tone: 'amber' },
+    { id: 'can-4', windowLabel: 'Under 7 Days', feeLabel: '100% Non-refundable', subLabel: 'Or No-show', tone: 'rose' },
+];
+
+export const CANCELLATION_POLICY_PRESETS: Array<{ id: string; label: string; tiers: CancellationPolicyTier[] }> = [
+    {
+        id: 'standard',
+        label: 'Standard Tiered',
+        tiers: DEFAULT_CANCELLATION_TIERS,
+    },
+    {
+        id: 'flexible',
+        label: 'Flexible (Free 30+ Days)',
+        tiers: [
+            { id: 'can-f1', windowLabel: '30+ Days Before', feeLabel: 'Free Cancellation', subLabel: '100% refundable', tone: 'emerald' },
+            { id: 'can-f2', windowLabel: '15 - 29 Days', feeLabel: '20% Cancellation', subLabel: 'Of package value', tone: 'ocean' },
+            { id: 'can-f3', windowLabel: '7 - 14 Days', feeLabel: '50% Cancellation', subLabel: 'Of package value', tone: 'amber' },
+            { id: 'can-f4', windowLabel: 'Under 7 Days', feeLabel: '100% Non-refundable', subLabel: 'Or No-show', tone: 'rose' },
+        ],
+    },
+    {
+        id: 'strict',
+        label: 'Peak Season Strict',
+        tiers: [
+            { id: 'can-s1', windowLabel: '30+ Days Before', feeLabel: '25% Cancellation', subLabel: 'Admin & hold charge', tone: 'ocean' },
+            { id: 'can-s2', windowLabel: '15 - 29 Days', feeLabel: '50% Cancellation', subLabel: 'Of package value', tone: 'amber' },
+            { id: 'can-s3', windowLabel: 'Under 15 Days', feeLabel: '100% Non-refundable', subLabel: 'Peak hotel commitment', tone: 'rose' },
+        ],
+    },
+];
+
+/**
+ * Formats an optional upgrade/addon item into a clean display rate string (e.g. "Rs. 850 / Person" or "On Request").
+ */
+export const formatAddonRateDisplay = (entry: unknown, currencyPrefix = 'Rs.'): string => {
+    if (!entry || typeof entry === 'string') return 'On Request';
+    const obj = entry as Record<string, unknown>;
+    const customRate = cleanText(String(obj.rateText || ''));
+    if (customRate) return customRate;
+
+    const rawPrice = obj.price ?? obj.rate ?? obj.amount;
+    const numeric = typeof rawPrice === 'number' ? rawPrice : Number(rawPrice);
+    if (Number.isFinite(numeric) && numeric > 0) {
+        const unit = cleanText(String(obj.unit || ''));
+        return `${currencyPrefix} ${numeric.toLocaleString('en-IN')}${unit ? ` / ${unit}` : ''}`;
+    }
+    const textPrice = cleanText(String(rawPrice || ''));
+    return textPrice || 'On Request';
+};
+
+/**
+ * Returns structured destination-aware suggested add-ons so Trip Setup and PDF fallback stay in sync.
+ */
+export const getSuggestedUpgradesForCircuit = (
+    classification: RegionalClassification,
+    fullSearchText = ''
+): ItineraryAddonItem[] => {
+    const { isInternational, isKerala, isPilgrimage, isKashiCircuit } = classification;
+    const search = fullSearchText.toLowerCase();
+
+    if (isKashiCircuit) {
+        return [
+            { id: 'upg-k1', label: 'Kashi Vishwanath Sugam Darshan & Ganga Aarti Boat Reserve', price: 850, unit: 'Person' },
+            { id: 'upg-k2', label: 'Ganga Pujan & Certified Vedic Pandit Assistance at Sangam', price: 1500, unit: 'Family' },
+            { id: 'upg-k3', label: 'Licensed Spiritual Heritage Guide (Varanasi - Prayagraj - Ayodhya)', price: 1800, unit: 'Day' },
+            { id: 'upg-k4', label: 'Vehicle Upgrade to Luxury MPV (Innova Crysta / Force Urbania)', price: 0, rateText: 'On Request' },
+        ];
+    }
+    if (isPilgrimage) {
+        return [
+            { id: 'upg-p1', label: 'Sacred Shrine VIP / Sugam Darshan Fast-Track Pass', price: 500, unit: 'Person' },
+            { id: 'upg-p2', label: 'Special Vedic Pooja & Abhishek Priest Assistance', price: 1500, unit: 'Family' },
+            { id: 'upg-p3', label: 'Authorized Heritage Guide for Temple Precincts', price: 1800, unit: 'Group' },
+            { id: 'upg-p4', label: 'Vehicle Upgrade to Luxury MPV (Innova Crysta / Hycross)', price: 0, rateText: 'On Request' },
+        ];
+    }
+    if (isKerala || /houseboat|munnar|alleppey/i.test(search)) {
+        return [
+            { id: 'upg-kl1', label: 'Private Kumarakom / Alleppey Deluxe Houseboat Day Cruise (with Lunch)', price: 6500, unit: 'Boat' },
+            { id: 'upg-kl2', label: 'Traditional Kathakali & Kalaripayattu Cultural Evening Show', price: 850, unit: 'Guest' },
+            { id: 'upg-kl3', label: 'Authentic Kerala Ayurvedic Rejuvenation Spa Session (60 Mins)', price: 2500, unit: 'Guest' },
+            { id: 'upg-kl4', label: 'Vehicle Segment Upgrade (Sedan to Toyota Innova Crysta / SUV)', price: 0, rateText: 'On Request' },
+        ];
+    }
+    if (isInternational) {
+        return [
+            { id: 'upg-i1', label: 'Alpine Cable Car / Gondola Fast-Track VIP Upgrade', price: 1800, unit: 'Person' },
+            { id: 'upg-i2', label: 'Scenic Canyon / Mountain 4x4 Guided Excursion', price: 3500, unit: 'Group' },
+            { id: 'upg-i3', label: 'Traditional Cultural Dining & Folk Show Experience', price: 2200, unit: 'Person' },
+            { id: 'upg-i4', label: 'Dedicated English-Speaking Licensed Destination Guide', price: 2800, unit: 'Day' },
+        ];
+    }
+    return [
+        { id: 'upg-d1', label: 'Private Professional Vacation Photographer (Half Day)', price: 4500, unit: 'Session' },
+        { id: 'upg-d2', label: 'Special Candlelight Dinner & Bespoke Culinary Setup', price: 3500, unit: 'Couple' },
+        { id: 'upg-d3', label: 'Local Certified Heritage Guide for Full-Day Sightseeing', price: 2500, unit: 'Day' },
+        { id: 'upg-d4', label: 'Vehicle Segment Upgrade (Sedan to Innova Crysta / SUV)', price: 0, rateText: 'On Request' },
+    ];
+};
+
+const VALID_TONES = new Set<CancellationTone>(['emerald', 'ocean', 'amber', 'rose']);
+
+/**
+ * Sanitizes custom payment schedule milestones or falls back to standard 25% / 75% terms.
+ */
+export const normalizePaymentSchedule = (raw: unknown): PaymentScheduleStep[] => {
+    if (!Array.isArray(raw)) return DEFAULT_PAYMENT_SCHEDULE;
+    const cleaned = raw
+        .map((entry, idx) => {
+            if (!entry || typeof entry !== 'object') return null;
+            const obj = entry as Record<string, unknown>;
+            const title = cleanText(String(obj.title || ''));
+            const description = cleanText(String(obj.description || obj.sub || ''));
+            if (!title && !description) return null;
+            return {
+                id: String(obj.id || `pay-${idx + 1}`),
+                title: title || `Payment Stage ${idx + 1}`,
+                description: description || 'Due as per booking confirmation schedule.',
+            };
+        })
+        .filter((x): x is PaymentScheduleStep => Boolean(x));
+
+    return cleaned.length > 0 ? cleaned.slice(0, 4) : DEFAULT_PAYMENT_SCHEDULE;
+};
+
+/**
+ * Sanitizes custom cancellation tiers or falls back to standard 4-tier refund schedule.
+ */
+export const normalizeCancellationTiers = (raw: unknown): CancellationPolicyTier[] => {
+    if (!Array.isArray(raw)) return DEFAULT_CANCELLATION_TIERS;
+    const defaultTones: CancellationTone[] = ['emerald', 'ocean', 'amber', 'rose'];
+    const cleaned = raw
+        .map((entry, idx) => {
+            if (!entry || typeof entry !== 'object') return null;
+            const obj = entry as Record<string, unknown>;
+            const windowLabel = cleanText(String(obj.windowLabel || obj.days || ''));
+            const feeLabel = cleanText(String(obj.feeLabel || obj.fee || obj.v || ''));
+            const subLabel = cleanText(String(obj.subLabel || obj.sub || ''));
+            const rawTone = String(obj.tone || '') as CancellationTone;
+            const tone: CancellationTone = VALID_TONES.has(rawTone)
+                ? rawTone
+                : defaultTones[Math.min(idx, defaultTones.length - 1)];
+            if (!windowLabel && !feeLabel) return null;
+            return {
+                id: String(obj.id || `can-${idx + 1}`),
+                windowLabel: windowLabel || `Tier ${idx + 1}`,
+                feeLabel: feeLabel || 'As per hotel policy',
+                subLabel: subLabel || 'Of package value',
+                tone,
+            };
+        })
+        .filter((x): x is CancellationPolicyTier => Boolean(x));
+
+    return cleaned.length > 0 ? cleaned.slice(0, 4) : DEFAULT_CANCELLATION_TIERS;
+};
+
+/**
+ * Selects destination-accurate highlights, travel advisories, driving tips, and optional add-ons,
+ * preferring explicitly saved package highlights/addons when present.
+ */
+export const buildRegionalCircuitContent = (
+    classification: RegionalClassification,
+    fullSearchText: string,
+    brandPhone: string,
+    customHighlights?: unknown[],
+    customAddons?: unknown[],
+    currencyPrefix = 'Rs.',
+    includeOptionalUpgrades = true
+): {
+    regionalHighlights: Array<{ title: string; note: string }>;
+    driveTips: Array<{ lead: string; text: string }>;
+    advisoryCards: Array<{ title: string; sub: string; note: string }>;
+    optServices: string[][];
+} => {
+    const { isInternational, isKerala, isPilgrimage, isMaharashtra, isKashiCircuit } = classification;
+    const search = fullSearchText.toLowerCase();
+
+    let regionalHighlights: Array<{ title: string; note: string }>;
+    const parsedHighlights = Array.isArray(customHighlights)
+        ? customHighlights
+            .map((entry) => {
+                if (typeof entry === 'string') {
+                    const c = cleanText(entry);
+                    if (!c) return null;
+                    const splitIdx = c.search(/\s*[:\-]\s+/);
+                    if (splitIdx > 2 && splitIdx <= 38) {
+                        return { title: c.slice(0, splitIdx).trim(), note: c.slice(splitIdx).replace(/^[:\-\s]+/, '').trim() };
+                    }
+                    return { title: c.slice(0, 34), note: c };
+                }
+                if (entry && typeof entry === 'object') {
+                    const obj = entry as Record<string, unknown>;
+                    const title = cleanText(String(obj.title || obj.label || ''));
+                    const note = cleanText(String(obj.note || obj.description || obj.text || ''));
+                    if (title && note) return { title, note };
+                }
+                return null;
+            })
+            .filter((x): x is { title: string; note: string } => Boolean(x && x.title && x.note))
+        : [];
+
+    if (parsedHighlights.length >= 3) {
+        regionalHighlights = parsedHighlights.slice(0, 3);
+    } else if (isMaharashtra) {
+        regionalHighlights = [
+            { title: 'Bhimashankar Jyotirlinga', note: 'Ancient Nagara shrine nestled in the Sahyadri hills, origin of the sacred Bhima river.' },
+            { title: 'Ellora Kailasa (Cave 16)', note: 'World-renowned monolithic rock-cut temple sculpted top-down from single basalt rock.' },
+            { title: 'Grishneshwar Jyotirlinga', note: 'Revered 12th Jyotirlinga restored by Queen Ahilyabai Holkar in intricate red stone.' },
+        ];
+    } else if (isKashiCircuit) {
+        regionalHighlights = [
+            {
+                title: 'Kashi Vishwanath & Ganga Aarti',
+                note: 'Sacred sunrise ghats, Kashi Vishwanath Corridor darshan & evening Dashashwamedh Maha Aarti.',
+            },
+            {
+                title: /prayagraj|sangam/i.test(search) ? 'Triveni Sangam & Prayagraj' : 'Dedicated Private Mobility',
+                note: /prayagraj|sangam/i.test(search)
+                    ? 'Holy confluence of Ganga, Yamuna & Saraswati rivers with Bade Hanuman Ji & heritage stops.'
+                    : 'Sanitized private AC vehicle with seasoned North India highway chauffeur throughout your yatra.',
+            },
+            {
+                title: /ayodhya/i.test(search) ? 'Ayodhya Shri Ram Janmabhoomi' : 'Senior-Friendly Yatra Pace',
+                note: /ayodhya/i.test(search)
+                    ? 'Devotional darshan at Shri Ram Mandir, Hanuman Garhi & peaceful Saryu Ghat evening rituals.'
+                    : 'Thoughtful temple queue timing, clean highway halts & unrushed evening rest windows.',
+            },
+        ];
+    } else if (isKerala) {
+        regionalHighlights = [
+            { title: 'Munnar & Periyar Highlands', note: 'Misty emerald tea plantations, Eravikulam viewpoints, spice gardens, and Periyar Lake.' },
+            { title: 'Kumarakom & Poovar Waters', note: 'Serene Vembanad backwaters, palm-fringed estuary cruises, and relaxed coastal resorts.' },
+            { title: 'Kanyakumari & Heritage Trail', note: 'Triveni Sangam ocean confluence, Vivekananda Rock views, and historic Travancore palaces.' },
+        ];
+    } else if (isInternational) {
+        regionalHighlights = [
+            { title: 'Alpine & Canyon Vistas', note: 'Scenic mountain passes, dramatic canyons, cable car ascents, and cultural bazaars.' },
+            { title: 'Licensed Chauffeur-Guide', note: 'Private sanitized transport with bilingual local guidance for effortless navigation.' },
+            { title: 'Seamless Entry Buffers', note: 'Thoughtfully timed sightseeing windows to enjoy top landmarks without rush.' },
+        ];
+    } else if (isPilgrimage) {
+        regionalHighlights = [
+            { title: 'Sacred Temple Darshan', note: 'Timed early morning visits for peaceful sanctum entry and memorable evening aarti rituals.' },
+            { title: 'Dedicated Private Mobility', note: 'Sanitized private AC vehicle with seasoned circuit chauffeur throughout your journey.' },
+            { title: 'Balanced Senior-Friendly Pace', note: 'Thoughtful refreshment halts, easy drop points & restful accommodation transitions.' },
+        ];
+    } else {
+        regionalHighlights = [
+            { title: 'Curated Regional Heritage', note: 'Immersive exploration of celebrated landmarks, scenic viewpoints, and authentic culture.' },
+            { title: 'Dedicated Private Mobility', note: 'Sanitized private AC vehicle with seasoned circuit chauffeur throughout your trip.' },
+            { title: 'Balanced Sightseeing Pace', note: 'Thoughtful travel buffers with comfort stops and photo breaks for a restful holiday.' },
+        ];
+    }
+
+    const driveTips = isPilgrimage ? [
+        { lead: 'Early Morning Temple Hours:', text: 'We recommend 05:30 AM - 07:00 AM starts to minimize darshan queue wait times.' },
+        { lead: 'Highway & Rest Buffers:', text: 'Driving estimates include safe highway speeds and comfortable family refreshment stops.' },
+        { lead: 'Departure Punctuality:', text: 'Drop transfer to station or airport includes a 2-hour peak-traffic safety buffer.' },
+    ] : isInternational ? [
+        { lead: 'Chauffeur Meeting Point:', text: 'Driver-cum-guide greets you at the arrival hall or lobby 15 mins prior to schedule.' },
+        { lead: 'Mountain & Excursion Pacing:', text: 'Travel times account for scenic photo halts, weather buffers, and comfort breaks.' },
+        { lead: 'International Flight Buffer:', text: 'Airport return transfer is scheduled 3 hours prior to international departure.' },
+    ] : [
+        { lead: 'Scenic Highway Pacing:', text: 'Driving times include viewpoint stops, tea/coffee halts, and photography breaks.' },
+        { lead: 'Punctual Sightseeing Starts:', text: 'Recommended 09:00 AM departure maximizes daylight hours at key attractions.' },
+        { lead: 'Departure Transit Buffer:', text: 'Airport or railway drop transfers include a 2-hour traffic safety buffer.' },
+    ];
+
+    const advisoryCards = isMaharashtra ? [
+        { title: 'Shri Saibaba Sansthan (Shirdi)', sub: 'Darshan: 06:00 AM - 10:00 PM | Kakad Aarti: 04:30 AM', note: 'Sugam Darshan passes bookable online. Deposit mobile phones at designated counters.' },
+        { title: 'Bhimashankar Jyotirlinga (Pune Hills)', sub: 'Darshan: 04:30 AM - 12:00 PM & 04:00 PM - 09:30 PM', note: 'Morning Aarti at 04:30 AM. Modest traditional attire recommended inside the sanctum.' },
+        { title: 'Trimbakeshwar Jyotirlinga (Nashik)', sub: 'Darshan: 05:30 AM - 09:00 PM | Special Pooja Desk', note: 'Men enter the Garbhagriha in traditional Dhoti / Sovale; sacred Godavari origin site.' },
+        { title: 'Grishneshwar & Ellora Caves', sub: 'Temple: 05:30 AM - 09:30 PM | Ellora: 06:00 AM - 06:00 PM', note: 'Traditional dress for inner sanctum. Please note Ellora Caves remain closed on Tuesdays.' },
+    ] : isKashiCircuit ? [
+        { title: 'Kashi Vishwanath Corridor (Varanasi)', sub: 'Mangala Aarti: 03:00 AM | Darshan: 04:00 AM - 11:00 PM', note: 'Store mobile phones, belts & leather at free corridor lockers; carry original photo ID.' },
+        { title: 'Triveni Sangam & Temple (Prayagraj)', sub: 'Boat Hours: 05:30 AM - 06:30 PM | Bade Hanuman Ji', note: 'Sunrise boat rides offer calm waters; confirm boat tariff upfront and keep dry clothes handy.' },
+        { title: 'Shri Ram Janmabhoomi (Ayodhya)', sub: 'Darshan Slots: 07:00 AM - 11:30 AM & 02:00 PM - 09:00 PM', note: 'Zero-bag security zone; deposit phones/cameras at free clockrooms and wear modest attire.' },
+        { title: 'Ghats & Old-City Access Advisory', sub: 'Dashashwamedh Ganga Aarti: ~06:00 PM Daily', note: 'Arrive 45 mins early for prime ghat seating; e-rickshaws assist seniors inside heritage lanes.' },
+    ] : isPilgrimage ? [
+        { title: 'Sanctum Attire & Security Rules', sub: 'Modest Traditional Dress Recommended Inside Shrines', note: 'Most major temples restrict leather belts, cameras & phones inside the inner sanctum.' },
+        { title: 'Online Darshan & Photo ID Protocol', sub: 'Original Aadhaar / Passport Mandatory for Entry', note: 'Pre-booked Sugam / Special Darshan slots significantly reduce queue waiting time.' },
+        { title: 'Senior Comfort & Footwear Storage', sub: 'Early Morning 05:30 AM - 08:00 AM Window Ideal', note: 'Use official temple cloakrooms for footwear; wheelchair / battery cart aid is available on site.' },
+        { title: 'Local Transport & Prasad Counters', sub: `24x7 Shrawello Support: ${brandPhone}`, note: 'Purchase offerings from authorized trust counters and follow your chauffeur drop-point pins.' },
+    ] : isInternational ? [
+        { title: 'Passport & Entry Formalities', sub: 'Minimum 6 Months Passport Validity Required', note: 'Carry printed return flights, hotel vouchers, and 2 blank passport pages for immigration.' },
+        { title: 'Currency & International Cards', sub: 'Local Currency & Forex Cards Widely Accepted', note: 'Enable international POS/ATM access before departure; exchange available at arrival hubs.' },
+        { title: 'Climate & Layered Packing', sub: 'Mountain & City Temperatures Differ Sharply', note: 'Pack thermal layers, a windproof jacket, UV sunglasses, and comfortable walking footwear.' },
+        { title: '24x7 Overseas Liaison Desk', sub: `Direct WhatsApp & Call Helpline: ${brandPhone}`, note: 'Dedicated English-speaking ground liaison active throughout your international journey.' },
+    ] : [
+        { title: 'Government Identity Protocol', sub: 'Original Photo ID Mandatory at Hotel Check-in', note: 'Original Aadhaar Card, Passport, or Driving License is required for all guests per hospitality regulations.' },
+        { title: 'Luggage & Cabin Comfort', sub: 'Standard Soft Bags / Medium Suitcases Recommended', note: 'Right-sized luggage ensures generous trunk fit and relaxed legroom throughout scenic drives.' },
+        { title: 'Hill Climate & Ghat Driving', sub: 'Cool Evenings in Hills & Smooth Uphill Pacing', note: 'Carry a light jacket for misty mornings; chauffeur optimizes AC briefly on steep ghat inclines for safety.' },
+        { title: 'Hotel Dining & Breakfast Timing', sub: 'Buffet Breakfast Served 07:30 AM - 10:00 AM', note: 'Early packed breakfast can be arranged with one evening prior notice at the hotel front desk.' },
+    ];
+
+    const parsedAddons = includeOptionalUpgrades && Array.isArray(customAddons)
+        ? customAddons
+            .map((entry) => {
+                if (typeof entry === 'string') {
+                    const c = cleanText(entry);
+                    return c ? [c, 'On Request'] : null;
+                }
+                if (entry && typeof entry === 'object') {
+                    const obj = entry as Record<string, unknown>;
+                    const name = cleanText(String(obj.title || obj.name || obj.label || ''));
+                    if (!name) return null;
+                    return [name, formatAddonRateDisplay(obj, currencyPrefix)];
+                }
+                return null;
+            })
+            .filter((x): x is string[] => Boolean(x))
+        : [];
+
+    const optServices: string[][] = !includeOptionalUpgrades
+        ? []
+        : parsedAddons.length > 0
+            ? parsedAddons.slice(0, 8)
+            : getSuggestedUpgradesForCircuit(classification, search).map((item) => [
+                item.label,
+                formatAddonRateDisplay(item, currencyPrefix),
+            ]);
+
+    return { regionalHighlights, driveTips, advisoryCards, optServices };
+};
+
 export interface PreparedDayEntry {
     day: number;
     headerText: string;
@@ -335,6 +950,7 @@ export interface PreparedItineraryContext {
     isKerala: boolean;
     isPilgrimage: boolean;
     isMaharashtra: boolean;
+    isKashiCircuit: boolean;
 
     // Structured Data Blocks
     primaryFleetTitle: string;
@@ -349,6 +965,9 @@ export interface PreparedItineraryContext {
     driveTips: Array<{ lead: string; text: string }>;
     advisoryCards: Array<{ title: string; sub: string; note: string }>;
     optServices: string[][];
+    showOptionalUpgrades: boolean;
+    paymentSchedule: PaymentScheduleStep[];
+    cancellationTiers: CancellationPolicyTier[];
     faqs: Array<{ q: string; a: string }>;
 }
 
@@ -434,12 +1053,57 @@ export function createTemplatePageTools(
         inkMuted: RGB;
         headerSubtitle: string;
         rightBadgeTitle: string;
+        useCompactContinuationHeader?: boolean;
     }
 ) {
-    const { doc, pageW, pageH, margin, activeFont, mediumStyle, emblemBase64, refCode, issueDateStr, brandName, brandEmail, brandPhone, brandWebsite, CONTENT_TOP_Y, SAFE_BOTTOM_Y } = ctx;
+    const {
+        doc,
+        pageW,
+        pageH,
+        margin,
+        contentW,
+        activeFont,
+        mediumStyle,
+        emblemBase64,
+        refCode,
+        issueDateStr,
+        brandName,
+        brandEmail,
+        brandPhone,
+        brandWebsite,
+        clientGreetingName,
+        displayTitle,
+        CONTENT_TOP_Y,
+        SAFE_BOTTOM_Y,
+    } = ctx;
 
-    const drawPageDecorations = (skipTopHeader = false) => {
-        if (!skipTopHeader) {
+    const drawPageDecorations = (skipTopHeader = false, compactHeader = false) => {
+        if (!skipTopHeader && compactHeader) {
+            // Sleek thin continuation bookmark on Pages 2+
+            doc.setFillColor(...palette.primary);
+            doc.roundedRect(margin, 5.2, 6.2, 6.2, 1.1, 1.1, 'F');
+            doc.setFont(activeFont, 'bold');
+            doc.setFontSize(7.2);
+            doc.setTextColor(...palette.accent);
+            doc.text('S', margin + 3.1, 9.4, { align: 'center' });
+
+            doc.setFont(activeFont, 'bold');
+            doc.setFontSize(7.8);
+            doc.setTextColor(...palette.primary);
+            const compactTitle = doc.splitTextToSize(displayTitle, contentW * 0.56)[0] || displayTitle;
+            doc.text(compactTitle, margin + 8.5, 9.2);
+
+            doc.setFont(activeFont, mediumStyle);
+            doc.setFontSize(6.8);
+            doc.setTextColor(...palette.inkMuted);
+            doc.text(`SHRAWELLO  •  ${refCode}  •  ${issueDateStr}`, pageW - margin, 9.2, { align: 'right' });
+
+            doc.setFillColor(...palette.accent);
+            doc.rect(margin, 12.6, 22, 0.5, 'F');
+            doc.setDrawColor(...palette.border);
+            doc.setLineWidth(0.25);
+            doc.line(margin + 22, 12.85, pageW - margin, 12.85);
+        } else if (!skipTopHeader) {
             if (emblemBase64) {
                 try {
                     doc.addImage(emblemBase64, 'JPEG', margin, 4.2, 8.6, 8.8, undefined, 'FAST');
@@ -460,7 +1124,7 @@ export function createTemplatePageTools(
             doc.text('SHRAWELLO', textStartX, 8.6);
 
             doc.setFont(activeFont, mediumStyle);
-            doc.setFontSize(6.2);
+            doc.setFontSize(6.4);
             doc.setTextColor(...palette.accentText);
             doc.text(palette.headerSubtitle, textStartX, 12.2);
 
@@ -487,14 +1151,18 @@ export function createTemplatePageTools(
         doc.line(margin, pageH - 13.5, pageW - margin, pageH - 13.5);
 
         doc.setFont(activeFont, mediumStyle);
-        doc.setFontSize(7.0);
+        doc.setFontSize(7.2);
         doc.setTextColor(...palette.inkMid);
         doc.text(`${brandName}   |   ${brandEmail}   |   ${brandPhone}   |   ${brandWebsite}`, margin, pageH - 9.0);
 
         doc.setFont(activeFont, 'normal');
-        doc.setFontSize(6.3);
+        doc.setFontSize(6.6);
         doc.setTextColor(...palette.inkMuted);
-        doc.text(`© ${new Date().getFullYear()} ${brandName}. Confidential bespoke proposal prepared exclusively for our guest.`, margin, pageH - 5.2);
+        doc.text(
+            `© ${new Date().getFullYear()} ${brandName}. Bespoke travel proposal prepared exclusively for ${clientGreetingName}.`,
+            margin,
+            pageH - 5.0
+        );
     };
 
     const drawSectionHeading = (title: string, yPos: number, eyebrow?: string): number => {
@@ -522,8 +1190,9 @@ export function createTemplatePageTools(
 
     const startNewPage = (skipTopHeader = false) => {
         doc.addPage();
-        drawPageDecorations(skipTopHeader);
-        return CONTENT_TOP_Y;
+        const useCompact = Boolean(palette.useCompactContinuationHeader);
+        drawPageDecorations(skipTopHeader, useCompact);
+        return useCompact && !skipTopHeader ? 17.5 : CONTENT_TOP_Y;
     };
 
     const ensureSpace = (currentY: number, neededH: number, continuationTitle?: string): number => {
@@ -552,7 +1221,8 @@ export function createTemplatePageTools(
 }
 
 export function savePreparedItineraryPdf(ctx: PreparedItineraryContext, suffix?: string) {
-    const safeFileTitle = (cleanTitle(ctx.params.tripDetails.title || 'Trip') || 'Trip').replace(/\s+/g, '_');
+    const rawFileTitle = cleanTitle(ctx.displayTitle || ctx.params.tripDetails.title || 'Trip') || 'Trip';
+    const safeFileTitle = rawFileTitle.replace(/\s+/g, '_').slice(0, 48);
     const tag = suffix ? `_${suffix}` : '';
     const filename = `Itinerary_${safeFileTitle}${tag}_${ctx.params.tripDetails.startDate || 'draft'}.pdf`;
     ctx.doc.save(filename);
@@ -719,7 +1389,29 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         }
     };
 
-    const coverImageUrl = tripDetails.coverImage || '/pdf_assets/circuit_banner.jpg';
+    const destinationNames: string[] = (tripDetails.destinations && tripDetails.destinations.length > 0)
+        ? tripDetails.destinations
+            .map((d: any) => masterLocations?.find((l) => String(l.id) === String(d.locationId))?.name || d.locationId)
+            .filter(Boolean)
+            .map(cleanText)
+        : [cleanText(destinationName)].filter(Boolean);
+
+    const fullSearchText = `${tripDetails.title || ''} ${destinationName || ''} ${destinationNames.join(' ')} ${tripDetails.destination || ''}`.toLowerCase();
+    const regional = classifyRegionalCircuit(fullSearchText, destinationNames, tripDetails.title || '');
+    const { isInternational, isKerala, isPilgrimage, isMaharashtra, isKashiCircuit } = regional;
+
+    const rawCoverUrl = String(tripDetails.coverImage || '').trim();
+    const isUntouchedBoatPlaceholder = /photo-1476514525535-07fb3b4ae5f1/i.test(rawCoverUrl);
+    const shouldSkipCoverPhoto = !rawCoverUrl
+        || rawCoverUrl.includes('circuit_banner.jpg')
+        || (isUntouchedBoatPlaceholder && !isInternational && (
+            isPilgrimage
+            || isKashiCircuit
+            || isMaharashtra
+            || /varanasi|kashi|ayodhya|prayagraj|shirdi|nashik|jaipur|udaipur|rajasthan|temple|heritage|desert/i.test(fullSearchText)
+        ));
+    const coverImageUrl = shouldSkipCoverPhoto ? '' : rawCoverUrl;
+
     const dayNumbers = itineraryList.map((d) => d.day);
     const galleryUrls: string[] = Array.isArray(tripDetails.gallery) ? tripDetails.gallery.filter(Boolean) : [];
     const dayImageUrls = dayNumbers.map((dNum, idx) => {
@@ -734,10 +1426,8 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
 
     const [
         emblemBase64,
-        primaryCoverSplit,
-        fallbackCoverSplit,
-        primaryCoverWide,
-        fallbackCoverWide,
+        coverPhotoBase64,
+        coverWideBase64,
         bankQrBase64,
         fontRegularBase64,
         fontBoldBase64,
@@ -745,13 +1435,11 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         ...dayPhotoResults
     ] = await Promise.all([
         loadProcessedImage('/logo.png', { cropRect: { sx: 0.25, sy: 0.04, sw: 0.50, sh: 0.65 }, maxPx: 260 }).catch(() => null),
-        params.templateId !== 'express' ? loadProcessedImage(coverImageUrl, { targetAspect: 74 / 52, maxPx: 920 }).catch(() => null) : Promise.resolve(null),
-        params.templateId !== 'express' && coverImageUrl !== '/pdf_assets/circuit_banner.jpg'
-            ? loadProcessedImage('/pdf_assets/circuit_banner.jpg', { targetAspect: 74 / 52, maxPx: 920 }).catch(() => null)
+        coverImageUrl && params.templateId !== 'express'
+            ? loadProcessedImage(coverImageUrl, { targetAspect: 74 / 52, maxPx: 920 }).catch(() => null)
             : Promise.resolve(null),
-        needMagazineCrops ? loadProcessedImage(coverImageUrl, { targetAspect: 182 / 104, maxPx: 1100 }).catch(() => null) : Promise.resolve(null),
-        needMagazineCrops && coverImageUrl !== '/pdf_assets/circuit_banner.jpg'
-            ? loadProcessedImage('/pdf_assets/circuit_banner.jpg', { targetAspect: 182 / 104, maxPx: 1100 }).catch(() => null)
+        coverImageUrl && needMagazineCrops
+            ? loadProcessedImage(coverImageUrl, { targetAspect: 182 / 104, maxPx: 1100 }).catch(() => null)
             : Promise.resolve(null),
         loadProcessedImage(qrSourceUrl, { cropRect: { sx: 0.04, sy: 0.02, sw: 0.92, sh: 0.80 }, maxPx: 420 }).catch(() => null),
         loadBinaryBase64('/fonts/GoogleSans-Regular.ttf').catch(() => null),
@@ -770,9 +1458,6 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
                 .catch(() => ({ split: null, wide: null }));
         }),
     ]);
-
-    const coverPhotoBase64 = primaryCoverSplit || fallbackCoverSplit;
-    const coverWideBase64 = primaryCoverWide || fallbackCoverWide;
 
     const daySplitMap = new Map<number, string>();
     const dayWideMap = new Map<number, string>();
@@ -820,15 +1505,12 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
     };
     const mealPlanDisplayName = resolveMealPlanName(tripDetails.mealPlanCode);
 
-    const destinationNames: string[] = (tripDetails.destinations && tripDetails.destinations.length > 0)
-        ? tripDetails.destinations
-            .map((d: any) => masterLocations?.find((l) => String(l.id) === String(d.locationId))?.name || d.locationId)
-            .filter(Boolean)
-            .map(cleanText)
-        : [cleanText(destinationName)].filter(Boolean);
-
     const normalizeDayHeaderTitle = (rawTitle: string): string => {
-        let t = cleanText(rawTitle).replace(/^DAY\s*0?\d+\s*[-:|]*\s*/i, '').trim();
+        let t = cleanText(rawTitle)
+            .replace(/^DAY\s*0?\d+\s*[-:|]*\s*/i, '')
+            .replace(/^[\s\-–—•:|/]+/, '')
+            .replace(/[\s\-–—•:|/]+$/, '')
+            .trim();
         const knownLocWords = [
             ...destinationNames.map((n) => n.split(/[\s(]+/)[0]).filter((w) => w.length >= 4),
             'Ernakulam', 'Kochi', 'Cochin', 'Munnar', 'Thekkady', 'Kumarakom', 'Alleppey',
@@ -852,13 +1534,15 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         ? destinationNames.join(' - ')
         : cleanTitle(tripDetails.title || 'Curated Holiday Circuit');
     const cleanCircuitNames = destinationNames.map((n) => n.replace(/\s*\([^)]*\)/g, '').trim());
-    const displayTitle = (cleanTitle(tripDetails.title || routeString) || routeString).toUpperCase();
 
     const safeNights = Math.max(0, Number(tripDetails.nights ?? Math.max(0, (Number(tripDetails.days) || 1) - 1)));
     const safeDays = Math.max(1, Number(tripDetails.days || safeNights + 1));
     const safeGuests = Math.max(1, Number(guestCount) || 1);
-    const roomsCount = Math.max(1, Number(tripDetails.roomsCount) || Math.ceil((Number(tripDetails.adults) || 2) / 2));
     const roomSharing = tripDetails.roomSharing || 'Double';
+    const roomsCount = clampRoomsCount(tripDetails.roomsCount, Number(tripDetails.adults) || safeGuests, safeGuests, roomSharing);
+
+    const sanitizedTitleInfo = sanitizeDisplayTitle(tripDetails.title || '', routeString, safeDays, safeNights);
+    const displayTitle = sanitizedTitleInfo.title.toUpperCase();
 
     const perPaxAmount = pricePerPax || Math.round(finalPrice / safeGuests);
     const perDayAmount = Math.round(perPaxAmount / safeDays);
@@ -883,18 +1567,6 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
             ? 'GST on Service Markup'
             : (totalGstPct > 0 ? `${totalGstPct}% GST` : '5% GST');
 
-    const fullSearchText = `${tripDetails.title || ''} ${destinationName || ''} ${destinationNames.join(' ')} ${tripDetails.destination || ''}`.toLowerCase();
-    const isInternational = /kazakhstan|almaty|astana|dubai|uae|thailand|bangkok|phuket|bali|indonesia|singapore|malaysia|vietnam|baku|azerbaijan|georgia|tbilisi|turkey|istanbul|europe|paris|switzerland|london|maldives|sri lanka|mauritius/i.test(fullSearchText);
-    const isKerala = /kerala|munnar|thekkady|kumarakom|alleppey|alappuzha|kovalam|poovar|kanyakumari|trivandrum|thiruvananthapuram|kochi|cochin|ernakulam|wayanad/i.test(fullSearchText);
-    const isPilgrimage = !isInternational && (
-        destinationNames.some((d) => /shirdi|bhimashankar|trimbak|grishneshwar|ellora|varanasi|kashi|prayagraj|chitrakoot|ayodhya|tirupati|rameshwaram|madurai|puri|jagannath|haridwar|rishikesh|kedarnath|badrinath|char dham|dwarka|somnath|amritsar|golden temple|vaishno devi|ujjain|mahakaleshwar|omkareshwar/i.test(d))
-        || /jyotirlinga|darshan|temple|pilgrimage|sacred|divine|dham|yatra/i.test(tripDetails.title || '')
-    );
-    const isMaharashtra = isPilgrimage && (
-        destinationNames.some((d) => /shirdi|bhimashankar|trimbak|grishneshwar|ellora|ajanta|mumbai|pune|nashik|aurangabad/i.test(d))
-        || /maharashtra|jyotirlinga/i.test(tripDetails.title || '')
-    );
-
     // Transportation fleet
     const transportList = items.filter((i) => i.type === 'transport' || i.type === 'flight');
     const isTransferActivity = (str: string) => /transfer|pickup|drop|drive to|return drive|lunch break|lunch stop|excursion to|walking tour/i.test(str);
@@ -910,8 +1582,8 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
     if (explicitVehicles.length > 0) {
         rawFleetName = explicitVehicles[0];
     } else if (vehicleMatches.length > 0) {
-        const vName = vehicleMatches[0].toLowerCase();
-        rawFleetName = `Private AC ${vName.charAt(0).toUpperCase() + vName.slice(1)}`;
+        const cleanMatch = vehicleMatches[0].replace(/^(?:private\s+ac|dedicated|private)\s+/i, '').trim();
+        rawFleetName = `Private AC ${toTitleCase(cleanMatch || 'Vehicle')}`;
     } else {
         const nonTransfer = Array.from(new Set(transportList.map((t) => cleanText(t.title)).filter((t) => !isTransferActivity(t))));
         if (nonTransfer.length > 0) rawFleetName = nonTransfer[0];
@@ -919,8 +1591,7 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         else if (safeGuests <= 6) rawFleetName = 'Private AC SUV / Innova Crysta (6-7 Seater)';
         else rawFleetName = 'Private AC Tempo Traveller / Luxury Coach';
     }
-    const cleanFleetCore = rawFleetName.replace(/^Dedicated\s+/i, '').replace(/^Private\s+/i, '').trim();
-    const primaryFleetTitle = `Dedicated Private ${cleanFleetCore}`;
+    const primaryFleetTitle = formatFleetTitle(rawFleetName);
 
     const fullFleetCircuit = (() => {
         const parts = [...cleanCircuitNames];
@@ -943,6 +1614,8 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
     });
 
     const hotelRows: string[][] = [];
+    const ensureSimilarSuffix = (name: string) => (/\s*\/\s*Similar$/i.test(name) ? name : `${name} / Similar`);
+
     if (tripDetails.destinations && tripDetails.destinations.length > 0) {
         let currentDayCounter = 1;
         tripDetails.destinations.forEach((leg: any, legIdx: number) => {
@@ -955,11 +1628,13 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
                 ? cleanText(legHotel.title).replace(/^Check-in\s*(?:at|to)\s*/i, '')
                 : '3/4-Star Deluxe Hotel';
             const roomTypeDesc = legHotel?.roomTypeId ? getRoomTypeName(legHotel.roomTypeId) : 'Deluxe Room';
-            const roomWord = roomsCount === 1 ? roomTypeDesc.replace(/Rooms$/i, 'Room') : roomTypeDesc;
+            const roomWord = roomsCount === 1
+                ? roomTypeDesc.replace(/\bRooms$/i, 'Room')
+                : roomTypeDesc.replace(/\bRoom$/i, 'Rooms');
             hotelRows.push([
                 locName,
                 `${leg.nights} Night${leg.nights > 1 ? 's' : ''}`,
-                `${rawHotelName} / Similar`,
+                ensureSimilarSuffix(rawHotelName),
                 `${roomsCount} ${roomWord} (${roomSharing} Sharing)`,
             ]);
             currentDayCounter += leg.nights || 1;
@@ -970,7 +1645,7 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
             hotelRows.push([
                 cleanText(destinationName),
                 `${safeNights} Nights`,
-                `${hTitle} / Similar`,
+                ensureSimilarSuffix(hTitle),
                 `${roomsCount} Deluxe ${roomsCount === 1 ? 'Room' : 'Rooms'} (${roomSharing} Sharing)`,
             ]);
         });
@@ -1003,6 +1678,12 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
     // Prepare Day Cards
     const isHotelMetadataNoise = (str: string) => /^\d+(?:\.\d+)?\s+Hotel\b/i.test(str.trim()) || /\bHotel\s+\d+\s+(Single|Double|Triple|Quad)\s+Sharing\b/i.test(str);
     const visitedHotels = new Set<string>();
+    const knownCityTokens = Array.from(new Set([
+        ...cleanCircuitNames,
+        ...destinationNames,
+        'Varanasi', 'Prayagraj', 'Ayodhya', 'Chitrakoot', 'Kochi', 'Munnar', 'Thekkady',
+        'Kumarakom', 'Alleppey', 'Kovalam', 'Poovar', 'Kanyakumari', 'Shirdi', 'Nashik', 'Pune', 'Mumbai',
+    ].filter(Boolean)));
 
     const preparedDays: PreparedDayEntry[] = itineraryList.map((dayObj) => {
         const isLastDay = dayObj.day === safeDays || /departure|airport\s*drop|tour\s*concludes/i.test(dayObj.title || '');
@@ -1021,28 +1702,29 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
 
         const timelineEntries: Array<{ time: string; text: string }> = [];
         const seenTexts = new Set<string>();
-        const strippedCompareHeader = normalizedHeader.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const strippedCompareHeader = shortTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
 
-        const isRedundant = (str: string, hasDetails: boolean): boolean => {
+        const isRedundant = (str: string, hasExtraDetail: boolean, totalCandidateCount: number): boolean => {
             const s = str.toLowerCase().replace(/[^a-z0-9]/g, '');
             if (!s || s.length < 3) return true;
             if (/^day0?\d+$/.test(s)) return true;
             if (/^(overnightstay|placescovered|shrawelloview|whythisworks|importantplan)/.test(s)) return true;
-            if (!hasDetails && s === strippedCompareHeader) return true;
+            if (!hasExtraDetail && s === strippedCompareHeader && totalCandidateCount > 1) return true;
             return false;
         };
 
         if (dayObj.items && dayObj.items.length > 0) {
             dayObj.items.forEach((item) => {
-                const rawTitle = cleanText(item.title || '');
-                const rawDesc = cleanText(item.description || '');
+                const time = item.time ? cleanText(item.time) : '';
+                const rawTitle = sanitizeTimelineCopy(item.title || '', time, knownCityTokens);
+                const rawDesc = sanitizeTimelineCopy(item.description || '', time, knownCityTokens);
+                if (!rawTitle && !rawDesc) return;
                 if (item.type === 'hotel' && /overnight|restful night/i.test(rawTitle)) return;
 
-                const time = item.time ? cleanText(item.time) : '';
-                let displayText = rawTitle;
+                let displayText = rawTitle || rawDesc;
 
                 if (item.type === 'hotel') {
-                    const cleanHotelTitle = rawTitle.replace(/^Check-in\s*(?:at|to)\s*/i, '');
+                    const cleanHotelTitle = (rawTitle || stayCity).replace(/^Check-in\s*(?:at|to)\s*/i, '');
                     const hotelKey = cleanHotelTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
                     const isRepeatStay = visitedHotels.has(hotelKey);
                     visitedHotels.add(hotelKey);
@@ -1054,13 +1736,14 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
                     } else {
                         displayText = `${prefix} ${cleanHotelTitle} - ${rawDesc}`;
                     }
-                } else if (rawDesc && rawDesc !== rawTitle && !rawDesc.toLowerCase().includes(rawTitle.toLowerCase())) {
+                } else if (rawDesc && rawTitle && rawDesc !== rawTitle && !rawDesc.toLowerCase().includes(rawTitle.toLowerCase())) {
                     displayText = `${rawTitle} - ${rawDesc}`;
                 } else if (rawDesc && rawDesc.length > rawTitle.length) {
                     displayText = rawDesc;
                 }
 
-                if (isRedundant(displayText, Boolean(time || rawDesc))) return;
+                displayText = sanitizeTimelineCopy(displayText, time, knownCityTokens);
+                if (!displayText || isRedundant(displayText, Boolean(rawDesc), dayObj.items.length)) return;
                 const dedupKey = displayText.toLowerCase().replace(/[^a-z0-9]/g, '');
                 if (seenTexts.has(dedupKey)) return;
                 seenTexts.add(dedupKey);
@@ -1074,8 +1757,8 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
                 const line = rawLine.replace(/^[-*\s]+/, '').trim();
                 const timeMatch = line.match(/^(\d{1,2}:\d{2}\s*(?:AM|PM)?(?:\s*[-]\s*\d{1,2}:\d{2}\s*(?:AM|PM)?)?)\s*[-:]*\s*(.*)$/i);
                 const time = timeMatch ? timeMatch[1].trim() : '';
-                const text = timeMatch ? timeMatch[2].trim() : line;
-                if (!text || /^subject\s+to\b/i.test(text) || isRedundant(text, Boolean(time))) return;
+                const text = sanitizeTimelineCopy(timeMatch ? timeMatch[2].trim() : line, time, knownCityTokens);
+                if (!text || /^subject\s+to\b/i.test(text) || isRedundant(text, Boolean(time), lines.length)) return;
                 const dedupKey = text.toLowerCase().replace(/[^a-z0-9]/g, '');
                 if (seenTexts.has(dedupKey)) return;
                 seenTexts.add(dedupKey);
@@ -1102,6 +1785,8 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
             }
         }
 
+        const sanitizedTip = sanitizeTimelineCopy(dayMeta?.[dayObj.day]?.notes || '', '', knownCityTokens);
+
         return {
             day: dayObj.day,
             headerText,
@@ -1113,7 +1798,7 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
                 ? 'Departure Day: Return Transfer & Tour Concludes with Fond Memories'
                 : `Overnight Stay: ${stayCity}   •   ${mealPlanDisplayName}`,
             isDepartureDay: isLastDay,
-            tipNote: cleanText(dayMeta?.[dayObj.day]?.notes || ''),
+            tipNote: sanitizedTip,
             photoSplitBase64: daySplitMap.get(dayObj.day),
             photoWideBase64: dayWideMap.get(dayObj.day),
         };
@@ -1152,84 +1837,35 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         ? Array.from(new Set([...baseExclusions, ...tripDetails.notIncluded.map(cleanText)]))
         : baseExclusions;
 
-    const regionalHighlights = isMaharashtra ? [
-        { title: 'Bhimashankar Jyotirlinga', note: 'Ancient Nagara shrine nestled in the Sahyadri hills, origin of the sacred Bhima river.' },
-        { title: 'Ellora Kailasa (Cave 16)', note: 'World-renowned monolithic rock-cut temple sculpted top-down from single basalt rock.' },
-        { title: 'Grishneshwar Jyotirlinga', note: 'Revered 12th Jyotirlinga restored by Queen Ahilyabai Holkar in intricate red stone.' },
-    ] : isKerala ? [
-        { title: 'Munnar & Periyar Highlands', note: 'Misty emerald tea plantations, Eravikulam viewpoints, spice gardens, and Periyar Lake.' },
-        { title: 'Kumarakom & Poovar Waters', note: 'Serene Vembanad backwaters, palm-fringed estuary cruises, and relaxed coastal resorts.' },
-        { title: 'Kanyakumari & Heritage Trail', note: 'Triveni Sangam ocean confluence, Vivekananda Rock views, and historic Travancore palaces.' },
-    ] : isInternational ? [
-        { title: 'Alpine & Canyon Vistas', note: 'Scenic mountain passes, dramatic canyons, cable car ascents, and cultural bazaars.' },
-        { title: 'Licensed Chauffeur-Guide', note: 'Private sanitized transport with bilingual local guidance for effortless navigation.' },
-        { title: 'Seamless Entry Buffers', note: 'Thoughtfully timed sightseeing windows to enjoy top landmarks without rush.' },
-    ] : [
-        { title: 'Curated Regional Heritage', note: 'Immersive exploration of celebrated landmarks, scenic viewpoints, and authentic culture.' },
-        { title: 'Dedicated Private Mobility', note: 'Sanitized private AC vehicle with seasoned circuit chauffeur throughout your trip.' },
-        { title: 'Balanced Sightseeing Pace', note: 'Thoughtful travel buffers with comfort stops and photo breaks for a restful holiday.' },
-    ];
+    const includeOptionalUpgrades = (tripDetails as any).includeOptionalUpgrades !== false;
+    const { regionalHighlights, driveTips, advisoryCards, optServices } = buildRegionalCircuitContent(
+        regional,
+        fullSearchText,
+        formatPhoneDisplay(brandPhone),
+        (tripDetails as any).highlights,
+        (tripDetails as any).addons,
+        currencyCode === 'INR' ? 'Rs.' : currencyCode,
+        includeOptionalUpgrades
+    );
+    const paymentSchedule = normalizePaymentSchedule((tripDetails as any).paymentSchedule);
+    const cancellationTiers = normalizeCancellationTiers((tripDetails as any).cancellationTiers);
+    const showOptionalUpgrades = includeOptionalUpgrades && optServices.length > 0;
 
-    const driveTips = isPilgrimage ? [
-        { lead: 'Early Morning Temple Hours:', text: 'We recommend 05:30 AM - 07:00 AM starts to minimize darshan queue wait times.' },
-        { lead: 'Highway & Ghat Safety:', text: 'Driving estimates include ghat speed limits and comfortable refreshment stops.' },
-        { lead: 'Departure Punctuality:', text: 'Drop transfer to station or airport includes a 2-hour peak-traffic safety buffer.' },
-    ] : isInternational ? [
-        { lead: 'Chauffeur Meeting Point:', text: 'Driver-cum-guide greets you at the arrival hall or lobby 15 mins prior to schedule.' },
-        { lead: 'Mountain & Excursion Pacing:', text: 'Travel times account for scenic photo halts, weather buffers, and comfort breaks.' },
-        { lead: 'International Flight Buffer:', text: 'Airport return transfer is scheduled 3 hours prior to international departure.' },
-    ] : [
-        { lead: 'Scenic Highway Pacing:', text: 'Driving times include viewpoint stops, tea/coffee halts, and photography breaks.' },
-        { lead: 'Punctual Sightseeing Starts:', text: 'Recommended 09:00 AM departure maximizes daylight hours at key attractions.' },
-        { lead: 'Departure Transit Buffer:', text: 'Airport or railway drop transfers include a 2-hour traffic safety buffer.' },
-    ];
-
-    const advisoryCards = isPilgrimage ? [
-        { title: 'Shri Saibaba Sansthan (Shirdi)', sub: 'Darshan: 06:00 AM - 10:00 PM | Kakad Aarti: 04:30 AM', note: 'Sugam Darshan passes bookable online. Deposit mobile phones at designated counters.' },
-        { title: 'Bhimashankar Jyotirlinga (Pune Hills)', sub: 'Darshan: 04:30 AM - 12:00 PM & 04:00 PM - 09:30 PM', note: 'Morning Aarti at 04:30 AM. Modest traditional attire recommended inside the sanctum.' },
-        { title: 'Trimbakeshwar Jyotirlinga (Nashik)', sub: 'Darshan: 05:30 AM - 09:00 PM | Special Pooja Desk', note: 'Men enter the Garbhagriha in traditional Dhoti / Sovale; sacred Godavari origin site.' },
-        { title: 'Grishneshwar & Ellora Caves', sub: 'Temple: 05:30 AM - 09:30 PM | Ellora: 06:00 AM - 06:00 PM', note: 'Traditional dress for inner sanctum. Please note Ellora Caves remain closed on Tuesdays.' },
-    ] : isInternational ? [
-        { title: 'Passport & Entry Formalities', sub: 'Minimum 6 Months Passport Validity Required', note: 'Carry printed return flights, hotel vouchers, and 2 blank passport pages for immigration.' },
-        { title: 'Currency & International Cards', sub: 'Local Currency & Forex Cards Widely Accepted', note: 'Enable international POS/ATM access before departure; exchange available at arrival hubs.' },
-        { title: 'Climate & Layered Packing', sub: 'Mountain & City Temperatures Differ Sharply', note: 'Pack thermal layers, a windproof jacket, UV sunglasses, and comfortable walking footwear.' },
-        { title: '24x7 Overseas Liaison Desk', sub: `Direct WhatsApp & Call Helpline: ${brandPhone}`, note: 'Dedicated English-speaking ground liaison active throughout your international journey.' },
-    ] : [
-        { title: 'Government Identity Protocol', sub: 'Original Photo ID Mandatory at Hotel Check-in', note: 'Original Aadhaar Card, Passport, or Driving License is required for all guests per hospitality regulations.' },
-        { title: 'Luggage & Cabin Comfort', sub: 'Standard Soft Bags / Medium Suitcases Recommended', note: 'Right-sized luggage ensures generous trunk fit and relaxed legroom throughout scenic drives.' },
-        { title: 'Hill Climate & Ghat Driving', sub: 'Cool Evenings in Hills & Smooth Uphill Pacing', note: 'Carry a light jacket for misty mornings; chauffeur optimizes AC briefly on steep ghat inclines for safety.' },
-        { title: 'Hotel Dining & Breakfast Timing', sub: 'Buffet Breakfast Served 07:30 AM - 10:00 AM', note: 'Early packed breakfast can be arranged with one evening prior notice at the hotel front desk.' },
-    ];
-
-    const optServices: string[][] = isPilgrimage ? [
-        ['Sacred Shrine VIP / Sugam Darshan Fast-Track Pass', 'Rs. 500 / Person'],
-        ['Special Vedic Pooja & Abhishek Priest Assistance', 'Rs. 1,500 / Family'],
-        ['Authorized Heritage Guide for Monument / Cave Complex', 'Rs. 1,800 / Group'],
-        ['Vehicle Upgrade to Luxury MPV (Innova Crysta / Hycross)', 'On Request'],
-    ] : isKerala ? [
-        ['Private Kumarakom / Alleppey Deluxe Houseboat Day Cruise (with Lunch)', 'Rs. 6,500 / Boat'],
-        ['Traditional Kathakali & Kalaripayattu Cultural Evening Show', 'Rs. 850 / Guest'],
-        ['Authentic Kerala Ayurvedic Rejuvenation Spa Session (60 Mins)', 'Rs. 2,500 / Guest'],
-        ['Vehicle Segment Upgrade (Sedan to Toyota Innova Crysta / SUV)', 'On Request'],
-    ] : isInternational ? [
-        ['Alpine Cable Car / Gondola Fast-Track VIP Upgrade', 'Rs. 1,800 / Person'],
-        ['Scenic Canyon / Mountain 4x4 Guided Excursion', 'Rs. 3,500 / Group'],
-        ['Traditional Cultural Dining & Folk Show Experience', 'Rs. 2,200 / Person'],
-        ['Dedicated English-Speaking Licensed Destination Guide', 'Rs. 2,800 / Day'],
-    ] : [
-        ['Private Professional Vacation Photographer (Half Day)', 'Rs. 4,500 / Session'],
-        ['Special Candlelight Dinner & Bespoke Culinary Setup', 'Rs. 3,500 / Couple'],
-        ['Local Certified Heritage Guide for Full-Day Sightseeing', 'Rs. 2,500 / Day'],
-        ['Vehicle Segment Upgrade (Sedan to Innova Crysta / SUV)', 'On Request'],
-    ];
-
-    const refSeed = tripDetails.id
-        ? String(tripDetails.id).slice(-6).toUpperCase()
-        : (cleanTitle(tripDetails.title || 'SHR').replace(/[^A-Z0-9]/gi, '').slice(0, 4).toUpperCase() || '2026');
+    const rawIdTail = tripDetails.id
+        ? String(tripDetails.id).replace(/[^A-Z0-9]/gi, '').slice(-6).toUpperCase()
+        : '';
+    const refSeed = rawIdTail && rawIdTail.length >= 3 && !/^TOTA|^CUST/i.test(rawIdTail)
+        ? rawIdTail
+        : sanitizedTitleInfo.refBase;
     const rawClientName = cleanText(tripDetails.clientName || '');
     const clientGreetingName = (!rawClientName || /^valued\s+client$/i.test(rawClientName))
         ? 'Our Esteemed Guest'
         : rawClientName;
+
+    const rawSpecEmail = cleanText(specialist?.email || '').trim();
+    const isPersonalWebmail = /@(gmail\.com|yahoo\.|hotmail\.|outlook\.|rediffmail\.|icloud\.com)$/i.test(rawSpecEmail);
+    const resolvedSpecialistEmail = (!rawSpecEmail || isPersonalWebmail) ? brandEmail : rawSpecEmail;
+    const resolvedSpecialistPhone = formatPhoneDisplay(specialist?.phone || brandPhone) || formatPhoneDisplay(brandPhone);
 
     return {
         doc,
@@ -1244,7 +1880,7 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         params,
         brandName,
         brandEmail,
-        brandPhone,
+        brandPhone: formatPhoneDisplay(brandPhone) || brandPhone,
         brandWebsite,
         bankName,
         bankAccountName,
@@ -1253,8 +1889,8 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         upiId,
         specialistName: cleanText(specialist?.name || 'Shrawello Holiday Desk'),
         specialistRole: cleanText(specialist?.role || 'Dedicated Travel Specialist'),
-        specialistPhone: cleanText(specialist?.phone || brandPhone),
-        specialistEmail: cleanText(specialist?.email || brandEmail),
+        specialistPhone: resolvedSpecialistPhone,
+        specialistEmail: resolvedSpecialistEmail,
         refCode: `REF: #SHR-${refSeed}`,
         issueDateStr: formatTodayDisplay(),
         clientGreetingName,
@@ -1285,6 +1921,7 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         isKerala,
         isPilgrimage,
         isMaharashtra,
+        isKashiCircuit,
         primaryFleetTitle,
         fullFleetCircuit,
         hotelRows,
@@ -1297,6 +1934,9 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         driveTips,
         advisoryCards,
         optServices,
+        showOptionalUpgrades,
+        paymentSchedule,
+        cancellationTiers,
         faqs: (faqs || []).filter((f) => f?.q && f?.a),
     };
 }

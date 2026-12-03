@@ -22,6 +22,7 @@ import { ClientLeadQuoteCard } from '../details/ClientLeadQuoteCard';
 import { CatalogMarketingCard } from '../details/CatalogMarketingCard';
 import { TermsTemplateModal } from '../details/TermsTemplateModal';
 import { MasterPlanImportModal } from '../details/MasterPlanImportModal';
+import { UpgradesAndPoliciesCard } from '../details/UpgradesAndPoliciesCard';
 
 interface Props {
     leadBrief?: LeadBriefContext | null;
@@ -735,6 +736,9 @@ export const StepTripDetails: React.FC<Props> = ({ leadBrief, onDone }) => {
                             />
                         </div>
                     </div>
+
+                    {/* Optional Upgrades, Payment Schedule & Cancellation Terms */}
+                    <UpgradesAndPoliciesCard masterLocations={masterLocations || []} />
 
                     {/* Mobile CTA */}
                     <div className="lg:hidden pt-2 pb-4">

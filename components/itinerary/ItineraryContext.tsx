@@ -9,7 +9,14 @@ import {
     DEFAULT_TAX_CONFIG,
     RoomSharingType,
     MealPlanCode,
+    ItineraryAddonItem,
+    PaymentScheduleStep,
+    CancellationPolicyTier,
 } from '../../types';
+import {
+    DEFAULT_CANCELLATION_TIERS,
+    DEFAULT_PAYMENT_SCHEDULE,
+} from '../../utils/itineraryPdfShared';
 import {
     DEFAULT_CURRENCY_RATES,
     CURRENCY_SYMBOLS as SHARED_CURRENCY_SYMBOLS,
@@ -19,6 +26,11 @@ import {
 } from '../../utils/currencyUtils';
 import { normalizeTimeTo24h, parseTimeToMinutes } from '../../utils/timeUtils';
 import { useSettings } from '../../context/SettingsContext';
+import {
+    SavedDraftSnapshot,
+    isMeaningfulDraft,
+    buildDuplicateTitle,
+} from '../../src/lib/itineraryDraftStorage';
 
 // --- Types ---
 
@@ -61,6 +73,18 @@ export interface ItineraryItem {
     toLocation?: string;
     airline?: string;
     flightNumber?: string;
+
+    // DMC / Supplier specifics (consumed by luxury PDF fleet & hotel tables)
+    hotelDetails?: {
+        hotelName?: string;
+        roomType?: string;
+        mealPlan?: string;
+        starRating?: string;
+    };
+    transportDetails?: {
+        vehicleType?: string;
+        serviceMode?: 'Private' | 'SIC' | 'Self-Drive';
+    };
 }
 
 export interface DayMeta {
@@ -109,6 +133,10 @@ export interface TripDetails {
     theme?: string;
     tag?: string;
     highlights?: string[];
+    addons?: ItineraryAddonItem[];
+    includeOptionalUpgrades?: boolean;
+    paymentSchedule?: PaymentScheduleStep[];
+    cancellationTiers?: CancellationPolicyTier[];
     isPublicCatalog?: boolean;    // False = Private client quote (Inactive), True = Active public catalog
     completedDays?: number[];     // Persisted day completion badges
 }
@@ -167,7 +195,7 @@ interface ItineraryContextType {
 
     // Derived
     editPackageId?: string;
-    setEditPackageId: (id: string) => void;
+    setEditPackageId: (id?: string) => void;
 
     // Actions
     setStep: (step: number) => void;
@@ -186,7 +214,8 @@ interface ItineraryContextType {
     updateTaxConfig: (config: Partial<TaxConfig>) => void;
     setPackageMarkup: (percent: number, flat: number) => void;
     applyCategoryMarkup: (type: ServiceType | 'all', percent: number) => void;
-    loadPackage: (pkg: any, masterLocations?: any[]) => void;
+    loadPackage: (pkg: any, masterLocations?: any[], options?: { asDuplicate?: boolean }) => void;
+    loadDraftSnapshot: (snapshot: SavedDraftSnapshot) => void;
     clearDraft: () => void;
     markSaved: () => void;
     setFaqs: React.Dispatch<React.SetStateAction<FAQItem[]>>;
@@ -267,6 +296,10 @@ const createDefaultTripDetails = (): TripDetails => ({
     theme: 'Custom',
     tag: '',
     highlights: [],
+    addons: [],
+    includeOptionalUpgrades: true,
+    paymentSchedule: DEFAULT_PAYMENT_SCHEDULE.map(s => ({ ...s })),
+    cancellationTiers: DEFAULT_CANCELLATION_TIERS.map(t => ({ ...t })),
     isPublicCatalog: false,
     completedDays: [],
 });
@@ -276,12 +309,15 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
 
     const savedDraft = useMemo(() => {
         try {
-            const scopedKey = getDraftStorageKey();
             const urlEditId = getUrlQueryParam('edit');
-            const raw = localStorage.getItem(scopedKey) || (!urlEditId ? localStorage.getItem('itinerary_draft') : null);
+            // Only auto-hydrate on mount when directly editing a specific package (?edit=<id>).
+            // Clean or lead-based opens show the startup launcher first without overwriting saved drafts.
+            if (!urlEditId) return null;
+            const scopedKey = getDraftStorageKey();
+            const raw = localStorage.getItem(scopedKey);
             if (!raw) return null;
             const parsed = JSON.parse(raw);
-            if (urlEditId && String(parsed?.editPackageId || '') !== String(urlEditId)) {
+            if (String(parsed?.editPackageId || '') !== String(urlEditId)) {
                 return null;
             }
             return parsed;
@@ -306,7 +342,11 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         }))
     );
     const [extraBuilderData, setExtraBuilderData] = useState<Record<string, any>>(savedDraft?.extraBuilderData || {});
-    const [tripDetails, setTripDetails] = useState<TripDetails>(savedDraft?.tripDetails || createDefaultTripDetails());
+    const [tripDetails, setTripDetails] = useState<TripDetails>(() =>
+        savedDraft?.tripDetails
+            ? { ...createDefaultTripDetails(), ...savedDraft.tripDetails }
+            : createDefaultTripDetails()
+    );
     const [isDirty, setIsDirty] = useState<boolean>(Boolean(savedDraft?.isDirty));
 
     // Merge global FX rates from SettingsContext with per-itinerary overrides
@@ -316,16 +356,13 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         ...(customFxRates || {}),
     }), [settings?.finance?.fxRates, customFxRates]);
 
-    // Auto-save to scoped localStorage (skip mismatched draft while ?edit=<id> is still hydrating)
+    // Auto-save to scoped localStorage only once the workspace holds real user changes
     useEffect(() => {
         const urlEditId = getUrlQueryParam('edit');
         if (urlEditId && String(editPackageId || '') !== String(urlEditId)) {
             return;
         }
-        const storageKey = editPackageId
-            ? `itinerary_draft_pkg_${editPackageId}`
-            : getDraftStorageKey();
-        const draft = {
+        const draft: SavedDraftSnapshot = {
             step,
             items,
             dayMeta,
@@ -339,7 +376,14 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             faqs,
             extraBuilderData,
             isDirty,
+            savedAt: new Date().toISOString(),
         };
+        if (!isMeaningfulDraft(draft)) {
+            return;
+        }
+        const storageKey = editPackageId
+            ? `itinerary_draft_pkg_${editPackageId}`
+            : getDraftStorageKey();
         try {
             localStorage.setItem(storageKey, JSON.stringify(draft));
         } catch {
@@ -789,8 +833,12 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         setIsDirty(false);
     }, []);
 
-    const loadPackage = useCallback((pkg: any, masterLocations?: any[]) => {
-        setEditPackageId(pkg.id);
+    const loadPackage = useCallback((pkg: any, masterLocations?: any[], options?: { asDuplicate?: boolean }) => {
+        const asDuplicate = Boolean(options?.asDuplicate);
+        const todayStr = new Date().toISOString().split('T')[0];
+
+        setEditPackageId(asDuplicate ? undefined : pkg.id);
+        setStep(1);
 
         const resolveLocId = (val?: string) => {
             if (!val) return '';
@@ -828,8 +876,8 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             setTripDetails({
                 ...createDefaultTripDetails(),
                 ...td,
-                title: td.title || pkg.title || '',
-                startDate: td.startDate || new Date().toISOString().split('T')[0],
+                title: asDuplicate ? buildDuplicateTitle(td.title || pkg.title) : (td.title || pkg.title || ''),
+                startDate: asDuplicate ? todayStr : (td.startDate || todayStr),
                 days: safeDays,
                 nights: safeNights,
                 destination: resolvedPrimaryDest || normalizedDestinations[0]?.locationId || '',
@@ -842,11 +890,23 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 theme: td.theme ?? pkg.theme ?? 'Custom',
                 tag: td.tag ?? pkg.tag ?? '',
                 highlights: Array.isArray(td.highlights) ? td.highlights : (pkg.highlights?.map((h: any) => h.label).filter(Boolean) || []),
-                isPublicCatalog: td.isPublicCatalog ?? (pkg.status === 'Active'),
-                completedDays: Array.isArray(td.completedDays) ? td.completedDays : [],
+                addons: Array.isArray(td.addons) && td.addons.length > 0 ? td.addons : (Array.isArray(pkg.addons) ? pkg.addons : []),
+                includeOptionalUpgrades: td.includeOptionalUpgrades ?? true,
+                paymentSchedule: Array.isArray(td.paymentSchedule) && td.paymentSchedule.length > 0
+                    ? td.paymentSchedule
+                    : DEFAULT_PAYMENT_SCHEDULE.map(s => ({ ...s })),
+                cancellationTiers: Array.isArray(td.cancellationTiers) && td.cancellationTiers.length > 0
+                    ? td.cancellationTiers
+                    : DEFAULT_CANCELLATION_TIERS.map(t => ({ ...t })),
+                clientName: asDuplicate ? '' : (td.clientName ?? pkg.client_name ?? ''),
+                clientId: asDuplicate ? '' : (td.clientId ?? pkg.client_id ?? ''),
+                itineraryStatus: asDuplicate ? 'Draft' : (td.itineraryStatus ?? pkg.itinerary_status ?? 'Draft'),
+                isPublicCatalog: asDuplicate ? false : (td.isPublicCatalog ?? (pkg.status === 'Active')),
+                completedDays: asDuplicate ? [] : (Array.isArray(td.completedDays) ? td.completedDays : []),
             });
             setItems((pkg.builderData.items || []).map((item: any, idx: number) => ({
                 ...item,
+                id: asDuplicate ? createSafeId('dup') : (item.id || createSafeId('itm')),
                 time: item.time ? normalizeTimeTo24h(item.time) : item.time,
                 order: item.order ?? idx,
                 sellPrice: calculateSellPrice(
@@ -869,7 +929,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             setPackageMarkupFlat(Number(pkg.builderData.packageMarkupFlat) || 0);
             setFaqsState((pkg.builderData.faqs || []).map((f: FAQItem, idx: number) => ({
                 ...f,
-                id: f.id || `faq-${idx}-${Date.now()}`,
+                id: asDuplicate ? `faq-${idx}-${Date.now()}` : (f.id || `faq-${idx}-${Date.now()}`),
             })));
 
             const {
@@ -901,8 +961,8 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
 
             setTripDetails({
                 ...createDefaultTripDetails(),
-                title: pkg.title || '',
-                startDate: new Date().toISOString().split('T')[0],
+                title: asDuplicate ? buildDuplicateTitle(pkg.title) : (pkg.title || ''),
+                startDate: todayStr,
                 days: safeDays,
                 nights: safeNights,
                 destination: resolvedDestId,
@@ -923,7 +983,11 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                 theme: pkg.theme || 'Custom',
                 tag: pkg.tag || '',
                 highlights: pkg.highlights?.map((h: any) => h.label).filter(Boolean) || [],
-                isPublicCatalog: pkg.status === 'Active',
+                addons: Array.isArray(pkg.addons) ? pkg.addons : [],
+                includeOptionalUpgrades: true,
+                paymentSchedule: DEFAULT_PAYMENT_SCHEDULE.map(s => ({ ...s })),
+                cancellationTiers: DEFAULT_CANCELLATION_TIERS.map(t => ({ ...t })),
+                isPublicCatalog: asDuplicate ? false : (pkg.status === 'Active'),
             });
 
             const restoredDayMeta: Record<number, DayMeta> = {};
@@ -942,7 +1006,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                         const quantity = Math.max(1, Number(safeItem.quantity) || 1);
                         newItems.push({
                             ...safeItem,
-                            id: safeItem.id || createSafeId('mig'),
+                            id: asDuplicate ? createSafeId('dup') : (safeItem.id || createSafeId('mig')),
                             day: dayNum,
                             time: safeItem.time ? normalizeTimeTo24h(safeItem.time) : safeItem.time,
                             netCost,
@@ -955,7 +1019,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
                     });
                 } else {
                     newItems.push({
-                        id: createSafeId('mig'),
+                        id: createSafeId(asDuplicate ? 'dup' : 'mig'),
                         type: 'activity',
                         day: dayNum,
                         title: dayObj.title || `Day ${dayNum}`,
@@ -984,7 +1048,46 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
             setFaqsState([]);
             setExtraBuilderData({});
         }
-        setIsDirty(false);
+        setIsDirty(asDuplicate);
+    }, []);
+
+    const loadDraftSnapshot = useCallback((snapshot: SavedDraftSnapshot) => {
+        if (!snapshot || typeof snapshot !== 'object') return;
+        const loadedTax = snapshot.taxConfig || DEFAULT_TAX_CONFIG;
+        setStep(snapshot.step || 1);
+        setEditPackageId(snapshot.editPackageId ? String(snapshot.editPackageId) : undefined);
+        setTripDetails({
+            ...createDefaultTripDetails(),
+            ...(snapshot.tripDetails || {}),
+        });
+        setItems((Array.isArray(snapshot.items) ? snapshot.items : []).map((item: any, idx: number) => ({
+            ...item,
+            id: item.id || createSafeId('drf'),
+            time: item.time ? normalizeTimeTo24h(item.time) : item.time,
+            order: item.order ?? idx,
+            sellPrice: calculateSellPrice(
+                Number(item.netCost) || 0,
+                Number(item.baseMarkupPercent) || 0,
+                Number(item.extraMarkupFlat) || 0,
+                Math.max(1, Number(item.quantity) || 1)
+            ),
+        })));
+        setDayMeta(snapshot.dayMeta || {});
+        setCurrencyState((snapshot.currency as CurrencyCode) || 'INR');
+        setCustomFxRates(snapshot.customFxRates || {});
+        setTaxConfig({
+            ...DEFAULT_TAX_CONFIG,
+            ...loadedTax,
+            taxMode: resolveTaxMode(loadedTax),
+        });
+        setPackageMarkupPercent(Number(snapshot.packageMarkupPercent) || 0);
+        setPackageMarkupFlat(Number(snapshot.packageMarkupFlat) || 0);
+        setFaqsState((Array.isArray(snapshot.faqs) ? snapshot.faqs : []).map((f: FAQItem, idx: number) => ({
+            ...f,
+            id: f.id || `faq-${idx}-${Date.now()}`,
+        })));
+        setExtraBuilderData(snapshot.extraBuilderData || {});
+        setIsDirty(snapshot.isDirty ?? true);
     }, []);
 
     const clearDraft = useCallback(() => {
@@ -1054,6 +1157,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         setPackageMarkup,
         applyCategoryMarkup,
         loadPackage,
+        loadDraftSnapshot,
         clearDraft,
         markSaved,
         formatCurrency,
@@ -1067,7 +1171,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         subtotal, totalNetCost, itemMarkupTotal, packageMarkupAmount, discountAmount, preTaxTotal, taxAmount, grandTotal,
         editPackageId, isDirty, updateTripDetails, addDay, removeDay, addItem, updateItem, removeItem, replaceAllItems,
         reorderItems, sortDayByTime, duplicateDay, getItemsForDay, getDayMeta, updateDayMeta, moveItem, setCurrency,
-        setCustomFxRate, updateTaxConfig, setPackageMarkup, applyCategoryMarkup, loadPackage, clearDraft, markSaved,
+        setCustomFxRate, updateTaxConfig, setPackageMarkup, applyCategoryMarkup, loadPackage, loadDraftSnapshot, clearDraft, markSaved,
         formatCurrency, convertCurrency, dayMeta, faqs, setFaqs, extraBuilderData,
     ]);
 

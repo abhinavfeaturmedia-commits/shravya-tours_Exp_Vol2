@@ -391,8 +391,17 @@ function detectDayTransitInfo(
   isArrival: boolean;
   isDeparture: boolean;
 } {
-  const isArrival = dayNum === 1 || /\b(arrival|airport\s*(?:pickup|pick-up|meet)|welcome\s*to|station\s*pickup)\b/i.test(dayTitle) || (items || []).some(i => /airport\s*pick|arrival/i.test(i.title || ''));
-  const isDeparture = dayNum === totalDays || /\b(departure|airport\s*drop|station\s*drop|farewell|tour\s*concludes)\b/i.test(dayTitle) || (items || []).some(i => /airport\s*drop|departure/i.test(i.title || ''));
+  const allItemTitles = (items || []).map((i) => i.title || '').join(' ');
+  const isArrival =
+    dayNum === 1 ||
+    /\b(airport\s*(?:pick-?up|meet)|station\s*pick-?up|welcome\s*to)\b/i.test(`${dayTitle} ${allItemTitles}`) ||
+    (dayNum === 1 && /\barrival\b/i.test(dayTitle));
+  const isDeparture =
+    dayNum === totalDays ||
+    (dayNum > 1 &&
+      /\b(airport\s*drop|station\s*drop|railway\s*drop|farewell|tour\s*concludes|check-?out\s*&\s*departure|departure\s+transfer)\b/i.test(
+        `${dayTitle} ${allItemTitles}`
+      ));
 
   // 1. Primary strategy: extract ordered known cities directly from the day title
   const titleCities = extractOrderedCitiesFromText(dayTitle, destinationsList);

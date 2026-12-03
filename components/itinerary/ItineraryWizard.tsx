@@ -10,8 +10,11 @@ import { StepReview } from './steps/StepReview';
 import { StepFAQs } from './steps/StepFAQs';
 import {
     MapPin, DollarSign, Send,
-    Save, ChevronLeft, ChevronRight, Sparkles, CalendarDays, Users, Tag, HelpCircle, Loader2, Globe, Lock
+    Save, ChevronLeft, ChevronRight, Sparkles, CalendarDays, Users, Tag, HelpCircle, Loader2, Globe, Lock, Layers
 } from 'lucide-react';
+import type { Package } from '../../types';
+import type { SavedBrowserDraftSummary } from '../../src/lib/itineraryDraftStorage';
+import { ItineraryLauncherModal } from './modals/ItineraryLauncherModal';
 import { confirmAction } from '../ui/ConfirmDialog';
 import { toast } from 'sonner';
 
@@ -58,10 +61,18 @@ interface WizardContentProps {
     leadBrief: LeadBriefContext | null;
     onSyncSavedUrl: (packageId: string) => void;
     onClearedUrlReset: () => void;
+    onOpenLauncher: () => void;
+    requestedPanel?: { panel: ActivePanel; nonce: number } | null;
 }
 
 // ─── Main Wizard Shell ────────────────────────────────────────────────────────
-const WizardContent: React.FC<WizardContentProps> = ({ leadBrief, onSyncSavedUrl, onClearedUrlReset }) => {
+const WizardContent: React.FC<WizardContentProps> = ({
+    leadBrief,
+    onSyncSavedUrl,
+    onClearedUrlReset,
+    onOpenLauncher,
+    requestedPanel,
+}) => {
     const {
         tripDetails,
         updateTripDetails,
@@ -83,6 +94,12 @@ const WizardContent: React.FC<WizardContentProps> = ({ leadBrief, onSyncSavedUrl
     const [activePanel, setActivePanel] = useState<ActivePanel>(() => (
         editPackageId || items.length > 0 ? 'board' : 'details'
     ));
+
+    useEffect(() => {
+        if (requestedPanel?.panel) {
+            setActivePanel(requestedPanel.panel);
+        }
+    }, [requestedPanel]);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [editingTitle, setEditingTitle] = useState(false);
     const titleRef = useRef<HTMLInputElement>(null);
@@ -220,6 +237,16 @@ const WizardContent: React.FC<WizardContentProps> = ({ leadBrief, onSyncSavedUrl
                             {formatCurrency(grandTotal)}
                         </span>
                     </div>
+
+                    <button
+                        type="button"
+                        onClick={onOpenLauncher}
+                        className="text-xs font-bold px-2.5 md:px-3 py-2 rounded-lg bg-stone-100 text-stone-700 hover:bg-stone-200 transition-all flex items-center gap-1.5"
+                        title="Open New / Old Drafts / Duplicate Package launcher"
+                    >
+                        <Layers size={14} className="text-indigo-600" />
+                        <span className="hidden md:inline">Drafts &amp; Clone</span>
+                    </button>
 
                     <button
                         type="button"
@@ -382,6 +409,50 @@ const WizardContent: React.FC<WizardContentProps> = ({ leadBrief, onSyncSavedUrl
     );
 };
 
+const buildLeadPrefillUpdates = (lead: any, masterLocations: any[], attachOnlyClientAndPax: boolean) => {
+    let computedDays = 4;
+    if (lead.startDate && lead.endDate) {
+        const s = new Date(lead.startDate);
+        const e = new Date(lead.endDate);
+        if (!Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime()) && e >= s) {
+            const diffDays = Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+            if (diffDays >= 1 && diffDays <= 45) computedDays = diffDays;
+        }
+    }
+    const computedNights = Math.max(0, computedDays - 1);
+    const todayStr = new Date().toISOString().split('T')[0];
+
+    const clientFields = {
+        clientName: lead.name,
+        clientId: lead.id,
+        startDate: lead.startDate || todayStr,
+        adults: lead.paxAdult !== undefined ? lead.paxAdult : 2,
+        children: lead.paxChild !== undefined ? lead.paxChild : 0,
+        itineraryStatus: 'Draft' as const,
+        isPublicCatalog: false,
+    };
+
+    if (attachOnlyClientAndPax) {
+        return clientFields;
+    }
+
+    const rawDest = (lead.destination || '').trim().toLowerCase();
+    const matchedLoc = rawDest
+        ? (masterLocations || []).find(
+            l => l.name.toLowerCase() === rawDest || rawDest.includes(l.name.toLowerCase()) || l.name.toLowerCase().includes(rawDest)
+        )
+        : undefined;
+
+    return {
+        ...clientFields,
+        title: `${computedNights}N/${computedDays}D ${lead.destination || 'Custom'} Quote — ${lead.name}`.trim(),
+        destination: matchedLoc?.name || lead.destination || '',
+        destinations: matchedLoc ? [{ locationId: matchedLoc.id, nights: computedNights, order: 0 }] : undefined,
+        days: computedDays,
+        nights: computedNights,
+    };
+};
+
 // ─── Named export wrapper (handles edit-mode loading & lead context prefill) ──
 export const ItineraryWizard: React.FC = () => {
     const [searchParams, setSearchParams] = useSearchParams();
@@ -389,7 +460,7 @@ export const ItineraryWizard: React.FC = () => {
     const leadId = searchParams.get('leadId');
 
     const { packages, masterLocations, leads } = useData();
-    const { loadPackage, updateTripDetails } = useItinerary();
+    const { loadPackage, loadDraftSnapshot, clearDraft, updateTripDetails } = useItinerary();
 
     const packagesRef = useRef(packages);
     const masterLocationsRef = useRef(masterLocations);
@@ -397,12 +468,38 @@ export const ItineraryWizard: React.FC = () => {
     masterLocationsRef.current = masterLocations;
 
     const loadedLeadIdRef = useRef<string | null>(null);
+    const skipNextEditFetchRef = useRef<string | null>(null);
+    const skipLauncherOnClearRef = useRef<boolean>(false);
+    const prevEditIdRef = useRef<string | null>(editId);
+
     const [leadBrief, setLeadBrief] = useState<LeadBriefContext | null>(null);
     const [isLoadingPackage, setIsLoadingPackage] = useState<boolean>(() => Boolean(editId));
+    const [showLauncher, setShowLauncher] = useState<boolean>(() => !editId);
+    const [requestedPanel, setRequestedPanel] = useState<{ panel: ActivePanel; nonce: number } | null>(null);
+
+    const switchPanel = (panel: ActivePanel) => {
+        setRequestedPanel(prev => ({ panel, nonce: (prev?.nonce || 0) + 1 }));
+    };
+
+    // Re-open launcher when navigating cleanly from ?edit=<id> back to /admin/itinerary-builder
+    useEffect(() => {
+        if (editId) {
+            setShowLauncher(false);
+        } else if (prevEditIdRef.current && !skipLauncherOnClearRef.current) {
+            setShowLauncher(true);
+        }
+        skipLauncherOnClearRef.current = false;
+        prevEditIdRef.current = editId;
+    }, [editId]);
 
     // Load full package record when ?edit=<id> is present
     useEffect(() => {
         if (!editId) {
+            setIsLoadingPackage(false);
+            return;
+        }
+        if (skipNextEditFetchRef.current === editId) {
+            skipNextEditFetchRef.current = null;
             setIsLoadingPackage(false);
             return;
         }
@@ -439,48 +536,14 @@ export const ItineraryWizard: React.FC = () => {
         };
     }, [editId, loadPackage]);
 
-    // Prefill full route, nights, and Lead Brief context from ?leadId=<id>
+    // Populate Lead Brief metadata when ?leadId=<id> is active
     useEffect(() => {
-        if (editId || !leadId || leads.length === 0) return;
-        if (loadedLeadIdRef.current === leadId) return;
-
+        if (editId || !leadId || leads.length === 0) {
+            if (!leadId) setLeadBrief(null);
+            return;
+        }
         const lead = leads.find(l => String(l.id) === String(leadId));
         if (!lead) return;
-
-        loadedLeadIdRef.current = leadId;
-
-        let computedDays = 4;
-        if (lead.startDate && lead.endDate) {
-            const s = new Date(lead.startDate);
-            const e = new Date(lead.endDate);
-            if (!Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime()) && e >= s) {
-                const diffDays = Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-                if (diffDays >= 1 && diffDays <= 45) computedDays = diffDays;
-            }
-        }
-        const computedNights = Math.max(0, computedDays - 1);
-
-        const rawDest = (lead.destination || '').trim().toLowerCase();
-        const matchedLoc = rawDest
-            ? masterLocationsRef.current.find(
-                l => l.name.toLowerCase() === rawDest || rawDest.includes(l.name.toLowerCase()) || l.name.toLowerCase().includes(rawDest)
-            )
-            : undefined;
-
-        updateTripDetails({
-            title: `${computedNights}N/${computedDays}D ${lead.destination || 'Custom'} Quote — ${lead.name}`.trim(),
-            destination: matchedLoc?.name || lead.destination || '',
-            destinations: matchedLoc ? [{ locationId: matchedLoc.id, nights: computedNights, order: 0 }] : undefined,
-            days: computedDays,
-            nights: computedNights,
-            clientName: lead.name,
-            clientId: lead.id,
-            startDate: lead.startDate || new Date().toISOString().split('T')[0],
-            adults: lead.paxAdult !== undefined ? lead.paxAdult : 2,
-            children: lead.paxChild !== undefined ? lead.paxChild : 0,
-            itineraryStatus: 'Draft',
-            isPublicCatalog: false,
-        });
 
         setLeadBrief({
             id: String(lead.id),
@@ -492,7 +555,106 @@ export const ItineraryWizard: React.FC = () => {
             endDate: lead.endDate,
             pax: lead.pax || `${lead.paxAdult ?? 2} Adults${lead.paxChild ? `, ${lead.paxChild} Children` : ''}`,
         });
-    }, [editId, leadId, leads, updateTripDetails]);
+    }, [editId, leadId, leads]);
+
+    const applyLeadToWorkspace = (attachOnlyClientAndPax: boolean) => {
+        if (!leadId) return;
+        const lead = leads.find(l => String(l.id) === String(leadId));
+        if (!lead) return;
+        loadedLeadIdRef.current = leadId;
+        updateTripDetails(buildLeadPrefillUpdates(lead, masterLocationsRef.current || [], attachOnlyClientAndPax));
+    };
+
+    const handleLauncherBuildNew = async (hasConflictingDraft: boolean) => {
+        if (hasConflictingDraft) {
+            const ok = await confirmAction({
+                title: 'Start Blank Itinerary?',
+                message: 'You already have an unsaved browser draft in progress. Starting blank will clear that unsaved draft — or click Cancel to resume it from Old Drafts.',
+                confirmLabel: 'Clear & Start New',
+                cancelLabel: 'Cancel',
+                tone: 'warning',
+            });
+            if (!ok) return;
+        }
+
+        clearDraft();
+        if (editId) {
+            skipLauncherOnClearRef.current = true;
+            setSearchParams(leadId ? { leadId } : {}, { replace: true });
+        }
+        if (leadId) {
+            applyLeadToWorkspace(false);
+        }
+        setShowLauncher(false);
+        switchPanel('details');
+    };
+
+    const handleLauncherDismiss = () => {
+        if (leadId && !loadedLeadIdRef.current) {
+            applyLeadToWorkspace(false);
+        }
+        setShowLauncher(false);
+    };
+
+    const handleResumeBrowserDraft = (draft: SavedBrowserDraftSummary) => {
+        loadDraftSnapshot(draft.snapshot);
+
+        if (draft.kind === 'package' && draft.packageId) {
+            skipNextEditFetchRef.current = draft.packageId;
+            setSearchParams({ edit: draft.packageId }, { replace: true });
+        } else if (draft.kind === 'lead' && draft.leadId) {
+            loadedLeadIdRef.current = draft.leadId;
+            setSearchParams({ leadId: draft.leadId }, { replace: true });
+        } else if (editId || leadId) {
+            skipLauncherOnClearRef.current = true;
+            setSearchParams({}, { replace: true });
+        }
+
+        setShowLauncher(false);
+        switchPanel(draft.itemCount > 0 ? 'board' : 'details');
+        toast.success(`Resumed draft: ${draft.title}`);
+    };
+
+    const handleResumeDbDraft = async (pkg: Package) => {
+        try {
+            const fullPkg = (await api.getPackageById(pkg.id).catch(() => null)) || pkg;
+            loadPackage(fullPkg, masterLocationsRef.current || []);
+            skipNextEditFetchRef.current = pkg.id;
+            setSearchParams({ edit: pkg.id }, { replace: true });
+            setShowLauncher(false);
+            const hasItems = Array.isArray(fullPkg.builderData?.items) && fullPkg.builderData.items.length > 0;
+            switchPanel(hasItems ? 'board' : 'details');
+            toast.success(`Opened saved draft: ${pkg.title}`);
+        } catch (err) {
+            console.error('[ItineraryWizard] Failed to open draft package:', err);
+            toast.error('Could not load draft package details.');
+        }
+    };
+
+    const handleDuplicatePackage = async (pkg: Package) => {
+        try {
+            const fullPkg = (await api.getPackageById(pkg.id).catch(() => null)) || pkg;
+            if (!fullPkg.builderData) {
+                toast.info(`Copied summary itinerary for "${pkg.title}". Review days & pricing before saving.`);
+            }
+            loadPackage(fullPkg, masterLocationsRef.current || [], { asDuplicate: true });
+
+            if (editId) {
+                skipLauncherOnClearRef.current = true;
+                setSearchParams(leadId ? { leadId } : {}, { replace: true });
+            }
+            if (leadId) {
+                applyLeadToWorkspace(true);
+            }
+
+            setShowLauncher(false);
+            switchPanel('details');
+            toast.success(`Duplicated "${pkg.title}" as a fresh copy`);
+        } catch (err) {
+            console.error('[ItineraryWizard] Failed to duplicate package:', err);
+            toast.error('Could not duplicate package. Please try again.');
+        }
+    };
 
     if (isLoadingPackage) {
         return (
@@ -507,20 +669,38 @@ export const ItineraryWizard: React.FC = () => {
     }
 
     return (
-        <WizardContent
-            leadBrief={leadBrief}
-            onSyncSavedUrl={(savedId) => {
-                if (editId !== savedId) {
-                    setSearchParams({ edit: savedId }, { replace: true });
-                }
-            }}
-            onClearedUrlReset={() => {
-                loadedLeadIdRef.current = null;
-                setLeadBrief(null);
-                if (editId || leadId) {
-                    setSearchParams({}, { replace: true });
-                }
-            }}
-        />
+        <>
+            <WizardContent
+                leadBrief={leadBrief}
+                onOpenLauncher={() => setShowLauncher(true)}
+                requestedPanel={requestedPanel}
+                onSyncSavedUrl={(savedId) => {
+                    if (editId !== savedId) {
+                        skipNextEditFetchRef.current = savedId;
+                        setSearchParams({ edit: savedId }, { replace: true });
+                    }
+                }}
+                onClearedUrlReset={() => {
+                    loadedLeadIdRef.current = null;
+                    setLeadBrief(null);
+                    if (editId || leadId) {
+                        skipLauncherOnClearRef.current = true;
+                        setSearchParams({}, { replace: true });
+                    }
+                }}
+            />
+
+            <ItineraryLauncherModal
+                isOpen={showLauncher}
+                onClose={handleLauncherDismiss}
+                leadBrief={leadBrief}
+                packages={packages}
+                masterLocations={masterLocations}
+                onBuildNew={handleLauncherBuildNew}
+                onResumeBrowserDraft={handleResumeBrowserDraft}
+                onResumeDbDraft={handleResumeDbDraft}
+                onDuplicatePackage={handleDuplicatePackage}
+            />
+        </>
     );
 };

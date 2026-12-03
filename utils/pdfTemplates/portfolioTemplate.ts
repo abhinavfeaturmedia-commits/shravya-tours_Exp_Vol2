@@ -13,6 +13,7 @@ import {
     drawDiamondAccent,
     drawSnapshotIcon,
     savePreparedItineraryPdf,
+    toTitleCase,
 } from '../itineraryPdfShared';
 
 export function renderPortfolioTemplate(ctx: PreparedItineraryContext): void {
@@ -68,6 +69,9 @@ export function renderPortfolioTemplate(ctx: PreparedItineraryContext): void {
         driveTips,
         advisoryCards,
         optServices,
+        showOptionalUpgrades,
+        paymentSchedule,
+        cancellationTiers,
         faqs,
     } = ctx;
 
@@ -82,6 +86,7 @@ export function renderPortfolioTemplate(ctx: PreparedItineraryContext): void {
         inkMuted: THEME.inkMuted,
         headerSubtitle: 'BESPOKE HOLIDAYS & CURATED EXPERIENCES',
         rightBadgeTitle: 'BESPOKE LUXURY ITINERARY PORTFOLIO',
+        useCompactContinuationHeader: true,
     });
 
     // =========================================================================
@@ -165,7 +170,7 @@ export function renderPortfolioTemplate(ctx: PreparedItineraryContext): void {
     doc.setFont(activeFont, 'normal');
     doc.setFontSize(8.2);
     doc.setTextColor(...THEME.inkMid);
-    const welcomeText = `Thank you for choosing ${brandName} as your travel partner for "${cleanTitle(tripDetails.title || routeString)}". Below is your tailored itinerary portfolio covering handpicked stays, private mobility, day-by-day experiences, and transparent pricing.`;
+    const welcomeText = `Thank you for choosing ${brandName} as your travel partner for "${toTitleCase(displayTitle)}". Below is your tailored itinerary portfolio covering handpicked stays, private mobility, day-by-day experiences, and transparent pricing.`;
     const wrappedWelcome = doc.splitTextToSize(welcomeText, contentW);
     doc.text(wrappedWelcome, margin, y);
     y += (wrappedWelcome.length * 3.7) + 3.5;
@@ -900,51 +905,69 @@ export function renderPortfolioTemplate(ctx: PreparedItineraryContext): void {
 
     y += investH + 5.5;
 
-    doc.setFont(activeFont, 'bold');
-    doc.setFontSize(8.8);
-    doc.setTextColor(...THEME.ink);
-    doc.text('Curated Optional Concierge & Experience Upgrades', margin, y);
-    y += 2.8;
+    if (showOptionalUpgrades && optServices.length > 0) {
+        doc.setFont(activeFont, 'bold');
+        doc.setFontSize(8.8);
+        doc.setTextColor(...THEME.ink);
+        doc.text('Curated Optional Concierge & Experience Upgrades', margin, y);
+        y += 2.8;
 
-    autoTable(doc, {
-        startY: y,
-        margin: { left: margin, right: margin },
-        theme: 'grid',
-        pageBreak: 'avoid',
-        head: [['Curated Optional Experience / Service', 'Investment / Rate']],
-        body: optServices,
-        styles: {
-            fontSize: 7.6,
-            font: activeFont,
-            textColor: THEME.inkMid,
-            cellPadding: 2.3,
-            lineColor: THEME.borderSoft,
-            lineWidth: 0.25,
-            valign: 'middle',
-        },
-        headStyles: {
-            fillColor: THEME.ink,
-            textColor: THEME.white,
-            font: activeFont,
-            fontStyle: 'bold',
-            fontSize: 7.7,
-            cellPadding: 2.3,
-            valign: 'middle',
-        },
-        alternateRowStyles: { fillColor: THEME.ivory },
-        columnStyles: {
-            0: { cellWidth: 'auto', fontStyle: 'normal' },
-            1: { cellWidth: 48, halign: 'center', font: activeFont, fontStyle: 'bold', textColor: THEME.goldDeep },
-        },
-        didParseCell: (data) => {
-            if (data.section === 'head' && data.column.index === 1) {
-                data.cell.styles.halign = 'center';
-            }
-        },
+        autoTable(doc, {
+            startY: y,
+            margin: { left: margin, right: margin },
+            theme: 'grid',
+            pageBreak: 'avoid',
+            head: [['Curated Optional Experience / Service', 'Investment / Rate']],
+            body: optServices,
+            styles: {
+                fontSize: 7.6,
+                font: activeFont,
+                textColor: THEME.inkMid,
+                cellPadding: 2.3,
+                lineColor: THEME.borderSoft,
+                lineWidth: 0.25,
+                valign: 'middle',
+            },
+            headStyles: {
+                fillColor: THEME.ink,
+                textColor: THEME.white,
+                font: activeFont,
+                fontStyle: 'bold',
+                fontSize: 7.7,
+                cellPadding: 2.3,
+                valign: 'middle',
+            },
+            alternateRowStyles: { fillColor: THEME.ivory },
+            columnStyles: {
+                0: { cellWidth: 'auto', fontStyle: 'normal' },
+                1: { cellWidth: 48, halign: 'center', font: activeFont, fontStyle: 'bold', textColor: THEME.goldDeep },
+            },
+            didParseCell: (data) => {
+                if (data.section === 'head' && data.column.index === 1) {
+                    data.cell.styles.halign = 'center';
+                }
+            },
+        });
+        y = (doc as any).lastAutoTable.finalY + 5.5;
+    }
+
+    const bankDetailsRaw = [
+        { label: 'Bank Name:', value: bankName, accent: false },
+        { label: 'Beneficiary:', value: bankAccountName, accent: false },
+        { label: 'Account No:', value: bankAccountNumber, accent: true },
+        { label: 'IFSC Code:', value: bankIfsc, accent: true },
+        { label: 'UPI ID:', value: upiId, accent: true },
+    ];
+    const pBankMaxW = Math.max(70, contentW - 72);
+    const pBankMeasured = bankDetailsRaw.map((bd) => {
+        doc.setFont(activeFont, bd.accent ? 'bold' : mediumStyle);
+        doc.setFontSize(7.4);
+        const valLines = doc.splitTextToSize(bd.value, pBankMaxW);
+        return { ...bd, valLines, rowH: (valLines.length * 3.5) + 1.2 };
     });
-    y = (doc as any).lastAutoTable.finalY + 5.5;
+    const bankCardH = Math.max(35, pBankMeasured.reduce((acc, r) => acc + r.rowH, 12.2) + 2.5);
+    y = tools.ensureSpace(y, bankCardH + 5.5);
 
-    const bankCardH = 35;
     doc.setFillColor(...THEME.white);
     doc.setDrawColor(...THEME.border);
     doc.setLineWidth(0.3);
@@ -958,22 +981,16 @@ export function renderPortfolioTemplate(ctx: PreparedItineraryContext): void {
     doc.setTextColor(...THEME.ink);
     doc.text('Official Bank Transfer & UPI Payment Hub', margin + 11.2, y + 6.8);
 
-    const bankDetails = [
-        { label: 'Bank Name:', value: bankName, accent: false },
-        { label: 'Beneficiary:', value: bankAccountName, accent: false },
-        { label: 'Account No:', value: bankAccountNumber, accent: true },
-        { label: 'IFSC Code:', value: bankIfsc, accent: true },
-        { label: 'UPI ID:', value: upiId, accent: true },
-    ];
-    bankDetails.forEach((bd, bIdx) => {
-        const by = y + 12.2 + (bIdx * 4.5);
+    let pBankY = y + 12.2;
+    pBankMeasured.forEach((bd) => {
         doc.setFont(activeFont, 'bold');
         doc.setFontSize(7.4);
         doc.setTextColor(...THEME.inkMuted);
-        doc.text(bd.label, margin + 7.5, by);
+        doc.text(bd.label, margin + 7.5, pBankY);
         doc.setFont(activeFont, bd.accent ? 'bold' : mediumStyle);
         doc.setTextColor(...(bd.accent ? THEME.goldDeep : THEME.ink));
-        doc.text(bd.value, margin + 35.5, by);
+        doc.text(bd.valLines, margin + 35.5, pBankY);
+        pBankY += bd.rowH;
     });
 
     if (bankQrBase64) {
@@ -995,62 +1012,74 @@ export function renderPortfolioTemplate(ctx: PreparedItineraryContext): void {
 
     y += bankCardH + 5.5;
 
+    y = tools.ensureSpace(y, 40);
     doc.setFont(activeFont, 'bold');
     doc.setFontSize(8.8);
     doc.setTextColor(...THEME.ink);
     doc.text('Payment Schedule & Cancellation Policy', margin, y);
     y += 3.0;
 
-    const schedW = (contentW - 3) / 2;
-    const schedH = 12.0;
-    [
-        { title: '1. Advance Booking Token (25%)', sub: 'Secures hotel room allocations & dedicated private fleet immediately.' },
-        { title: '2. Balance Settlement (75%)', sub: 'Payable 15 days prior to departure before final voucher dispatch.' },
-    ].forEach((pm, pIdx) => {
-        const sx = margin + (pIdx * (schedW + 3));
-        doc.setFillColor(...THEME.goldTint);
-        doc.setDrawColor(...THEME.border);
-        doc.setLineWidth(0.25);
-        doc.roundedRect(sx, y, schedW, schedH, 1.2, 1.2, 'FD');
-        doc.setFont(activeFont, 'bold');
-        doc.setFontSize(7.4);
-        doc.setTextColor(...THEME.goldDeep);
-        doc.text(pm.title, sx + 3.5, y + 5.0);
-        doc.setFont(activeFont, 'normal');
-        doc.setFontSize(6.8);
-        doc.setTextColor(...THEME.inkMid);
-        doc.text(pm.sub, sx + 3.5, y + 9.4, { maxWidth: schedW - 7 });
-    });
+    const pSchedCols = paymentSchedule.length === 1 ? 1 : paymentSchedule.length === 3 ? 3 : 2;
+    const pSchedGap = 3;
+    const schedW = (contentW - (pSchedGap * (pSchedCols - 1))) / pSchedCols;
+    for (let i = 0; i < paymentSchedule.length; i += pSchedCols) {
+        const rowItems = paymentSchedule.slice(i, i + pSchedCols);
+        const measured = rowItems.map((pm) => {
+            doc.setFont(activeFont, 'normal');
+            doc.setFontSize(7.0);
+            const lines = doc.splitTextToSize(pm.description, schedW - 7).slice(0, 3);
+            return { pm, lines, h: Math.max(12.5, 8.8 + (lines.length * 3.3)) };
+        });
+        const rowH = Math.max(...measured.map((m) => m.h));
+        measured.forEach((m, pIdx) => {
+            const sx = margin + (pIdx * (schedW + pSchedGap));
+            doc.setFillColor(...THEME.goldTint);
+            doc.setDrawColor(...THEME.border);
+            doc.setLineWidth(0.25);
+            doc.roundedRect(sx, y, schedW, rowH, 1.2, 1.2, 'FD');
+            doc.setFont(activeFont, 'bold');
+            doc.setFontSize(7.4);
+            doc.setTextColor(...THEME.goldDeep);
+            doc.text(m.pm.title, sx + 3.5, y + 5.0, { maxWidth: schedW - 7 });
+            doc.setFont(activeFont, 'normal');
+            doc.setFontSize(7.0);
+            doc.setTextColor(...THEME.inkMid);
+            doc.text(m.lines, sx + 3.5, y + 9.2);
+        });
+        y += rowH + 3.0;
+    }
 
-    y += schedH + 3.0;
-
-    const cancelW = (contentW - 6) / 4;
-    const cancelH = 17.0;
-    [
-        { days: '30+ Days Before', fee: '10% Fee', sub: 'Standard service fee', col: THEME.forest },
-        { days: '15 - 29 Days', fee: '25% Cancellation', sub: 'Of total package value', col: THEME.goldDeep },
-        { days: '7 - 14 Days', fee: '50% Cancellation', sub: 'Of total package value', col: THEME.amberDeep },
-        { days: 'Under 7 Days', fee: '100% Non-refundable', sub: 'Or No-show', col: THEME.roseDeep },
-    ].forEach((ct, cIdx) => {
-        const cx = margin + (cIdx * (cancelW + 2));
+    const pToneMap = {
+        emerald: THEME.forest,
+        ocean: THEME.goldDeep,
+        amber: THEME.amberDeep,
+        rose: THEME.roseDeep,
+    } as const;
+    const pCancelCount = cancellationTiers.length;
+    const pCancelGap = 2;
+    const cancelW = (contentW - (pCancelGap * (pCancelCount - 1))) / pCancelCount;
+    const cancelH = 17.5;
+    cancellationTiers.forEach((ct, cIdx) => {
+        const cx = margin + (cIdx * (cancelW + pCancelGap));
+        const col = pToneMap[ct.tone] || THEME.goldDeep;
         doc.setFillColor(...THEME.ivory);
         doc.setDrawColor(...THEME.border);
         doc.setLineWidth(0.25);
         doc.roundedRect(cx, y, cancelW, cancelH, 1.2, 1.2, 'FD');
-        doc.setFillColor(ct.col[0], ct.col[1], ct.col[2]);
+        doc.setFillColor(col[0], col[1], col[2]);
         doc.rect(cx + 3.0, y + 1.2, cancelW - 6.0, 0.7, 'F');
         doc.setFont(activeFont, 'bold');
-        doc.setFontSize(6.8);
+        doc.setFontSize(6.9);
         doc.setTextColor(...THEME.inkMuted);
-        doc.text(ct.days, cx + (cancelW / 2), y + 5.8, { align: 'center' });
+        doc.text(ct.windowLabel, cx + (cancelW / 2), y + 5.8, { align: 'center', maxWidth: cancelW - 4 });
         doc.setFont(activeFont, 'bold');
         doc.setFontSize(7.8);
-        doc.setTextColor(ct.col[0], ct.col[1], ct.col[2]);
-        doc.text(ct.fee, cx + (cancelW / 2), y + 10.6, { align: 'center' });
+        doc.setTextColor(col[0], col[1], col[2]);
+        doc.text(ct.feeLabel, cx + (cancelW / 2), y + 10.6, { align: 'center', maxWidth: cancelW - 4 });
         doc.setFont(activeFont, 'normal');
-        doc.setFontSize(6.4);
+        doc.setFontSize(6.6);
         doc.setTextColor(...THEME.inkMid);
-        doc.text(ct.sub, cx + (cancelW / 2), y + 14.6, { align: 'center' });
+        doc.text(ct.subLabel || '', cx + (cancelW / 2), y + 14.6, { align: 'center', maxWidth: cancelW - 4 });
     });
 
     y += cancelH + 5.5;
@@ -1066,7 +1095,7 @@ export function renderPortfolioTemplate(ctx: PreparedItineraryContext): void {
     const stepW = (contentW - (stepGap * 2)) / 3;
     const stepH = 18.0;
     [
-        { num: '01', title: 'Advance Deposit', desc: '25% token payment locks hotel rooms & dedicated private fleet.' },
+        { num: '01', title: 'Advance Deposit', desc: 'Pay advance booking amount to lock hotel rooms & dedicated private fleet.' },
         { num: '02', title: 'Official Vouchers', desc: 'Hotel confirmation vouchers & final itinerary dispatched in 24 hrs.' },
         { num: '03', title: 'Chauffeur & Concierge', desc: 'Driver contact & 24/7 trip manager assigned 24 hrs prior to travel.' },
     ].forEach((st, sIdx) => {

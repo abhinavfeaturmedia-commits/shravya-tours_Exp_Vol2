@@ -72,7 +72,7 @@ app.use((req, res, next) => {
 // Restricted origin CORS
 app.use(configureCors());
 app.use(compression({ threshold: 1024 })); // Gzip responses > 1KB — reduces JSON payloads by 70-90%
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '20mb' }));
 
 // ─── KYC Document Privacy Gate (Anti-PII Exposure) ───
 // Intercepts /uploads/kyc/* before express.static to prevent unauthenticated access to passports & IDs
@@ -1214,6 +1214,30 @@ async function callOpenRouterAI(messages, systemPrompt) {
     throw lastError || new Error("All AI models in the queue failed.");
 }
 
+// Normalize single or multi-page image/document attachments for AI providers
+function normalizeAiMediaAttachments(imageBase64 = '', mimeType = 'image/jpeg', images = []) {
+    const rawList = [];
+    if (Array.isArray(images) && images.length > 0) {
+        images.slice(0, 10).forEach(entry => {
+            if (typeof entry === 'string' && entry.trim()) {
+                rawList.push({ data: entry.trim(), mime: mimeType });
+            } else if (entry && typeof entry === 'object' && typeof entry.base64 === 'string' && entry.base64.trim()) {
+                rawList.push({ data: entry.base64.trim(), mime: entry.mimeType || mimeType });
+            }
+        });
+    } else if (typeof imageBase64 === 'string' && imageBase64.trim()) {
+        rawList.push({ data: imageBase64.trim(), mime: mimeType });
+    }
+
+    return rawList
+        .map(({ data, mime }) => {
+            const cleanBase64 = data.includes(',') ? (data.split(',')[1] || '') : data;
+            const detectedMime = data.match(/data:([^;]+);/)?.[1] || mime || 'image/jpeg';
+            return { cleanBase64, detectedMime };
+        })
+        .filter(item => Boolean(item.cleanBase64));
+}
+
 // Unified server-side AI completion helper for Itinerary Builder, Marketing, Invoices & CRM
 // Keeps OpenRouter / Gemini API keys strictly on the backend.
 async function callAiCompletion({
@@ -1225,19 +1249,51 @@ async function callAiCompletion({
     maxTokens = 3500,
     imageBase64 = '',
     mimeType = 'image/jpeg',
+    images = [],
     timeoutMs = 25000,
+    totalDeadlineMs = 95000,
+    signal,
 }) {
+    const throwIfCancelled = () => {
+        if (signal?.aborted) {
+            const abortErr = new Error('Client disconnected.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
+    };
+    throwIfCancelled();
+
     const config = await getOpenRouterConfig();
     const apiKey = String(config.apiKey || process.env.OPENROUTER_API_KEY || '').trim();
     const defaultModel = String(config.defaultModel || 'openrouter/free').trim() || 'openrouter/free';
-    const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 25000, 5000), 60000);
-    const hasImage = Boolean(imageBase64);
+    const perAttemptTimeout = Math.min(Math.max(Number(timeoutMs) || 25000, 5000), 65000);
+    const clampedMaxTokens = Math.min(Math.max(Number(maxTokens) || 3500, 256), 16384);
+    const totalWindowMs = Math.min(Math.max(Number(totalDeadlineMs) || 95000, 10000), 120000);
+    const deadlineAt = Date.now() + totalWindowMs;
+    const geminiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '';
+    // Reserve >= 20s before totalDeadlineMs whenever direct Gemini is configured so slow OpenRouter retries never starve fallback
+    const reservedGeminiBudgetMs = geminiKey ? Math.min(22000, Math.max(8000, Math.round(totalWindowMs * 0.3))) : 0;
+    const openRouterCutoffAt = deadlineAt - reservedGeminiBudgetMs;
+
+    const attachments = normalizeAiMediaAttachments(imageBase64, mimeType, images);
+    const imageAttachments = attachments.filter(a => a.detectedMime.startsWith('image/'));
+    const hasImages = imageAttachments.length > 0;
+    const hasPdfOnly = attachments.length > 0 && !hasImages;
+
+    const requested = String(model || '').trim();
+    const isDirectGeminiRequested = requested === 'gemini-direct' && Boolean(geminiKey);
+    const isRequestedVisionCapable = !requested || /vl|vision|gemini|gemma-4|gpt-4|claude|openrouter\/free/i.test(requested);
+    const visionFallbackNote = (requested && requested !== 'gemini-direct' && hasImages && !isRequestedVisionCapable)
+        ? `Model "${requested}" does not support scanned/image Vision OCR, so extraction routed automatically to a Vision model.`
+        : '';
 
     let lastError = null;
-    if (apiKey && (config.enabled || Boolean(process.env.OPENROUTER_API_KEY) || Boolean(model))) {
+    let triedOpenRouter = false;
+    if (!isDirectGeminiRequested && apiKey && (config.enabled || Boolean(process.env.OPENROUTER_API_KEY) || Boolean(model)) && !hasPdfOnly) {
         const visionDefaults = [
             'google/gemini-2.0-flash-exp:free',
             'nvidia/nemotron-3.5-super-vl:free',
+            'google/gemma-4-31b-it:free',
             'openrouter/free',
         ];
         const textDefaults = [
@@ -1248,16 +1304,10 @@ async function callAiCompletion({
             'google/gemma-4-31b-it:free',
             'meta-llama/llama-3.3-70b-instruct:free',
         ];
-        const requested = String(model || '').trim();
         const candidateModels = Array.from(new Set([
-            ...(requested && requested !== 'gemini-direct' ? [requested] : []),
-            ...(hasImage ? visionDefaults : textDefaults),
+            ...(requested && requested !== 'gemini-direct' && (!hasImages || isRequestedVisionCapable) ? [requested] : []),
+            ...(hasImages ? visionDefaults : textDefaults),
         ].filter(Boolean)));
-
-        const cleanBase64 = hasImage ? (String(imageBase64).split(',')[1] || String(imageBase64)) : '';
-        const detectedMime = hasImage
-            ? (String(imageBase64).match(/data:([^;]+);/)?.[1] || mimeType || 'image/jpeg')
-            : mimeType;
 
         const apiMessages = [];
         if (systemPrompt) {
@@ -1265,18 +1315,31 @@ async function callAiCompletion({
         }
         apiMessages.push({
             role: 'user',
-            content: hasImage
+            content: hasImages
                 ? [
                     { type: 'text', text: prompt },
-                    { type: 'image_url', image_url: { url: `data:${detectedMime};base64,${cleanBase64}` } }
+                    ...imageAttachments.map(img => ({
+                        type: 'image_url',
+                        image_url: { url: `data:${img.detectedMime};base64,${img.cleanBase64}` }
+                    }))
                 ]
                 : prompt,
         });
 
-        for (const m of candidateModels) {
+        const runOpenRouterAttempt = async (modelId, useJsonFormat, attemptTimeoutMs) => {
+            throwIfCancelled();
             const controller = new AbortController();
-            const timerId = setTimeout(() => controller.abort(), clampedTimeout);
+            const timerId = setTimeout(() => controller.abort(), attemptTimeoutMs);
+            const onExternalAbort = () => controller.abort();
+            if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
             try {
+                const bodyPayload = {
+                    model: modelId,
+                    messages: apiMessages,
+                    temperature: temperature ?? (jsonMode ? 0.2 : 0.7),
+                    max_tokens: clampedMaxTokens,
+                    ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+                };
                 const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
                     method: 'POST',
                     signal: controller.signal,
@@ -1286,18 +1349,16 @@ async function callAiCompletion({
                         'HTTP-Referer': 'https://shrawello.com',
                         'X-Title': 'Shrawello Travel Hub AI',
                     },
-                    body: JSON.stringify({
-                        model: m,
-                        messages: apiMessages,
-                        temperature: temperature ?? (jsonMode ? 0.2 : 0.7),
-                        max_tokens: maxTokens,
-                    }),
+                    body: JSON.stringify(bodyPayload),
                 });
                 clearTimeout(timerId);
 
                 if (!response.ok) {
                     const errText = await response.text().catch(() => '');
-                    throw new Error(`OpenRouter (${response.status}): ${errText.slice(0, 200)}`);
+                    const err = new Error(`OpenRouter (${response.status}): ${errText.slice(0, 200)}`);
+                    err.status = response.status;
+                    err.rawBody = errText;
+                    throw err;
                 }
 
                 const data = await response.json();
@@ -1307,11 +1368,45 @@ async function callAiCompletion({
                     : cleanAIOutput(rawContent);
 
                 if (text) {
-                    return { text, model: m, provider: 'openrouter' };
+                    return {
+                        text,
+                        model: modelId,
+                        provider: 'openrouter',
+                        ...(visionFallbackNote ? { fallbackNote: visionFallbackNote } : {}),
+                    };
                 }
                 throw new Error('Empty response from OpenRouter');
-            } catch (err) {
+            } finally {
                 clearTimeout(timerId);
+                if (signal) signal.removeEventListener('abort', onExternalAbort);
+            }
+        };
+
+        for (const m of candidateModels) {
+            throwIfCancelled();
+            const remainingForOpenRouter = openRouterCutoffAt - Date.now();
+            if (remainingForOpenRouter < 3500) {
+                console.info('[AI Proxy] Stopping OpenRouter retries early to preserve direct Gemini fallback budget.');
+                break;
+            }
+            triedOpenRouter = true;
+            const attemptTimeout = Math.min(perAttemptTimeout, remainingForOpenRouter);
+            try {
+                return await runOpenRouterAttempt(m, Boolean(jsonMode), attemptTimeout);
+            } catch (err) {
+                if (signal?.aborted) throw err;
+                // Some OpenRouter free models reject response_format: { type: 'json_object' } with HTTP 400
+                const shouldRetryWithoutJsonMode = Boolean(jsonMode) && err?.status === 400 && /response_format|json_object|json/i.test(String(err?.rawBody || err?.message));
+                if (shouldRetryWithoutJsonMode && (openRouterCutoffAt - Date.now()) >= 3500) {
+                    try {
+                        return await runOpenRouterAttempt(m, false, Math.min(perAttemptTimeout, openRouterCutoffAt - Date.now()));
+                    } catch (retryErr) {
+                        if (signal?.aborted) throw retryErr;
+                        lastError = retryErr;
+                        console.warn(`[AI Proxy] Model ${m} failed (retry w/o response_format):`, retryErr?.message || retryErr);
+                        continue;
+                    }
+                }
                 lastError = err;
                 console.warn(`[AI Proxy] Model ${m} failed:`, err?.message || err);
             }
@@ -1319,21 +1414,23 @@ async function callAiCompletion({
     }
 
     // Fallback to server-side Google Gemini API key (never exposed to browser)
-    const geminiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '';
     if (geminiKey) {
-        const cleanBase64 = hasImage ? (String(imageBase64).split(',')[1] || String(imageBase64)) : '';
-        const detectedMime = hasImage
-            ? (String(imageBase64).match(/data:([^;]+);/)?.[1] || mimeType || 'image/jpeg')
-            : mimeType;
-
+        const geminiFallbackNote = triedOpenRouter
+            ? [visionFallbackNote, 'Primary AI models timed out or throttled — completed cleanly via direct Gemini fallback.'].filter(Boolean).join(' ')
+            : visionFallbackNote;
         for (const gm of ['gemini-2.0-flash', 'gemini-1.5-flash']) {
+            throwIfCancelled();
+            const remainingMs = deadlineAt - Date.now();
+            if (remainingMs < 2500) break;
             const controller = new AbortController();
-            const timerId = setTimeout(() => controller.abort(), clampedTimeout);
+            const timerId = setTimeout(() => controller.abort(), Math.min(perAttemptTimeout, remainingMs));
+            const onExternalAbort = () => controller.abort();
+            if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
             try {
                 const parts = [{ text: systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt }];
-                if (hasImage && cleanBase64) {
-                    parts.push({ inline_data: { mime_type: detectedMime, data: cleanBase64 } });
-                }
+                attachments.forEach(att => {
+                    parts.push({ inline_data: { mime_type: att.detectedMime, data: att.cleanBase64 } });
+                });
                 const response = await fetch(
                     `https://generativelanguage.googleapis.com/v1beta/models/${gm}:generateContent?key=${encodeURIComponent(geminiKey)}`,
                     {
@@ -1344,6 +1441,7 @@ async function callAiCompletion({
                             contents: [{ parts }],
                             generationConfig: {
                                 temperature: temperature ?? (jsonMode ? 0.2 : 0.7),
+                                maxOutputTokens: clampedMaxTokens,
                                 ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
                             },
                         }),
@@ -1357,13 +1455,22 @@ async function callAiCompletion({
                         ? String(rawText).replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
                         : cleanAIOutput(rawText);
                     if (text) {
-                        return { text, model: gm, provider: 'gemini' };
+                        return {
+                            text,
+                            model: gm,
+                            provider: 'gemini',
+                            ...(triedOpenRouter ? { usedFallback: true } : {}),
+                            ...(geminiFallbackNote ? { fallbackNote: geminiFallbackNote } : {}),
+                        };
                     }
                 }
             } catch (geminiErr) {
                 clearTimeout(timerId);
+                if (signal?.aborted) throw geminiErr;
                 lastError = geminiErr;
                 console.warn(`[AI Proxy] Gemini fallback (${gm}) failed:`, geminiErr?.message || geminiErr);
+            } finally {
+                if (signal) signal.removeEventListener('abort', onExternalAbort);
             }
         }
     }
@@ -6194,7 +6301,9 @@ app.post('/api/ai/complete', authMiddleware, async (req, res) => {
             maxTokens,
             imageBase64 = '',
             mimeType = 'image/jpeg',
+            images = [],
             timeoutMs,
+            totalDeadlineMs,
         } = req.body || {};
 
         if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
@@ -6204,20 +6313,38 @@ app.post('/api/ai/complete', authMiddleware, async (req, res) => {
             return res.status(400).json({ error: 'Prompt exceeds maximum allowed size.' });
         }
 
-        const result = await callAiCompletion({
-            prompt: prompt.trim(),
-            systemPrompt: typeof systemPrompt === 'string' ? systemPrompt : '',
-            model: typeof model === 'string' ? model : '',
-            jsonMode: Boolean(jsonMode),
-            temperature: typeof temperature === 'number' ? temperature : undefined,
-            maxTokens: typeof maxTokens === 'number' ? maxTokens : 3500,
-            imageBase64: typeof imageBase64 === 'string' ? imageBase64 : '',
-            mimeType: typeof mimeType === 'string' ? mimeType : 'image/jpeg',
-            timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : 25000,
-        });
+        const disconnectController = new AbortController();
+        const onResClose = () => {
+            if (!res.writableEnded) {
+                disconnectController.abort();
+            }
+        };
+        res.on('close', onResClose);
 
-        return res.json(result);
+        try {
+            const result = await callAiCompletion({
+                prompt: prompt.trim(),
+                systemPrompt: typeof systemPrompt === 'string' ? systemPrompt : '',
+                model: typeof model === 'string' ? model : '',
+                jsonMode: Boolean(jsonMode),
+                temperature: typeof temperature === 'number' ? temperature : undefined,
+                maxTokens: typeof maxTokens === 'number' ? maxTokens : 3500,
+                imageBase64: typeof imageBase64 === 'string' ? imageBase64 : '',
+                mimeType: typeof mimeType === 'string' ? mimeType : 'image/jpeg',
+                images: Array.isArray(images) ? images : [],
+                timeoutMs: typeof timeoutMs === 'number' ? timeoutMs : 25000,
+                totalDeadlineMs: typeof totalDeadlineMs === 'number' ? totalDeadlineMs : 95000,
+                signal: disconnectController.signal,
+            });
+
+            return res.json(result);
+        } finally {
+            res.off('close', onResClose);
+        }
     } catch (err) {
+        if (err?.name === 'AbortError' && res.writableEnded === false && res.closed) {
+            return;
+        }
         console.error('[AI Proxy /api/ai/complete] Error:', err?.message || err);
         return res.status(503).json({
             error: err?.message || 'AI service unavailable. Please check OpenRouter / Gemini configuration in Settings.',

@@ -322,10 +322,15 @@ export const buildPackageItineraryPdfParams = (
         opts.selectedOccupancyLabel,
         bdTrip.roomSharing
     );
+    const rawRooms = Number(bdTrip.roomsCount);
+    const fallbackRooms = Math.max(1, Math.ceil(adults / capacity));
+    const safeBdRooms = Number.isFinite(rawRooms) && rawRooms >= 1 && rawRooms <= Math.max(10, guestCount * 2)
+        ? Math.round(rawRooms)
+        : fallbackRooms;
     const roomsCount =
         opts.selectedOccupancyId || opts.selectedOccupancyLabel
             ? Math.max(1, Math.ceil(guestCount / capacity))
-            : Number(bdTrip.roomsCount) || Math.max(1, Math.ceil(adults / capacity));
+            : safeBdRooms;
 
     const rawGallery =
         Array.isArray(bdTrip.gallery) && bdTrip.gallery.length > 0
@@ -361,6 +366,10 @@ export const buildPackageItineraryPdfParams = (
         clientName: pkg.client_name || bdTrip.clientName || '',
         roomSharing,
         roomsCount,
+        addons: Array.isArray(bdTrip.addons) && bdTrip.addons.length > 0 ? bdTrip.addons : (pkg.addons || []),
+        includeOptionalUpgrades: bdTrip.includeOptionalUpgrades ?? true,
+        paymentSchedule: bdTrip.paymentSchedule,
+        cancellationTiers: bdTrip.cancellationTiers,
         gallery,
         coverImage,
         heroImage: coverImage,

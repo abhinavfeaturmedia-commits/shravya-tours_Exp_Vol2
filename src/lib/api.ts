@@ -4334,11 +4334,14 @@ export const api = {
         maxTokens?: number;
         imageBase64?: string;
         mimeType?: string;
+        images?: Array<string | { base64: string; mimeType?: string }>;
         timeoutMs?: number;
-    }): Promise<{ text: string; model?: string; provider?: string }> => {
+        totalDeadlineMs?: number;
+    }, options?: { signal?: AbortSignal }): Promise<{ text: string; model?: string; provider?: string; fallbackNote?: string; usedFallback?: boolean }> => {
         return fetchApi('/api/ai/complete', {
             method: 'POST',
             body: JSON.stringify(payload),
+            ...(options?.signal ? { signal: options.signal } : {}),
         });
     },
 

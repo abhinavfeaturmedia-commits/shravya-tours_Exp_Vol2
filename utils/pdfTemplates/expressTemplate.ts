@@ -56,6 +56,9 @@ export function renderExpressTemplate(ctx: PreparedItineraryContext): void {
         activeInclusions,
         activeExclusions,
         optServices,
+        showOptionalUpgrades,
+        paymentSchedule,
+        cancellationTiers,
     } = ctx;
 
     const { tripDetails } = params;
@@ -369,50 +372,68 @@ export function renderExpressTemplate(ctx: PreparedItineraryContext): void {
     y += incExcH + 5.0;
 
     // 2. Optional Upgrades Strip
-    doc.setFont(activeFont, 'bold');
-    doc.setFontSize(8.4);
-    doc.setTextColor(...THEME.navy);
-    doc.text('Optional Upgrades & Add-ons', margin, y);
-    y += 2.6;
+    if (showOptionalUpgrades && optServices.length > 0) {
+        doc.setFont(activeFont, 'bold');
+        doc.setFontSize(8.4);
+        doc.setTextColor(...THEME.navy);
+        doc.text('Optional Upgrades & Add-ons', margin, y);
+        y += 2.6;
 
-    autoTable(doc, {
-        startY: y,
-        margin: { left: margin, right: margin },
-        theme: 'grid',
-        pageBreak: 'avoid',
-        head: [['Optional Service', 'Rate']],
-        body: optServices,
-        styles: {
-            fontSize: 7.3,
-            font: activeFont,
-            textColor: THEME.inkMid,
-            cellPadding: 2.0,
-            lineColor: THEME.border,
-            lineWidth: 0.25,
-            valign: 'middle',
-        },
-        headStyles: {
-            fillColor: THEME.navy,
-            textColor: THEME.white,
-            font: activeFont,
-            fontStyle: 'bold',
-            fontSize: 7.4,
-            cellPadding: 2.0,
-            valign: 'middle',
-        },
-        alternateRowStyles: { fillColor: THEME.coolTint },
-        columnStyles: {
-            0: { cellWidth: 'auto' },
-            1: { cellWidth: 46, halign: 'center', font: activeFont, fontStyle: 'bold', textColor: THEME.orangeDeep },
-        },
-        didParseCell: (data) => {
-            if (data.section === 'head' && data.column.index === 1) data.cell.styles.halign = 'center';
-        },
-    });
-    y = (doc as any).lastAutoTable.finalY + 5.0;
+        autoTable(doc, {
+            startY: y,
+            margin: { left: margin, right: margin },
+            theme: 'grid',
+            pageBreak: 'avoid',
+            head: [['Optional Service', 'Rate']],
+            body: optServices,
+            styles: {
+                fontSize: 7.3,
+                font: activeFont,
+                textColor: THEME.inkMid,
+                cellPadding: 2.0,
+                lineColor: THEME.border,
+                lineWidth: 0.25,
+                valign: 'middle',
+            },
+            headStyles: {
+                fillColor: THEME.navy,
+                textColor: THEME.white,
+                font: activeFont,
+                fontStyle: 'bold',
+                fontSize: 7.4,
+                cellPadding: 2.0,
+                valign: 'middle',
+            },
+            alternateRowStyles: { fillColor: THEME.coolTint },
+            columnStyles: {
+                0: { cellWidth: 'auto' },
+                1: { cellWidth: 46, halign: 'center', font: activeFont, fontStyle: 'bold', textColor: THEME.orangeDeep },
+            },
+            didParseCell: (data) => {
+                if (data.section === 'head' && data.column.index === 1) data.cell.styles.halign = 'center';
+            },
+        });
+        y = (doc as any).lastAutoTable.finalY + 5.0;
+    }
 
     // 3. Instant Payment Hub (Bank + Big Copyable UPI ID + QR)
-    const payH = 36;
+    const expBankRaw = [
+        { label: 'Bank Name:', value: bankName, bold: false },
+        { label: 'Beneficiary:', value: bankAccountName, bold: false },
+        { label: 'Account No:', value: bankAccountNumber, bold: true },
+        { label: 'IFSC Code:', value: bankIfsc, bold: true },
+        { label: 'UPI ID:', value: upiId, bold: true },
+    ];
+    const expBankMaxW = Math.max(70, contentW - 68);
+    const expBankMeasured = expBankRaw.map((bd) => {
+        doc.setFont(activeFont, bd.bold ? 'bold' : mediumStyle);
+        doc.setFontSize(7.4);
+        const valLines = doc.splitTextToSize(bd.value, expBankMaxW);
+        return { ...bd, valLines, rowH: (valLines.length * 3.5) + 1.2 };
+    });
+    const payH = Math.max(36, expBankMeasured.reduce((acc, r) => acc + r.rowH, 13.0) + 2.5);
+    y = tools.ensureSpace(y, payH + 5.0);
+
     doc.setFillColor(...THEME.white);
     doc.setDrawColor(...THEME.navy);
     doc.setLineWidth(0.35);
@@ -424,23 +445,18 @@ export function renderExpressTemplate(ctx: PreparedItineraryContext): void {
     doc.setFont(activeFont, 'bold');
     doc.setFontSize(8.0);
     doc.setTextColor(...THEME.white);
-    doc.text('INSTANT BOOKING PAYMENT HUB (25% TOKEN DEPOSIT CONFIRMS YOUR TRIP)', margin + 4.5, y + 5.2);
+    doc.text('INSTANT BOOKING PAYMENT HUB', margin + 4.5, y + 5.2);
 
-    [
-        { label: 'Bank Name:', value: bankName, bold: false },
-        { label: 'Beneficiary:', value: bankAccountName, bold: false },
-        { label: 'Account No:', value: bankAccountNumber, bold: true },
-        { label: 'IFSC Code:', value: bankIfsc, bold: true },
-        { label: 'UPI ID:', value: upiId, bold: true },
-    ].forEach((bd, bIdx) => {
-        const by = y + 13.0 + (bIdx * 4.5);
+    let curExpBankY = y + 13.0;
+    expBankMeasured.forEach((bd) => {
         doc.setFont(activeFont, 'bold');
         doc.setFontSize(7.4);
         doc.setTextColor(...THEME.inkMuted);
-        doc.text(bd.label, margin + 5.0, by);
+        doc.text(bd.label, margin + 5.0, curExpBankY);
         doc.setFont(activeFont, bd.bold ? 'bold' : mediumStyle);
         doc.setTextColor(...(bd.bold ? THEME.orangeDeep : THEME.navy));
-        doc.text(bd.value, margin + 32.0, by);
+        doc.text(bd.valLines, margin + 32.0, curExpBankY);
+        curExpBankY += bd.rowH;
     });
 
     if (bankQrBase64) {
@@ -461,41 +477,45 @@ export function renderExpressTemplate(ctx: PreparedItineraryContext): void {
     y += payH + 5.0;
 
     // 4. Compact Cancellation & Key Rules Row
-    const termW = (contentW - 6) / 4;
+    const expToneMap = {
+        emerald: THEME.forest,
+        ocean: THEME.navy,
+        amber: THEME.orangeDeep,
+        rose: THEME.roseDeep,
+    } as const;
+    const termCount = cancellationTiers.length;
+    const termGap = 2;
+    const termW = (contentW - (termGap * (termCount - 1))) / termCount;
     const termH = 14.5;
-    [
-        { t: '30+ Days Before', v: '10% Fee', col: THEME.forest },
-        { t: '15 - 29 Days', v: '25% Charge', col: THEME.navy },
-        { t: '7 - 14 Days', v: '50% Charge', col: THEME.orangeDeep },
-        { t: 'Under 7 Days', v: '100% Non-refundable', col: THEME.roseDeep },
-    ].forEach((ct, cIdx) => {
-        const cx = margin + (cIdx * (termW + 2));
+    cancellationTiers.forEach((ct, cIdx) => {
+        const cx = margin + (cIdx * (termW + termGap));
+        const col = expToneMap[ct.tone] || THEME.navy;
         doc.setFillColor(...THEME.coolTint);
         doc.setDrawColor(...THEME.border);
         doc.roundedRect(cx, y, termW, termH, 1.1, 1.1, 'FD');
-        doc.setFillColor(ct.col[0], ct.col[1], ct.col[2]);
+        doc.setFillColor(col[0], col[1], col[2]);
         doc.rect(cx + 3, y + 1.0, termW - 6, 0.65, 'F');
         doc.setFont(activeFont, 'bold');
         doc.setFontSize(6.6);
         doc.setTextColor(...THEME.inkMuted);
-        doc.text(ct.t, cx + (termW / 2), y + 5.4, { align: 'center' });
+        doc.text(ct.windowLabel, cx + (termW / 2), y + 5.4, { align: 'center', maxWidth: termW - 4 });
         doc.setFont(activeFont, 'bold');
         doc.setFontSize(7.6);
-        doc.setTextColor(ct.col[0], ct.col[1], ct.col[2]);
-        doc.text(ct.v, cx + (termW / 2), y + 11.2, { align: 'center' });
+        doc.setTextColor(col[0], col[1], col[2]);
+        doc.text(ct.feeLabel, cx + (termW / 2), y + 11.2, { align: 'center', maxWidth: termW - 4 });
     });
     y += termH + 3.5;
 
+    const paymentLine = paymentSchedule.map((p) => `${p.title}: ${p.description}`).join('   |   ');
     doc.setFont(activeFont, 'normal');
     doc.setFontSize(7.0);
     doc.setTextColor(...THEME.inkMid);
-    doc.text(
-        `Terms Summary: 25% advance confirms booking; 75% balance due 15 days prior. Original Govt Photo ID mandatory at hotel check-in. Standard buffet breakfast (07:30-10:00 AM).`,
-        margin,
-        y + 2.5,
-        { maxWidth: contentW }
+    const termsSummaryLines = doc.splitTextToSize(
+        `Payment Schedule: ${paymentLine}  •  Original Govt Photo ID mandatory at hotel check-in.`,
+        contentW
     );
-    y += 10.5;
+    doc.text(termsSummaryLines, margin, y + 2.5);
+    y += (termsSummaryLines.length * 3.3) + 5.5;
 
     // 5. Direct Specialist Contact & Quick Acceptance Sign-Off
     const signBoxW = (contentW - 4) / 2;

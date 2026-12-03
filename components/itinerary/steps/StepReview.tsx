@@ -194,6 +194,15 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                 status: syncedTripDetails.isPublicCatalog ? 'Active' : 'Inactive',
                 included: syncedTripDetails.included || [],
                 notIncluded: syncedTripDetails.notIncluded || [],
+                addons: (syncedTripDetails.addons || [])
+                    .filter((a) => a?.label?.trim())
+                    .map((a) => ({
+                        id: a.id,
+                        label: a.label.trim(),
+                        price: Math.max(0, Number(a.price) || 0),
+                        ...(a.unit ? { unit: a.unit } : {}),
+                        ...(a.rateText ? { rateText: a.rateText } : {}),
+                    })),
                 // V2 columns — persisted directly to DB
                 itinerary_status: syncedTripDetails.itineraryStatus || 'Draft',
                 client_name: syncedTripDetails.clientName || null,

@@ -50,7 +50,7 @@ export interface Package {
   proposalViewedAt?: string | null;
   proposalRespondedAt?: string | null;
   proposalFeedback?: string | null;
-  addons?: { id: string; label: string; price: number }[]; // Per-package configurable add-ons
+  addons?: ItineraryAddonItem[]; // Per-package configurable add-ons
   itinerary_status?: string;
   client_name?: string | null;
   client_id?: string | null;
@@ -59,6 +59,30 @@ export interface Package {
   partnerCommissionType?: CommissionType;
   partnerCommissionValue?: number;
   videos?: PackageVideo[];
+}
+
+export type CancellationTone = 'emerald' | 'ocean' | 'amber' | 'rose';
+
+export interface ItineraryAddonItem {
+  id: string;
+  label: string;
+  price: number;
+  unit?: string;
+  rateText?: string;
+}
+
+export interface PaymentScheduleStep {
+  id: string;
+  title: string;
+  description: string;
+}
+
+export interface CancellationPolicyTier {
+  id: string;
+  windowLabel: string;
+  feeLabel: string;
+  subLabel: string;
+  tone: CancellationTone;
 }
 
 export interface PackageVideo {
