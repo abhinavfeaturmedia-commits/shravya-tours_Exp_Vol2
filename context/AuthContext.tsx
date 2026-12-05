@@ -1,8 +1,9 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { StaffMember, StaffPermissions } from '../types';
-import { api } from '../src/lib/api';
+import { api, mapStaffRow } from '../src/lib/api';
 import { activityTracker } from '../src/lib/activityTracker';
 import { decodeJwtPayload, isJwtExpired } from '../src/lib/jwtUtils';
+import { computeInitials, formatFallbackDisplayName } from '../utils/nameUtils';
 
 // Helper for localStorage
 const STORAGE_KEY = 'shravya_auth_data';
@@ -60,7 +61,19 @@ const AuthContext = (globalThis as any).__SHRAWELLO_AUTH_CONTEXT__ ?? ((globalTh
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const [staff, setStaff] = useState<StaffMember[]>([]);
     const [currentUser, setCurrentUser] = useState<StaffMember | null>(null);
+    const [realUser, setRealUser] = useState<StaffMember | null>(null);
     const [loading, setLoading] = useState(true);
+    const isFallbackProfileRef = useRef(false);
+    const profileRetryTimerRef = useRef<number | null>(null);
+    const realUserRef = useRef<StaffMember | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (profileRetryTimerRef.current) {
+                window.clearTimeout(profileRetryTimerRef.current);
+            }
+        };
+    }, []);
 
     // Mock persistence key
     const STORAGE_KEY_MOCK = 'shravya_mock_session';
@@ -88,8 +101,63 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return normalizePermissions(stored, userType, queryScope) as unknown as StaffPermissions;
     }, []);
 
-    // Unified User Loading Logic
-    const loadUserProfile = useCallback(async (email: string, isAdminOverride?: boolean) => {
+    const applyStaffProfile = useCallback((rawProfile: StaffMember, email: string, isAdminOverride?: boolean): StaffMember => {
+        const userProfile: StaffMember = {
+            ...rawProfile,
+            permissions: mergePermissions(rawProfile.permissions, rawProfile.userType, rawProfile.queryScope),
+        };
+        if (isAdminOverride || (rawProfile.email && rawProfile.email.toLowerCase() === email.toLowerCase() && isAdminOverride)) {
+            userProfile.userType = 'Admin';
+            userProfile.permissions = ADMIN_PERMISSIONS;
+            if (userProfile.role !== 'Administrator') {
+                userProfile.role = 'Administrator';
+            }
+        }
+        return userProfile;
+    }, [mergePermissions]);
+
+    const buildFallbackProfile = useCallback((email: string, id = 0, isAdminOverride?: boolean): StaffMember => {
+        const displayName = formatFallbackDisplayName(email, isAdminOverride ? 'Admin' : 'Team');
+        return {
+            id,
+            name: displayName,
+            email,
+            role: isAdminOverride ? 'Administrator' : 'Agent',
+            userType: isAdminOverride ? 'Admin' : 'Staff',
+            initials: computeInitials(displayName, email),
+            department: 'General',
+            status: 'Active',
+            lastActive: new Date().toISOString(),
+            color: 'indigo',
+            queryScope: 'Show All Queries',
+            whatsappScope: 'All Messages',
+            permissions: isAdminOverride ? ADMIN_PERMISSIONS : DEFAULT_PERMISSIONS,
+        };
+    }, []);
+
+    const findMatchingStaff = useCallback((list: StaffMember[], email: string, staffId?: number): StaffMember | undefined => {
+        const lowerEmail = email.trim().toLowerCase();
+        if (staffId) {
+            const byId = list.find(s => Number(s.id) === Number(staffId));
+            if (byId) return byId;
+        }
+        return list.find(s => {
+            if (s.email && s.email.trim().toLowerCase() === lowerEmail) return true;
+            const alternates = (s as any).alternate_emails || (s as any).alternateEmails;
+            if (alternates) {
+                try {
+                    const parsed = typeof alternates === 'string' ? JSON.parse(alternates) : alternates;
+                    if (Array.isArray(parsed) && parsed.map((e: string) => String(e).trim().toLowerCase()).includes(lowerEmail)) {
+                        return true;
+                    }
+                } catch (_) {}
+            }
+            return false;
+        });
+    }, []);
+
+    // Unified User Loading Logic — returns true if a real DB staff profile was resolved
+    const loadUserProfile = useCallback(async (email: string, isAdminOverride?: boolean, staffId?: number): Promise<boolean> => {
         try {
             // 1. Try /api/staff/me first (resolves via token's staffId, alternate_emails, and DB profile directly)
             let me: StaffMember | null = null;
@@ -97,101 +165,105 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 me = await api.getStaffMe();
             } catch (_) {}
 
-            // Fallback to getStaffByEmail if getStaffMe returned null
+            // 2. Fallback to getStaffByEmail if getStaffMe returned null (never skip Step 3 on non-401 errors)
             if (!me) {
-                me = await api.getStaffByEmail(email);
+                try {
+                    me = await api.getStaffByEmail(email);
+                } catch (err: any) {
+                    if (err?.status === 401) throw err;
+                }
+            }
+
+            // 3. Fallback to full staff list (supports alternate_emails & staffId matching)
+            let preloadedAllStaff: StaffMember[] | null = null;
+            if (!me) {
+                try {
+                    preloadedAllStaff = await api.getStaff();
+                    me = findMatchingStaff(preloadedAllStaff, email, staffId) || null;
+                } catch (err: any) {
+                    if (err?.status === 401) throw err;
+                }
             }
 
             if (me) {
-                const userProfile = { ...me, permissions: mergePermissions(me.permissions, me.userType, me.queryScope) };
-                if (isAdminOverride) {
-                    userProfile.userType = 'Admin';
-                    userProfile.permissions = ADMIN_PERMISSIONS;
-                    if (userProfile.role !== 'Administrator') {
-                        userProfile.role = 'Administrator';
-                    }
+                const userProfile = applyStaffProfile(me, email, isAdminOverride);
+                isFallbackProfileRef.current = false;
+                if (!realUserRef.current) {
+                    setCurrentUser(userProfile);
                 }
-                setCurrentUser(userProfile);
-                // Background fetch full list — if staff lacks permission, fall back to own profile only
-                api.getStaff().then(all => {
+
+                // Fetch full staff directory (falls back to lightweight /api/staff/directory if crud/staff_members is restricted)
+                try {
+                    let all: StaffMember[] = preloadedAllStaff || [];
+                    if (!preloadedAllStaff) {
+                        try {
+                            all = await api.getStaff();
+                        } catch {
+                            all = await api.getStaffDirectory();
+                        }
+                    }
                     const normalized = all.map(s => {
-                        if (s.email.toLowerCase() === email.toLowerCase() && isAdminOverride) {
+                        if (s.email && s.email.toLowerCase() === email.toLowerCase() && isAdminOverride) {
                             return { ...s, userType: 'Admin' as const, role: 'Administrator', permissions: ADMIN_PERMISSIONS };
                         }
                         return { ...s, permissions: mergePermissions(s.permissions, s.userType, s.queryScope) };
                     });
-                    const exists = normalized.some(s => s.id === userProfile.id);
+                    const exists = normalized.some(s => String(s.id) === String(userProfile.id));
                     setStaff(exists ? normalized : [userProfile, ...normalized]);
-                }).catch(async () => {
-                    // 403 or network error — show at least the current user's own profile
-                    const selfProfile = { ...userProfile };
-                    setStaff([selfProfile]);
-                });
-                return;
+                } catch {
+                    setStaff(prev => (prev.length > 1 ? prev : [userProfile]));
+                }
+                return true;
             }
 
-            // 2. Fallback: check full staff list with alternate_emails support
-            console.warn("User profile not found via direct fetch. Checking full list.");
-            const allStaff = await api.getStaff();
-            const lowerEmail = email.toLowerCase();
-            const found = allStaff.find(s => {
-                if (s.email.toLowerCase() === lowerEmail) return true;
-                const alternates = (s as any).alternate_emails || (s as any).alternateEmails;
-                if (alternates) {
-                    try {
-                        const parsed = typeof alternates === 'string' ? JSON.parse(alternates) : alternates;
-                        if (Array.isArray(parsed) && parsed.map((e: string) => String(e).toLowerCase()).includes(lowerEmail)) {
-                            return true;
+            // 4. Lightweight directory lookup by staffId so real name/initials still resolve if full profile was blocked
+            if (staffId) {
+                try {
+                    const directory = await api.getStaffDirectory();
+                    const dirMatch = directory.find(s => Number(s.id) === Number(staffId));
+                    if (dirMatch) {
+                        const fallback = buildFallbackProfile(email, dirMatch.id, isAdminOverride);
+                        isFallbackProfileRef.current = true;
+                        if (!realUserRef.current) {
+                            setCurrentUser({
+                                ...fallback,
+                                name: dirMatch.name,
+                                initials: dirMatch.initials,
+                                role: isAdminOverride ? 'Administrator' : dirMatch.role,
+                                department: dirMatch.department,
+                                color: dirMatch.color,
+                            });
                         }
-                    } catch (_) {}
-                }
-                return false;
-            });
-
-            if (found) {
-                const userProfile = { ...found, permissions: mergePermissions(found.permissions, found.userType, found.queryScope) };
-                if (isAdminOverride) {
-                    userProfile.userType = 'Admin';
-                    userProfile.permissions = ADMIN_PERMISSIONS;
-                    if (userProfile.role !== 'Administrator') {
-                        userProfile.role = 'Administrator';
+                        setStaff(directory);
+                        return false;
                     }
+                } catch (err: any) {
+                    if (err?.status === 401) throw err;
                 }
-                setCurrentUser(userProfile);
-                setStaff(allStaff.map(s => {
-                    if (s.email.toLowerCase() === email.toLowerCase() && isAdminOverride) {
-                        return { ...s, userType: 'Admin' as const, role: 'Administrator', permissions: ADMIN_PERMISSIONS };
-                    }
-                    return { ...s, permissions: mergePermissions(s.permissions, s.userType, s.queryScope) };
-                }));
-            } else {
-                // No auto-create: use basic profile from email. Admins should create staff profiles explicitly.
-                console.warn(`No staff profile found for ${email}. Using basic profile.`);
-                setCurrentUser({
-                    id: 0,
-                    name: email.split('@')[0],
-                    email: email,
-                    role: isAdminOverride ? 'Administrator' : 'Agent',
-                    userType: isAdminOverride ? 'Admin' : 'Staff',
-                    initials: email.substring(0, 2).toUpperCase(),
-                    department: 'General',
-                    status: 'Active',
-                    lastActive: new Date().toISOString(),
-                    color: 'indigo',
-                    queryScope: 'Show All Queries',
-                    whatsappScope: 'All Messages',
-                    permissions: isAdminOverride ? ADMIN_PERMISSIONS : DEFAULT_PERMISSIONS,
-                });
-                setStaff(allStaff.map(s => ({ ...s, permissions: mergePermissions(s.permissions, s.userType, s.queryScope) })));
             }
+
+            // No auto-create: use cleanly formatted basic profile from email.
+            console.warn(`No staff profile found for ${email}. Using basic profile.`);
+            isFallbackProfileRef.current = true;
+            if (!realUserRef.current) {
+                setCurrentUser(buildFallbackProfile(email, staffId || 0, isAdminOverride));
+            }
+            if (preloadedAllStaff) {
+                setStaff(preloadedAllStaff.map(s => ({ ...s, permissions: mergePermissions(s.permissions, s.userType, s.queryScope) })));
+            }
+            return false;
         } catch (e) {
             console.error("Error loading user profile:", e);
             throw e;
         }
-    }, [mergePermissions]);
+    }, [applyStaffProfile, buildFallbackProfile, findMatchingStaff, mergePermissions]);
 
     // Consolidated Initialization
     const initializeAuth = useCallback(async () => {
+        if (profileRetryTimerRef.current) {
+            window.clearTimeout(profileRetryTimerRef.current);
+            profileRetryTimerRef.current = null;
+        }
         try {
             // 1. Check for JWT Token (honors the real server JWT expiry instead of a short inactivity wipe)
             const token = localStorage.getItem(JWT_KEY);
@@ -203,6 +275,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     if (!payload || isJwtExpired(payload)) {
                         localStorage.removeItem(JWT_KEY);
                         localStorage.removeItem('shrawello_last_active_ts');
+                        isFallbackProfileRef.current = false;
                         setCurrentUser(null);
                         setLoading(false);
                         return;
@@ -210,70 +283,104 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
                     if (payload.email) {
                         localStorage.setItem('shrawello_last_active_ts', String(Date.now()));
-                        // Heartbeat: update last_active for this user on every app load
-                        // (fire-and-forget — don't block auth init)
-                        api.heartbeat().then(hb => {
+                        const tokenEmail = String(payload.email);
+                        const isTokenAdmin = payload.role === 'admin';
+                        const tokenStaffId = Number(payload.staffId || 0) || undefined;
+
+                        // Heartbeat: update last_active for this user on every app load and self-heal currentUser if needed
+                        api.heartbeat().then(async hb => {
                             if (hb?.staff) {
-                                // After heartbeat, refresh the full staff list so Last Active is current
-                                api.getStaff().then(all => setStaff(all.map(s => ({ ...s, permissions: mergePermissions(s.permissions) })))).catch(console.warn);
+                                const hydrated = applyStaffProfile(mapStaffRow(hb.staff), tokenEmail, isTokenAdmin);
+                                isFallbackProfileRef.current = false;
+                                if (!realUserRef.current) {
+                                    setCurrentUser(prev => {
+                                        if (!prev || prev.id === 0 || prev.name !== hydrated.name || prev.initials !== hydrated.initials) {
+                                            return hydrated;
+                                        }
+                                        return prev;
+                                    });
+                                }
+                                try {
+                                    let all: StaffMember[] = [];
+                                    try {
+                                        all = await api.getStaff();
+                                    } catch {
+                                        all = await api.getStaffDirectory();
+                                    }
+                                    setStaff(all.map(s => {
+                                        if (s.email && s.email.toLowerCase() === tokenEmail.toLowerCase() && isTokenAdmin) {
+                                            return { ...s, userType: 'Admin' as const, role: 'Administrator', permissions: ADMIN_PERMISSIONS };
+                                        }
+                                        return { ...s, permissions: mergePermissions(s.permissions, s.userType, s.queryScope) };
+                                    }));
+                                } catch (err) {
+                                    console.warn(err);
+                                }
                             }
                         }).catch(console.warn);
 
                         // Admin bypass user — use mock admin directly, no DB needed
                         if (payload.id === 999) {
+                            isFallbackProfileRef.current = false;
                             setCurrentUser(MOCK_ADMIN_USER);
                             // Also load staff list so Staff Management page works
                             api.getStaff().then(setStaff).catch(console.warn);
                         } else {
                             try {
-                                await loadUserProfile(payload.email, payload.role === 'admin');
+                                const resolved = await loadUserProfile(tokenEmail, isTokenAdmin, tokenStaffId);
+                                if (!resolved && tokenStaffId) {
+                                    profileRetryTimerRef.current = window.setTimeout(() => {
+                                        if (isFallbackProfileRef.current && !realUserRef.current) {
+                                            loadUserProfile(tokenEmail, isTokenAdmin, tokenStaffId).catch(() => {});
+                                        }
+                                    }, 2000);
+                                }
                             } catch (profileErr: any) {
                                 if (profileErr?.status === 401) {
                                     localStorage.removeItem(JWT_KEY);
                                     localStorage.removeItem('shrawello_last_active_ts');
+                                    isFallbackProfileRef.current = false;
                                     setCurrentUser(null);
                                     return;
                                 }
                                 console.warn('Could not load staff profile on init, using basic info:', profileErr);
-                                setCurrentUser({
-                                    id: Number(payload.staffId || payload.id || 0),
-                                    name: payload.email.split('@')[0],
-                                    email: payload.email,
-                                    role: payload.role === 'admin' ? 'Administrator' : 'Agent',
-                                    userType: payload.role === 'admin' ? 'Admin' : 'Staff',
-                                    initials: payload.email.substring(0, 2).toUpperCase(),
-                                    department: 'General',
-                                    status: 'Active',
-                                    lastActive: new Date().toISOString(),
-                                    color: 'indigo',
-                                    queryScope: 'Show All Queries',
-                                    whatsappScope: 'All Messages',
-                                    permissions: payload.role === 'admin' ? ADMIN_PERMISSIONS : DEFAULT_PERMISSIONS,
-                                });
+                                isFallbackProfileRef.current = true;
+                                if (!realUserRef.current) {
+                                    setCurrentUser(buildFallbackProfile(tokenEmail, Number(payload.staffId || payload.id || 0), isTokenAdmin));
+                                }
+                                profileRetryTimerRef.current = window.setTimeout(() => {
+                                    if (isFallbackProfileRef.current && !realUserRef.current) {
+                                        loadUserProfile(tokenEmail, isTokenAdmin, tokenStaffId).catch(() => {});
+                                    }
+                                }, 2000);
                             }
                         }
                     } else {
                         localStorage.removeItem(JWT_KEY);
                         localStorage.removeItem('shrawello_last_active_ts');
+                        isFallbackProfileRef.current = false;
                         setCurrentUser(null);
                     }
                 } catch (e) {
                     console.error('JWT decode failed:', e);
                     localStorage.removeItem(JWT_KEY);
                     localStorage.removeItem('shrawello_last_active_ts');
+                    isFallbackProfileRef.current = false;
                     setCurrentUser(null);
                 }
             } else {
+                isFallbackProfileRef.current = false;
                 setCurrentUser(null);
             }
 
         } catch (error) {
             console.error("Auth initialization failed", error);
+            isFallbackProfileRef.current = false;
             setCurrentUser(null);
         } finally {
             setLoading(false);
         }
-    }, [loadUserProfile, mergePermissions]);
+    }, [applyStaffProfile, buildFallbackProfile, loadUserProfile, mergePermissions]);
 
     // Force safety timeout
     useEffect(() => {
@@ -333,56 +440,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
             // If admin bypass user (id 999), use mock admin directly — no DB needed
             if (data.user?.id === 999) {
+                isFallbackProfileRef.current = false;
                 setCurrentUser(MOCK_ADMIN_USER);
                 // Also load staff list so Staff Management page works
                 api.getStaff().then(setStaff).catch(console.warn);
             } else {
+                const isLoginAdmin = data.user?.role === 'admin';
                 // If backend returned staff profile on login, set it immediately
                 if (data.staff) {
-                    const mappedStaff: StaffMember = {
-                        id: data.staff.id,
-                        name: data.staff.name,
-                        email: data.staff.email,
-                        role: data.staff.role,
-                        userType: data.staff.user_type,
-                        department: data.staff.department,
-                        status: data.staff.status != null ? data.staff.status : 'Active',
-                        initials: data.staff.initials,
-                        color: data.staff.color,
-                        permissions: mergePermissions(data.staff.permissions, data.staff.user_type, data.staff.query_scope),
-                        queryScope: data.staff.query_scope,
-                        whatsappScope: data.staff.whatsapp_scope,
-                        lastActive: data.staff.last_active,
-                        phone: data.staff.phone
-                    };
-                    if (data.user?.role === 'admin') {
-                        mappedStaff.userType = 'Admin';
-                        mappedStaff.permissions = ADMIN_PERMISSIONS;
-                    }
+                    const mappedStaff = applyStaffProfile(mapStaffRow(data.staff), email, isLoginAdmin);
+                    isFallbackProfileRef.current = false;
                     setCurrentUser(mappedStaff);
                 }
 
                 // Load user profile from DB to complete state
                 try {
-                    await loadUserProfile(email, data.user?.role === 'admin');
+                    await loadUserProfile(email, isLoginAdmin, Number(data.staff?.id || 0) || undefined);
                 } catch (profileErr) {
                     console.warn('Could not load staff profile, keeping response user info:', profileErr);
                     if (!data.staff) {
-                        setCurrentUser({
-                            id: data.user.id,
-                            name: email.split('@')[0],
-                            email: email,
-                            role: data.user.role === 'admin' ? 'Administrator' : 'Agent',
-                            userType: data.user.role === 'admin' ? 'Admin' : 'Staff',
-                            initials: email.substring(0, 2).toUpperCase(),
-                            department: 'General',
-                            status: 'Active',
-                            lastActive: new Date().toISOString(),
-                            color: 'indigo',
-                            queryScope: 'Show All Queries',
-                            whatsappScope: 'All Messages',
-                            permissions: data.user.role === 'admin' ? ADMIN_PERMISSIONS : DEFAULT_PERMISSIONS,
-                        });
+                        isFallbackProfileRef.current = true;
+                        setCurrentUser(buildFallbackProfile(email, Number(data.user?.id || 0), isLoginAdmin));
                     }
                 }
             }
@@ -407,6 +485,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const logout = useCallback(async () => {
         const userEmail = currentUser?.email || 'Unknown User';
+        if (profileRetryTimerRef.current) {
+            window.clearTimeout(profileRetryTimerRef.current);
+            profileRetryTimerRef.current = null;
+        }
         try {
             await activityTracker.endSession('user_logout', true);
             await api.logout(true);
@@ -416,6 +498,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         localStorage.removeItem(STORAGE_KEY_MOCK);
         localStorage.removeItem(JWT_KEY);
         localStorage.removeItem('shrawello_last_active_ts');
+        isFallbackProfileRef.current = false;
+        realUserRef.current = null;
+        setRealUser(null);
         setCurrentUser(null);
         logAuthAction('Logout', 'Authentication', `User ${userEmail} logged out`, userEmail).catch(console.error);
     }, [currentUser, logAuthAction]);
@@ -462,12 +547,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }, [logAuthAction]);
 
     // Masquerade Logic (Client-side mainly)
-    const [realUser, setRealUser] = useState<StaffMember | null>(null);
-
     const masqueradeAs = useCallback((staffId: number) => {
         const target = staff.find(s => s.id === staffId);
         if (target) {
-            if (!realUser) setRealUser(currentUser);
+            if (!realUser) {
+                realUserRef.current = currentUser;
+                setRealUser(currentUser);
+            }
             setCurrentUser(target);
             // Fix #10: Audit log for masquerade
             logAuthAction('Masquerade', 'Staff', `Admin ${currentUser?.name} is now viewing as ${target.name} (ID: ${staffId})`, currentUser?.email).catch(console.error);
@@ -479,6 +565,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             // Fix #10: Audit log for ending masquerade
             logAuthAction('StopMasquerade', 'Staff', `Admin ${realUser.name} stopped viewing as ${currentUser?.name}`, realUser.email).catch(console.error);
             setCurrentUser(realUser);
+            realUserRef.current = null;
             setRealUser(null);
         }
     }, [realUser, currentUser, logAuthAction]);
@@ -625,29 +712,44 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const refreshStaff = useCallback(async () => {
         try {
-            const all = await api.getStaff();
-            setStaff(all.map(s => ({ ...s, permissions: mergePermissions(s.permissions) })));
-        } catch (e: any) {
-            // If 403 (no staff.view permission), fall back to own profile only via /api/staff/me
-            if (e?.message?.includes('403') || e?.message?.includes('Unauthorized')) {
-                try {
-                    const me = await api.getStaffMe();
-                    if (me) {
-                        setStaff(prev => {
-                            // Merge own profile into staff list without clearing others
-                            const exists = prev.some(s => s.id === me.id);
-                            if (exists) return prev.map(s => s.id === me.id ? { ...me, permissions: mergePermissions(me.permissions) } : s);
-                            return [{ ...me, permissions: mergePermissions(me.permissions) }, ...prev];
-                        });
-                    }
-                } catch {
-                    console.warn('refreshStaff: could not fetch own profile via /api/staff/me');
+            let all: StaffMember[] = [];
+            try {
+                all = await api.getStaff();
+            } catch {
+                all = await api.getStaffDirectory();
+            }
+            const normalized = all.map(s => ({ ...s, permissions: mergePermissions(s.permissions, s.userType, s.queryScope) }));
+            setStaff(normalized);
+
+            if (isFallbackProfileRef.current && !realUserRef.current && currentUser?.email) {
+                const match = findMatchingStaff(normalized, currentUser.email, currentUser.id);
+                if (match && match.name) {
+                    const isAdmin = currentUser.userType === 'Admin';
+                    const upgraded = applyStaffProfile(match, currentUser.email, isAdmin);
+                    isFallbackProfileRef.current = false;
+                    setCurrentUser(upgraded);
                 }
-            } else {
+            }
+        } catch (e: any) {
+            try {
+                const me = await api.getStaffMe();
+                if (me) {
+                    const normalizedMe = { ...me, permissions: mergePermissions(me.permissions, me.userType, me.queryScope) };
+                    setStaff(prev => {
+                        const exists = prev.some(s => s.id === me.id);
+                        if (exists) return prev.map(s => s.id === me.id ? normalizedMe : s);
+                        return [normalizedMe, ...prev];
+                    });
+                    if (isFallbackProfileRef.current && !realUserRef.current) {
+                        isFallbackProfileRef.current = false;
+                        setCurrentUser(applyStaffProfile(normalizedMe, me.email, currentUser?.userType === 'Admin'));
+                    }
+                }
+            } catch {
                 console.warn('refreshStaff failed:', e);
             }
         }
-    }, [mergePermissions]);
+    }, [applyStaffProfile, currentUser?.email, currentUser?.id, currentUser?.userType, findMatchingStaff, mergePermissions]);
 
     const value = useMemo(
         () => ({

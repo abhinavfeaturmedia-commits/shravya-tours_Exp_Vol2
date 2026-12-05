@@ -665,8 +665,8 @@ async function findInvoiceSafely(identifier) {
     if (!identifier || !dbPool) return null;
     const str = String(identifier).trim();
     const [rows] = await dbPool.query(
-        "SELECT * FROM invoices WHERE id = ? OR invoice_no = ? OR booking_id = ? LIMIT 1",
-        [str, str, str]
+        "SELECT * FROM invoices WHERE id = ? OR invoice_no = ? OR booking_id = ? ORDER BY (id = ?) DESC, (invoice_no = ?) DESC, (status != 'Void') DESC, (invoice_no IS NOT NULL) DESC, created_at DESC LIMIT 1",
+        [str, str, str, str, str]
     );
     return rows[0] || null;
 }
@@ -821,21 +821,53 @@ export async function sendInvoiceEmail(bookingOrInvoiceId, customTo = null, them
         const formattedPaid = formatINR(amountPaid);
         const formattedBalance = formatINR(balanceDue);
 
-        // Meaningful subject line with clean reference
-        const subject = `Booking Confirmed & Tax Invoice: ${travelTitle} (#${cleanRefNo}) — Shrawello`;
+        const docTypeRaw = invoice?.document_type || 'Invoice';
+        const isCreditNote = docTypeRaw === 'CreditNote';
+        const isQuotation = docTypeRaw === 'Quotation';
+        const isProforma = docTypeRaw === 'Proforma';
+        const docDisplayLabel = isCreditNote
+            ? 'Credit Note'
+            : isQuotation
+            ? 'Quotation'
+            : isProforma
+            ? 'Proforma Invoice'
+            : 'Tax Invoice';
+
+        // Meaningful subject line with clean reference & document type
+        const subject = isCreditNote
+            ? `Credit Note Issued: ${travelTitle} (#${cleanRefNo}) — Shrawello`
+            : isQuotation
+            ? `Your Travel Quotation: ${travelTitle} (#${cleanRefNo}) — Shrawello`
+            : isProforma
+            ? `Proforma Invoice: ${travelTitle} (#${cleanRefNo}) — Shrawello`
+            : `Booking Confirmed & Tax Invoice: ${travelTitle} (#${cleanRefNo}) — Shrawello`;
         const bookingLink = booking?.id ? `https://shrawello.com/#/customer/bookings/${booking.id}` : `https://shrawello.com/#/customer/dashboard`;
 
         const theme = await getActiveTheme(themeOverride);
         const st = getThemeStyles(theme);
 
+        const introLine1 = isCreditNote
+            ? `A GST Credit Note has been issued for your account${invoice?.original_invoice_no ? ` against Tax Invoice <strong>#${invoice.original_invoice_no}</strong>` : ''}${invoice?.credit_reason ? ` (${invoice.credit_reason})` : ''}.`
+            : isQuotation
+            ? `Thank you for your interest in <strong>Shrawello Travel Hub &amp; Events</strong>! Please find your travel quotation summary below.`
+            : isProforma
+            ? `Thank you for planning your journey with <strong>Shrawello Travel Hub &amp; Events</strong>! Here is your Proforma Invoice for advance processing.`
+            : `Thank you for choosing <strong>Shrawello Travel Hub &amp; Events</strong>! Your booking and official invoice summary have been generated successfully.`;
+
+        const introLine2 = isCreditNote
+            ? `Here is the summary of your credit adjustment:`
+            : isQuotation
+            ? `Here is your estimated itinerary and pricing overview:`
+            : `Here is your verified booking overview and ${docDisplayLabel.toLowerCase()} receipt:`;
+
         const html = wrapTemplate(subject, `
             <div style="margin-bottom: 24px;">
                 <h2 style="margin-top: 0; color: #0f172a; font-size: 22px; font-weight: 800; letter-spacing: -0.3px;">Dear ${customerName},</h2>
                 <p style="font-size: 15px; line-height: 1.65; color: #334155; margin: 0 0 12px 0;">
-                    Thank you for choosing <strong>Shrawello Travel Hub &amp; Events</strong>! Your booking and official invoice summary have been generated successfully.
+                    ${introLine1}
                 </p>
                 <p style="font-size: 15px; line-height: 1.65; color: #334155; margin: 0;">
-                    Here is your verified booking overview and tax invoice receipt:
+                    ${introLine2}
                 </p>
             </div>
 
@@ -846,7 +878,7 @@ export async function sendInvoiceEmail(bookingOrInvoiceId, customTo = null, them
                 <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin-bottom: 16px; border-bottom: 1px solid #e2e8f0; padding-bottom: 14px;">
                     <tr>
                         <td align="left" style="font-size: 13px; font-weight: 800; color: #475569; text-transform: uppercase; letter-spacing: 0.8px;">
-                            Invoice &amp; Booking Details
+                            ${docDisplayLabel} Details
                         </td>
                         <td align="right">
                             <span style="background-color: ${statusBadgeBg}; color: ${statusBadgeColor}; border: 1px solid ${statusBadgeBorder}; padding: 4px 10px; border-radius: 20px; font-size: 11px; font-weight: 800; letter-spacing: 0.5px; text-transform: uppercase;">
@@ -925,7 +957,7 @@ export async function sendInvoiceEmail(bookingOrInvoiceId, customTo = null, them
                 Warm regards,<br>
                 <strong style="color: #0f172a;">Billing &amp; Customer Success Team<br>Shrawello Travel Hub &amp; Events</strong>
             </p>
-        `, { theme, badgeLabel: 'Tax Invoice & Booking Confirmation' });
+        `, { theme, badgeLabel: isCreditNote ? 'GST Credit Note' : isQuotation ? 'Official Quotation' : isProforma ? 'Proforma Invoice' : 'Tax Invoice & Booking Confirmation' });
 
         return await sendEmail({
             type: 'billing',

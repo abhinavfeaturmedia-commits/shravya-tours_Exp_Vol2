@@ -10,6 +10,8 @@ import {
   DMC_AI_MODELS,
 } from '../../../src/lib/pdfItineraryParser';
 import { buildItineraryPayloadFromParsedDmc } from '../../../src/lib/proposalApplyHelpers';
+import { buildMasterItineraryFromParsed } from '../../../src/lib/masterItinerarySchema';
+import { validateMasterItinerary } from '../../../src/lib/itineraryValidator';
 import { getInrRateForCurrency } from '../../../utils/currencyUtils';
 import { useItinerary } from '../ItineraryContext';
 import { useData } from '../../../context/DataContext';
@@ -65,7 +67,7 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
   const progressId = `${safeUid}-progress`;
 
   const {
-    updateTripDetails, replaceAllItems, updateDayMeta, updateTaxConfig,
+    updateTripDetails, replaceAllItems, updateDayMeta, updateExtraBuilderData, updateTaxConfig,
     items: currentItems, tripDetails, fxRates, setFaqs, faqs
   } = useItinerary();
   const {
@@ -166,12 +168,12 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
       const servicesCount = result.daysPlan.reduce((acc, d) => acc + d.items.length, 0);
       if (result.source === 'ai') {
         if (result.aiFallbackUsed) {
-          toast.info(`Completed via direct Gemini fallback (${result.daysPlan.length} days, ${servicesCount} services). Review before applying.`);
+          toast.info(`Completed via free OpenRouter failover (${result.daysPlan.length} days, ${servicesCount} services). Review & validate before applying.`);
         } else {
-          toast.success(`AI extracted ${result.daysPlan.length} days and ${servicesCount} services!`);
+          toast.success(`Free OpenRouter AI extracted ${result.daysPlan.length} days and ${servicesCount} services!`);
         }
       } else {
-        toast.warning(`Used offline backup parser (${result.daysPlan.length} days). Please review details before applying.`);
+        toast.warning(`Used offline backup parser (${result.daysPlan.length} days). Please run Checks & Fixes before applying.`);
       }
     } catch (err: any) {
       if (err?.name === 'AbortError' || controller.signal.aborted) {
@@ -216,6 +218,7 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
     if (valid.length === 0) return;
 
     if (mode === 'append_queue') {
+      setErrorMsg(null);
       setFiles(prev => {
         const next = [...prev, ...valid];
         toast.success(`Added ${valid.length} file(s) (${next.length} queued). Click "Analyze Files with AI" when ready.`);
@@ -403,6 +406,14 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
     Object.entries(payload.dayMetaUpdates).forEach(([dayStr, meta]) => {
       updateDayMeta(Number(dayStr), meta);
     });
+    const finalMaster = payload.masterItinerary || buildMasterItineraryFromParsed(parsedData);
+    const finalValidation = validateMasterItinerary(finalMaster);
+    updateExtraBuilderData({
+      masterItinerary: finalMaster,
+      validationReport: finalValidation,
+      supplierIdentity: finalMaster.supplierIdentity,
+      lastImportedAt: new Date().toISOString(),
+    });
     replaceAllItems(payload.itemsToApply);
 
     const catalogNote = payload.matchedCatalogCount > 0
@@ -504,7 +515,7 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
                     Select AI Engine
                   </span>
                   <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                    Multi-Model Cluster
+                    Free OpenRouter Only
                   </span>
                 </div>
                 <div className="mt-1 space-y-1 max-h-[300px] overflow-y-auto p-1">
@@ -557,6 +568,46 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
 
       {/* ── Modal Body ─────────────────────────────────────────────── */}
       <div className="flex-1 dmc-scroll-region p-4 sm:p-5 space-y-4">
+        {/* 7-Stage AI Processing Stepper */}
+        {(() => {
+          const stages = [
+            '1. Upload',
+            '2. Extract',
+            '3. Review',
+            '4. Master Plan',
+            '5. Validate',
+            '6. Approve Fixes',
+            '7. Final PDF',
+          ];
+          const activeStageIdx = isProcessing
+            ? 1
+            : parsedData
+              ? 4
+              : (files.length > 0 || rawText.trim().length > 0 ? 0 : 0);
+          return (
+            <nav aria-label="AI proposal workflow stages" className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              {stages.map((label, sIdx) => {
+                const isDoneStage = !isProcessing && parsedData && sIdx < 4;
+                const isCurrent = sIdx === activeStageIdx;
+                return (
+                  <span
+                    key={label}
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-black whitespace-nowrap border ${
+                      isCurrent
+                        ? 'bg-amber-500 text-white border-amber-600 shadow-xs'
+                        : isDoneStage
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-stone-100 text-stone-500 border-stone-200'
+                    }`}
+                  >
+                    {label}
+                  </span>
+                );
+              })}
+            </nav>
+          );
+        })()}
+
         {errorMsg && (
           <div role="alert" className="p-4 rounded-2xl bg-rose-50 border border-rose-200 flex items-start gap-3">
             <AlertCircle size={18} className="text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
@@ -564,13 +615,24 @@ export const PdfItineraryImportModal: React.FC<PdfItineraryImportModalProps> = (
               <p className="text-xs font-bold text-rose-800">Extraction Error</p>
               <p className="text-xs text-rose-600 mt-0.5">{errorMsg}</p>
             </div>
-            <button
-              type="button"
-              onClick={handleBackToInput}
-              className="text-xs font-bold text-rose-700 underline hover:text-rose-900 cursor-pointer"
-            >
-              Try Again
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {lastInput && (
+                <button
+                  type="button"
+                  onClick={() => executeExtraction(lastInput)}
+                  className="text-xs font-bold text-rose-700 underline hover:text-rose-900 cursor-pointer"
+                >
+                  Try Again
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleBackToInput}
+                className="text-xs font-semibold text-rose-500 hover:text-rose-800 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 

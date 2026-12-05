@@ -58,6 +58,49 @@ export function getIndianFinancialYear(dateInput?: string | Date | null): string
   return `${String(startYear).slice(-2)}-${String(endYear).slice(-2)}`;
 }
 
+export interface FinancialYearOption {
+  fy: string;
+  label: string;
+  dates: string;
+  isCurrent: boolean;
+}
+
+/**
+ * Dynamically builds descending Indian Financial Year options anchored to the current date,
+ * eliminating hardcoded year dropdowns that go stale across fiscal year rollovers.
+ */
+export function getAvailableFinancialYears(pastYears = 3, futureYears = 1): FinancialYearOption[] {
+  const now = new Date();
+  const currentStartYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  const options: FinancialYearOption[] = [];
+
+  for (let offset = futureYears; offset >= -pastYears; offset--) {
+    const startYear = currentStartYear + offset;
+    const endYear = startYear + 1;
+    const fy = `${String(startYear).slice(-2)}-${String(endYear).slice(-2)}`;
+    options.push({
+      fy,
+      label: `FY ${startYear}-${String(endYear).slice(-2)}`,
+      dates: `01 Apr ${startYear} – 31 Mar ${endYear}`,
+      isCurrent: offset === 0,
+    });
+  }
+
+  return options;
+}
+
+/**
+ * Dynamically builds descending calendar year options centered around the current year.
+ */
+export function getAvailableCalendarYears(pastYears = 2, futureYears = 2): number[] {
+  const currentYear = new Date().getFullYear();
+  const years: number[] = [];
+  for (let year = currentYear - pastYears; year <= currentYear + futureYears; year++) {
+    years.push(year);
+  }
+  return years;
+}
+
 /**
  * Returns clean prefix for a document type
  */

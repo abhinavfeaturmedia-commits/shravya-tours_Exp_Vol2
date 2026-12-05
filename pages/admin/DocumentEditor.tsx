@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useId } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { Save, ArrowLeft, Plus, Trash2, CheckCircle2, Printer, CreditCard, User, Mail, MapPin, Calendar, Users, FileCheck, ChevronDown, Loader2, Search, Link, Copy, Edit3, X, Check, FileText, ChevronRight, AlertCircle, Phone, List, ListOrdered } from 'lucide-react';
+import { Save, ArrowLeft, Plus, Trash2, CheckCircle2, Printer, CreditCard, User, Mail, MapPin, Calendar, Users, FileCheck, ChevronDown, Loader2, Search, Link, Copy, Edit3, X, Check, FileText, ChevronRight, AlertCircle, Phone, List, ListOrdered, Lock, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { useSettings } from '../../context/SettingsContext';
 import { useData } from '../../context/DataContext';
@@ -9,6 +9,7 @@ import { generateTrueInvoicePDF } from '../../utils/pdfGenerator';
 import { parsePaxString } from '../../utils/paxUtils';
 import { formatTripDuration } from '../../utils/packageUtils';
 import { SendEmailModal } from '../../components/admin/SendEmailModal';
+import { buildWhatsAppShareUrl } from '../../utils/invoiceHelpers';
 import { 
     INDIAN_GST_STATES, 
     isValidGstin, 
@@ -27,9 +28,10 @@ interface DescriptionEditorCellProps {
     value: string;
     onChange: (val: string) => void;
     placeholder?: string;
+    disabled?: boolean;
 }
 
-const DescriptionEditorCell: React.FC<DescriptionEditorCellProps> = ({ value, onChange, placeholder }) => {
+const DescriptionEditorCell: React.FC<DescriptionEditorCellProps> = ({ value, onChange, placeholder, disabled = false }) => {
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const [isFocused, setIsFocused] = useState(false);
 
@@ -41,6 +43,7 @@ const DescriptionEditorCell: React.FC<DescriptionEditorCellProps> = ({ value, on
     }, [value]);
 
     const applyFormat = (type: 'bold' | 'italic' | 'strike' | 'code' | 'ordered-list' | 'bullet-list' | 'quote' | 'vehicle' | 'duty' | 'route') => {
+        if (disabled) return;
         const el = textareaRef.current;
         if (!el) return;
         const start = el.selectionStart || 0;
@@ -162,6 +165,7 @@ const DescriptionEditorCell: React.FC<DescriptionEditorCellProps> = ({ value, on
                 : 'border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
         }`}>
             {/* ── Docked Header Toolbar ── */}
+            {!disabled && (
             <div className="bg-slate-50 dark:bg-slate-800/90 px-2.5 py-1 border-b border-slate-200/60 dark:border-slate-800 flex items-center justify-between gap-2 overflow-x-auto select-none [&::-webkit-scrollbar]:hidden [-ms-overflow-style:none] [scrollbar-width:none]">
                 {/* Formatting Tools */}
                 <div className="flex items-center gap-0.5 shrink-0">
@@ -266,6 +270,7 @@ const DescriptionEditorCell: React.FC<DescriptionEditorCellProps> = ({ value, on
                     </button>
                 </div>
             </div>
+            )}
 
             {/* ── Textarea Input ── */}
             <textarea
@@ -274,9 +279,12 @@ const DescriptionEditorCell: React.FC<DescriptionEditorCellProps> = ({ value, on
                 onChange={(e) => onChange(e.target.value)}
                 onFocus={() => setIsFocused(true)}
                 onBlur={() => setIsFocused(false)}
+                disabled={disabled}
                 placeholder={placeholder || "Enter details of tour packages, vehicles, flights, stays..."}
                 rows={2}
-                className="w-full min-h-[64px] bg-transparent outline-none text-slate-800 dark:text-slate-100 leading-relaxed font-semibold transition-all text-xs px-3.5 py-2.5 resize-y placeholder:text-slate-400 dark:placeholder:text-slate-500"
+                className={`w-full min-h-[64px] bg-transparent outline-none text-slate-800 dark:text-slate-100 leading-relaxed font-semibold transition-all text-xs px-3.5 py-2.5 placeholder:text-slate-400 dark:placeholder:text-slate-500 ${
+                    disabled ? 'opacity-70 cursor-not-allowed resize-none' : 'resize-y'
+                }`}
             />
         </div>
     );
@@ -426,6 +434,7 @@ export const DocumentEditor: React.FC = () => {
     const paramCustomerId = searchParams.get('customer_id') || '';
     const paramOriginalId = searchParams.get('original_id') || '';
     const paramOriginalNo = searchParams.get('original_no') || '';
+    const paramConvertFrom = searchParams.get('convert_from') || '';
     const paramType = searchParams.get('type') || (paramOriginalId ? 'CreditNote' : 'Invoice');
 
     const isEdit = Boolean(id);
@@ -482,12 +491,15 @@ export const DocumentEditor: React.FC = () => {
         }
         try {
             const token = localStorage.getItem('shravya_jwt') || localStorage.getItem('token') || localStorage.getItem('auth_token');
-            const res = await fetch(`/api/crud/invoices?booking_id=${encodeURIComponent(bId)}`, {
+            const res = await fetch(`/api/crud/invoices?eq_booking_id=${encodeURIComponent(bId)}`, {
                 headers: token ? { 'Authorization': `Bearer ${token}` } : {}
             });
             if (res.ok) {
-                const list = await res.json();
-                const active = Array.isArray(list) ? list.filter((i: any) => i.status !== 'Void' && i.id !== id) : [];
+                const payload = await res.json();
+                const list = Array.isArray(payload) ? payload : (payload?.data || []);
+                const active = Array.isArray(list)
+                    ? list.filter((i: any) => i.status !== 'Void' && i.id !== id && (i.document_type || 'Invoice') === 'Invoice')
+                    : [];
                 if (active.length > 0) {
                     setExistingBookingInvoice(active[0]);
                 } else {
@@ -538,7 +550,12 @@ export const DocumentEditor: React.FC = () => {
     const [showEmailModal, setShowEmailModal] = useState(false);
     const [emailModalRefId, setEmailModalRefId] = useState<string>('');
 
+    // Lock any officially issued/locked document (invoice_no or is_locked=1), plus Paid and Void documents
+    const isDocumentLocked = Number(docData.is_locked) === 1 || Boolean(docData.invoice_no);
+    const isLocked = isDocumentLocked || docData.payment_status === 'Paid' || docData.status === 'Void';
+
     const handleToggleTemplate = (tmplContent: string, tmplTitle: string) => {
+        if (isLocked) return;
         const cleanContent = cleanHtmlToPlainText(tmplContent);
         const currentNotes = docData.notes || '';
         const hasTmpl = currentNotes.includes(cleanContent);
@@ -595,6 +612,7 @@ export const DocumentEditor: React.FC = () => {
     };
 
     const addFromCatalog = (pkg: any) => {
+        if (isLocked) return;
         setItems([...items, {
             id: 'temp-' + generateId(),
             description: `${pkg.title}\nDestination: ${pkg.destination}\nDuration: ${formatTripDuration({ nights: pkg.nights, days: pkg.days })}`,
@@ -625,6 +643,37 @@ export const DocumentEditor: React.FC = () => {
 
     const [isSaveDropdownOpen, setIsSaveDropdownOpen] = useState(false);
 
+    // Pre-lock confirmation native <dialog> state
+    const [pendingIssueAction, setPendingIssueAction] = useState<{ emailAfter: boolean } | null>(null);
+    const issueConfirmDialogRef = useRef<HTMLDialogElement>(null);
+    const issueConfirmTitleId = useId();
+    const issueConfirmDescId = useId();
+
+    useEffect(() => {
+        const dialog = issueConfirmDialogRef.current;
+        if (!dialog) return;
+        if (pendingIssueAction) {
+            if (!dialog.open) {
+                dialog.returnValue = '';
+                dialog.showModal();
+            }
+        } else if (dialog.open) {
+            dialog.returnValue = '';
+            dialog.close();
+        }
+    }, [pendingIssueAction]);
+
+    useEffect(() => {
+        if (!isSaveDropdownOpen) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') {
+                setIsSaveDropdownOpen(false);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [isSaveDropdownOpen]);
+
     // ── Custom Fields & Editable Labels ──────────────────────────────
     // fieldLabels: renamed labels for the 5 fixed charge rows
     const [fieldLabels, setFieldLabels] = useState<Record<string, string>>({});
@@ -643,6 +692,7 @@ export const DocumentEditor: React.FC = () => {
             fetchDocument(id);
         } else {
             if (paramOriginalId) prefillFromOriginalInvoice(paramOriginalId);
+            else if (paramConvertFrom) prefillFromDocumentConversion(paramConvertFrom, paramType);
             else if (paramBookingId) prefillFromBooking(paramBookingId);
             else if (paramLeadId) prefillFromLead(paramLeadId);
             else if (paramCustomerId) prefillFromCustomer(paramCustomerId);
@@ -737,9 +787,113 @@ export const DocumentEditor: React.FC = () => {
         }
     };
 
+    const prefillFromDocumentConversion = async (srcId: string, targetDocType: string) => {
+        try {
+            const token = localStorage.getItem('shravya_jwt') || localStorage.getItem('token');
+            const headers = { 'Authorization': `Bearer ${token}` };
+            const [docRes, itemsRes, cfRes] = await Promise.all([
+                fetch(`/api/crud/invoices/${encodeURIComponent(srcId)}`, { headers, cache: 'no-store' }),
+                fetch(`/api/crud/invoice_items?eq_invoice_id=${encodeURIComponent(srcId)}`, { headers, cache: 'no-store' }),
+                fetch(`/api/crud/invoice_custom_fields?eq_invoice_id=${encodeURIComponent(srcId)}`, { headers, cache: 'no-store' }),
+            ]);
+            if (!docRes.ok) {
+                toast.error('Source document could not be loaded');
+                return;
+            }
+            const { data } = await docRes.json();
+            if (!data) return;
+
+            const todayStr = new Date().toISOString().split('T')[0];
+            const dueDateObj = new Date();
+            dueDateObj.setDate(dueDateObj.getDate() + 3);
+            const defaultDueStr = dueDateObj.toISOString().split('T')[0];
+
+            setDocData((prev: any) => ({
+                ...prev,
+                id: undefined,
+                document_type: targetDocType || 'Invoice',
+                invoice_no: '',
+                financial_year: '',
+                sequence_number: 0,
+                is_locked: 0,
+                status: 'Draft',
+                payment_status: 'Unpaid',
+                amount_paid: 0,
+                advance_received: Number(data.advance_received || 0),
+                issue_date: todayStr,
+                due_date: formatLocalDate(data.due_date) && formatLocalDate(data.due_date) >= todayStr ? formatLocalDate(data.due_date) : defaultDueStr,
+                client_name: data.client_name || '',
+                email: data.email || '',
+                phone: data.phone || '',
+                address: data.address || '',
+                is_gst: data.is_gst !== undefined && data.is_gst !== null ? Number(data.is_gst) : 1,
+                client_gst: data.client_gst || '',
+                gst_type: data.gst_type || 'CGST_SGST',
+                place_of_supply: data.place_of_supply || prev.place_of_supply,
+                place_of_supply_code: data.place_of_supply_code || prev.place_of_supply_code,
+                reverse_charge: data.reverse_charge || 'No',
+                travel_dates: data.travel_dates || '',
+                travel_date_from: formatLocalDate(data.travel_date_from),
+                travel_date_to: formatLocalDate(data.travel_date_to),
+                booking_id: data.booking_id || '',
+                lead_id: data.lead_id || '',
+                customer_id: data.customer_id || '',
+                adults: data.adults ?? 2,
+                children: data.children ?? 0,
+                driver_stay_allowance: Number(data.driver_stay_allowance || 0),
+                extra_km_charges: Number(data.extra_km_charges || 0),
+                extra_hrs_charges: Number(data.extra_hrs_charges || 0),
+                notes: data.notes || prev.notes,
+            }));
+
+            if (data.discount !== undefined && data.discount !== null) {
+                setDiscount(Number(data.discount) || 0);
+            }
+            if (data.field_labels) {
+                try { setFieldLabels(JSON.parse(data.field_labels)); } catch {}
+            }
+
+            if (itemsRes.ok) {
+                const itemsData = await itemsRes.json();
+                if (Array.isArray(itemsData.data) && itemsData.data.length > 0) {
+                    setItems(itemsData.data.map((it: any) => ({
+                        id: 'temp-' + generateId(),
+                        description: it.description || '',
+                        quantity: Number(it.quantity || 1),
+                        total_days_km: it.total_days_km || '1',
+                        unit_price: Number(it.unit_price || 0),
+                        tax_rate: Number(it.tax_rate || 0),
+                        hsn_sac: it.hsn_sac || fi.defaultSacCode || DEFAULT_SAC_CODE,
+                        date_from: formatLocalDate(it.date_from),
+                        date_to: formatLocalDate(it.date_to)
+                    })));
+                }
+            }
+
+            if (cfRes.ok) {
+                const cfData = await cfRes.json();
+                if (Array.isArray(cfData.data) && cfData.data.length > 0) {
+                    setCustomFields(cfData.data.map((cf: any) => ({
+                        id: 'temp-' + generateId(),
+                        label: cf.label || '',
+                        amount: Number(cf.amount || 0),
+                        is_deduction: Boolean(cf.is_deduction)
+                    })));
+                }
+            }
+
+            toast.info(`Cloned details into a new ${targetDocType || 'Invoice'} draft. Review and save or Issue & Lock.`);
+        } catch (err) {
+            console.error('Failed to prefill converted document:', err);
+            toast.error('Failed to load source document for conversion');
+        } finally {
+            setLoading(false);
+        }
+    };
+
     // Auto-load the default T&C template when creating a new document
     useEffect(() => {
-        if (isEdit) return; // Don't overwrite loaded document data
+        if (isEdit || paramConvertFrom) return; // Don't overwrite loaded or converted document data
         if (masterTermsTemplates.length === 0) return;
         const defaultTemplate = masterTermsTemplates.find(t => t.isDefault && t.status === 'Active');
         if (defaultTemplate) {
@@ -953,6 +1107,8 @@ export const DocumentEditor: React.FC = () => {
                             total_days_km: it.total_days_km || '1',
                             unit_price: Number(it.unit_price !== undefined && it.unit_price !== null ? it.unit_price : 0),
                             tax_rate: Number(it.tax_rate || 0),
+                            tax_amount: Number(it.tax_amount || 0),
+                            total: Number(it.total || 0),
                             hsn_sac: it.hsn_sac || fi.defaultSacCode || DEFAULT_SAC_CODE,
                             date_from: formatLocalDate(it.date_from),
                             date_to: formatLocalDate(it.date_to)
@@ -1105,16 +1261,19 @@ export const DocumentEditor: React.FC = () => {
     };
 
     const handleItemChange = (index: number, field: string, value: any) => {
+        if (isLocked) return;
         const newItems = [...items];
         newItems[index] = { ...newItems[index], [field]: value };
         setItems(newItems);
     };
 
     const addItem = () => {
+        if (isLocked) return;
         setItems([...items, { id: 'temp-' + generateId(), description: '', quantity: 1, total_days_km: '1', unit_price: 0, tax_rate: 0, hsn_sac: fi.defaultSacCode || DEFAULT_SAC_CODE }]);
     };
 
     const removeItem = (index: number) => {
+        if (isLocked) return;
         const itemToRemove = items[index];
         if (isEdit && itemToRemove.id && !String(itemToRemove.id).startsWith('temp-')) {
             setDeletedItemIds([...deletedItemIds, itemToRemove.id]);
@@ -1125,6 +1284,7 @@ export const DocumentEditor: React.FC = () => {
     };
 
     const applySacCode = (code: string, rowIndex?: number | null, autoSetTax: boolean = true) => {
+        if (isLocked) return;
         const sacInfo = getSacDetails(code);
         const taxRate = autoSetTax && sacInfo ? sacInfo.gstRate : null;
 
@@ -1174,9 +1334,29 @@ export const DocumentEditor: React.FC = () => {
         return { num: 1, unit: 'Days' };
     };
 
-    const subtotal = items.reduce((sum, item) => sum + (parseDaysKm(item.total_days_km) * Number(item.unit_price || 0)), 0);
+    const getItemQty = (item: any): number => Math.max(1, Number(item?.quantity || 1));
+
+    const computeItemBaseAmount = (item: any): number => {
+        if (isLocked && Number(item?.total || 0) > 0) {
+            const storedTotal = Number(item.total);
+            const storedTax = Number(item.tax_amount || 0);
+            if (storedTax > 0) return storedTotal - storedTax;
+            const ratePct = docData.is_gst === 1 ? Number(item.tax_rate || 0) : 0;
+            return ratePct > 0 ? storedTotal / (1 + ratePct / 100) : storedTotal;
+        }
+        return getItemQty(item) * parseDaysKm(item?.total_days_km) * Number(item?.unit_price || 0);
+    };
+
+    const computedSubtotal = items.reduce((sum, item) => sum + computeItemBaseAmount(item), 0);
+    const computedTaxTotal = docData.is_gst === 1
+        ? items.reduce((sum, item) => {
+            if (isLocked && Number(item?.tax_amount || 0) > 0) return sum + Number(item.tax_amount);
+            return sum + (computeItemBaseAmount(item) * (Number(item.tax_rate || 0) / 100));
+        }, 0)
+        : 0;
+    const subtotal = isLocked && Number(docData.subtotal) > 0 ? Number(docData.subtotal) : computedSubtotal;
     const taxTotal = docData.is_gst === 1
-        ? items.reduce((sum, item) => sum + ((parseDaysKm(item.total_days_km) * Number(item.unit_price || 0)) * (Number(item.tax_rate || 0) / 100)), 0)
+        ? (isLocked && Number(docData.tax_total) > 0 ? Number(docData.tax_total) : computedTaxTotal)
         : 0;
     const activeTaxRates: number[] = Array.from(new Set<number>(items.filter(item => Number(item.tax_rate) > 0).map(item => Number(item.tax_rate)))).sort((a: number, b: number) => a - b);
     const igstRatesStr = activeTaxRates.length > 0 ? ` (${activeTaxRates.map((r: number) => `${r}%`).join(', ')})` : '';
@@ -1198,6 +1378,7 @@ export const DocumentEditor: React.FC = () => {
 
     // ── Custom Field Helpers ──────────────────────────────────────────
     const addCustomField = () => {
+        if (isLocked) return;
         setCustomFields(prev => [...prev, {
             id: 'temp-' + generateId(),
             label: '',
@@ -1208,10 +1389,12 @@ export const DocumentEditor: React.FC = () => {
     };
 
     const updateCustomField = (index: number, patch: Partial<typeof customFields[0]>) => {
+        if (isLocked) return;
         setCustomFields(prev => prev.map((cf, i) => i === index ? { ...cf, ...patch } : cf));
     };
 
     const removeCustomField = (index: number) => {
+        if (isLocked) return;
         const cf = customFields[index];
         if (isEdit && cf.id && !String(cf.id).startsWith('temp-')) {
             setDeletedCustomFieldIds(prev => [...prev, cf.id]);
@@ -1286,8 +1469,40 @@ export const DocumentEditor: React.FC = () => {
         setIsDirty(true);
     };
 
-    // Fix #9 — Only lock Paid and Void invoices; Sent invoices remain editable for typo fixes
-    const isLocked = docData.payment_status === 'Paid' || docData.status === 'Void';
+    const formatModalCurrency = (amount: number): string => {
+        const val = Number(amount || 0);
+        return val % 1 === 0
+            ? Math.round(val).toLocaleString('en-IN')
+            : val.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    };
+
+    const requestIssueAndLock = (emailAfter: boolean) => {
+        setIsSaveDropdownOpen(false);
+        if (isEdit && isLocked) {
+            toast.error('This invoice is already locked and cannot be edited.');
+            return;
+        }
+        if (!docData.client_name?.trim()) {
+            toast.error('Client name is required');
+            return;
+        }
+        if (items.length === 0) {
+            toast.error('At least one item is required');
+            return;
+        }
+        if (emailAfter && !docData.email?.trim()) {
+            toast.error('Client email address is required to email invoice.');
+            return;
+        }
+        setPendingIssueAction({ emailAfter });
+    };
+
+    const confirmIssueAndLock = async () => {
+        if (!pendingIssueAction || saving) return;
+        const { emailAfter } = pendingIssueAction;
+        await handleSave(true, emailAfter);
+        setPendingIssueAction(null);
+    };
 
     const duplicateToDraft = async () => {
         setSaving(true);
@@ -1332,12 +1547,12 @@ export const DocumentEditor: React.FC = () => {
                     description: item.description || '',
                     date_from: item.date_from || null,
                     date_to: item.date_to || null,
-                    quantity: Number(item.quantity || 1),
+                    quantity: getItemQty(item),
                     total_days_km: item.total_days_km || '1',
                     unit_price: Number(item.unit_price || 0),
                     tax_rate: Number(item.tax_rate || 0),
-                    tax_amount: (parseDaysKm(item.total_days_km) * Number(item.unit_price || 0)) * (Number(item.tax_rate || 0) / 100),
-                    total: (parseDaysKm(item.total_days_km) * Number(item.unit_price || 0)) * (1 + Number(item.tax_rate || 0) / 100),
+                    tax_amount: computeItemBaseAmount(item) * (Number(item.tax_rate || 0) / 100),
+                    total: computeItemBaseAmount(item) * (1 + Number(item.tax_rate || 0) / 100),
                     hsn_sac: item.hsn_sac || fi.defaultSacCode || DEFAULT_SAC_CODE
                 };
                 await fetch('/api/crud/invoice_items', {
@@ -1374,7 +1589,11 @@ export const DocumentEditor: React.FC = () => {
         }
     };
 
-    const handleSave = async (generate: boolean = false, emailClientAfterIssue: boolean = false): Promise<string | null> => {
+    const handleSave = async (generate: boolean = false, emailClientAfterIssue: boolean = false, statusOverride?: string): Promise<string | null> => {
+        if (isEdit && isLocked) {
+            toast.error('This document is locked and cannot be edited. Use Duplicate or Credit Note instead.');
+            return null;
+        }
         if (!docData.client_name?.trim()) {
             toast.error('Client name is required');
             return null;
@@ -1390,16 +1609,17 @@ export const DocumentEditor: React.FC = () => {
             // Format item payloads
             const processedItems = items.map(item => {
                 const isNew = String(item.id).startsWith('temp-') || !isEdit;
+                const qtyCount = getItemQty(item);
                 const daysKmCount = parseDaysKm(item.total_days_km);
                 const unitPrice = Number(item.unit_price !== undefined ? item.unit_price : 0);
                 const taxRate = Number(item.tax_rate || 0);
-                const baseAmount = daysKmCount * unitPrice;
+                const baseAmount = qtyCount * daysKmCount * unitPrice;
                 const taxAmount = docData.is_gst === 1 ? baseAmount * (taxRate / 100) : 0;
                 const total = baseAmount + taxAmount;
                 return {
                     id: isNew ? (String(item.id).startsWith('temp-') || !item.id ? generateId() : item.id) : item.id,
                     description: item.description || '',
-                    quantity: Number(item.quantity || 1),
+                    quantity: qtyCount,
                     total_days_km: String(item.total_days_km || '1'),
                     unit_price: unitPrice,
                     tax_rate: taxRate,
@@ -1546,11 +1766,17 @@ export const DocumentEditor: React.FC = () => {
                 }
 
                 setIsDirty(false);
+                if (issueConfirmDialogRef.current?.open) {
+                    issueConfirmDialogRef.current.returnValue = '';
+                    issueConfirmDialogRef.current.close();
+                }
+                setPendingIssueAction(null);
                 navigate('/admin/invoices');
                 return finalDoc.id;
             }
 
             // ── FLOW B: SAVE DRAFT OR UPDATE EXISTING DOCUMENT ──
+            const resolvedStatus = statusOverride || (generate ? (docData.status === 'Void' ? 'Void' : 'Sent') : (docData.status || 'Draft'));
             const payload = {
                 ...docData,
                 subtotal,
@@ -1558,10 +1784,10 @@ export const DocumentEditor: React.FC = () => {
                 discount: discountAmt,
                 total_amount: totalAmount,
                 balance_due: balanceDue,
-                status: generate ? (docData.status === 'Void' ? 'Void' : 'Sent') : (docData.status || 'Draft'),
+                status: resolvedStatus,
                 payment_status: resolvedPaymentStatus,
                 amount_paid: docData.amount_paid || 0,
-                issue_date: isEdit ? (safeIssueDate) : new Date().toISOString().split('T')[0],
+                issue_date: safeIssueDate,
                 due_date: safeDueDate,
                 travel_date_from: docData.travel_date_from ? formatLocalDate(docData.travel_date_from) : null,
                 travel_date_to: docData.travel_date_to ? formatLocalDate(docData.travel_date_to) : null,
@@ -1594,9 +1820,17 @@ export const DocumentEditor: React.FC = () => {
                 invoiceId = resData.data?.id;
             }
 
+            const assertChildResOk = async (res: Response, context: string) => {
+                if (!res.ok) {
+                    const errJson = await res.json().catch(() => null);
+                    throw new Error(errJson?.error || `${context} failed (HTTP ${res.status})`);
+                }
+            };
+
             if (isEdit && deletedItemIds.length > 0) {
                 for (const delId of deletedItemIds) {
-                    await fetch(`/api/crud/invoice_items/${delId}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${token}` } });
+                    const delRes = await fetch(`/api/crud/invoice_items/${delId}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${token}` } });
+                    await assertChildResOk(delRes, 'Remove deleted line item');
                 }
             }
 
@@ -1607,39 +1841,44 @@ export const DocumentEditor: React.FC = () => {
                     invoice_id: invoiceId
                 };
                 if (isNew) {
-                    await fetch('/api/crud/invoice_items', {
+                    const itemRes = await fetch('/api/crud/invoice_items', {
                         method: 'POST',
                         headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
                         body: JSON.stringify(itemPayload)
                     });
+                    await assertChildResOk(itemRes, 'Save line item');
                 } else {
-                    await fetch(`/api/crud/invoice_items/${item.id}`, {
+                    const itemRes = await fetch(`/api/crud/invoice_items/${item.id}`, {
                         method: 'PUT',
                         headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
                         body: JSON.stringify(itemPayload)
                     });
+                    await assertChildResOk(itemRes, 'Update line item');
                 }
             }
 
             // Save custom fields
             for (const delId of deletedCustomFieldIds) {
-                await fetch(`/api/crud/invoice_custom_fields/${delId}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${token}` } });
+                const delCfRes = await fetch(`/api/crud/invoice_custom_fields/${delId}`, { method: 'DELETE', headers: { 'Authorization': `Bearer ${token}` } });
+                await assertChildResOk(delCfRes, 'Remove custom field');
             }
             for (const cf of processedCustomFields) {
                 const cfIsNew = String(cf.id).startsWith('temp-') || !isEdit;
                 const cfPayload = { ...cf, invoice_id: invoiceId };
                 if (cfIsNew) {
-                    await fetch('/api/crud/invoice_custom_fields', {
+                    const cfRes = await fetch('/api/crud/invoice_custom_fields', {
                         method: 'POST',
                         headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
                         body: JSON.stringify(cfPayload)
                     });
+                    await assertChildResOk(cfRes, 'Save custom field');
                 } else {
-                    await fetch(`/api/crud/invoice_custom_fields/${cf.id}`, {
+                    const cfRes = await fetch(`/api/crud/invoice_custom_fields/${cf.id}`, {
                         method: 'PUT',
                         headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
                         body: JSON.stringify(cfPayload)
                     });
+                    await assertChildResOk(cfRes, 'Update custom field');
                 }
             }
 
@@ -1649,6 +1888,9 @@ export const DocumentEditor: React.FC = () => {
             if (generate) {
                 await generateTrueInvoicePDF({ ...payload, id: invoiceId }, items, co, fi, customFields, fieldLabels);
                 toast.success('PDF generated and downloaded!');
+            } else if (statusOverride === 'Void') {
+                setDocData((prev: any) => ({ ...prev, status: 'Void' }));
+                toast.success('Document marked as Void and locked.');
             } else {
                 toast.success('Document saved successfully as Draft!');
             }
@@ -1673,47 +1915,35 @@ export const DocumentEditor: React.FC = () => {
     const handleRecordPayment = async () => {
         if (!id) { toast.error('Save the invoice first before recording a payment.'); return; }
         if (paymentAmount <= 0) { toast.error('Payment amount must be greater than zero.'); return; }
-        if (paymentAmount > (totalAmount - Number(docData.amount_paid || 0))) {
+        const remaining = Math.max(0, totalAmount - (Number(docData.amount_paid || 0) + Number(docData.advance_received || 0)));
+        if (paymentAmount > remaining + 0.5) {
             toast.error('Payment exceeds outstanding balance.'); return;
         }
         setRecordingPayment(true);
         try {
             const token = (localStorage.getItem('shravya_jwt') || localStorage.getItem('token'));
-            const newAmountPaid = Number(docData.amount_paid || 0) + paymentAmount;
-            const newStatus = newAmountPaid >= totalAmount ? 'Paid' : 'Partially Paid';
-
-            // 1. Update invoice amount_paid + payment_status + balance_due
-            const newBalanceDue = Math.max(0, totalAmount - (newAmountPaid + Number(docData.advance_received || 0)));
-            await fetch(`/api/crud/invoices/${id}`, {
-                method: 'PUT',
-                headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-                body: JSON.stringify({ amount_paid: newAmountPaid, payment_status: newStatus, balance_due: newBalanceDue })
-            });
-
-            // 2. Create a booking_transactions entry (for ledger, even if no booking_id)
-            const txPayload: any = {
-                id: generateId(),
-                amount: paymentAmount,
-                type: 'Payment',
-                method: paymentMethod,
-                reference: id,
-                notes: paymentNote || `Payment for Invoice #${id.slice(0, 6).toUpperCase()}`,
-                date: new Date().toISOString().split('T')[0]
-            };
-            if (docData.booking_id) txPayload.booking_id = docData.booking_id;
-
-            await fetch('/api/crud/booking_transactions', {
+            const res = await fetch(`/api/invoices/${encodeURIComponent(id)}/record-payment`, {
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-                body: JSON.stringify(txPayload)
+                body: JSON.stringify({
+                    amount: paymentAmount,
+                    method: paymentMethod,
+                    note: paymentNote || `Payment for ${docData.invoice_no || '#' + id.slice(0, 6).toUpperCase()}`,
+                    date: new Date().toISOString().split('T')[0]
+                })
             });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(json?.error || 'Failed to record payment');
+            }
+            const nextState = json.data || {};
 
-            // 3. Update local state (including recalculated balance_due)
-            setDocData(prev => ({ 
-                ...prev, 
-                amount_paid: newAmountPaid, 
-                payment_status: newStatus,
-                balance_due: newBalanceDue
+            setDocData((prev: any) => ({
+                ...prev,
+                amount_paid: nextState.amount_paid ?? (Number(prev.amount_paid || 0) + paymentAmount),
+                payment_status: nextState.payment_status ?? prev.payment_status,
+                status: nextState.status ?? prev.status,
+                balance_due: nextState.balance_due ?? Math.max(0, remaining - paymentAmount)
             }));
 
             if (docData.booking_id) {
@@ -1725,20 +1955,21 @@ export const DocumentEditor: React.FC = () => {
             setShowPaymentModal(false);
             setPaymentAmount(0);
             setPaymentNote('');
-            toast.success(`Payment of ₹${paymentAmount.toLocaleString('en-IN')} recorded! Status: ${newStatus}`);
-        } catch (err) {
+            toast.success(`Payment of ₹${paymentAmount.toLocaleString('en-IN')} recorded! Status: ${nextState.payment_status || 'Updated'}`);
+        } catch (err: any) {
             console.error('Payment record failed:', err);
-            toast.error('Failed to record payment.');
+            toast.error(err?.message || 'Failed to record payment.');
         } finally {
             setRecordingPayment(false);
         }
     };
 
     const handleWhatsApp = () => {
-        const docName = docData.document_type;
-        const total = totalAmount.toLocaleString('en-IN');
-        const text = `Hi ${docData.client_name},\n\nHere is your ${docName} ${id ? `#${fi.invoicePrefix || 'INV'}-${id}` : ''} for ₹${total}.\n\nPayment Status: ${docData.payment_status}\n\nThank you for choosing ${co.companyName || 'SHRAWELLO Travel Hub'}!`;
-        window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
+        const url = buildWhatsAppShareUrl(
+            { ...docData, id, total_amount: totalAmount, balance_due: balanceDue },
+            co.companyName || 'SHRAWELLO Travel Hub'
+        );
+        window.open(url, '_blank', 'noopener,noreferrer');
     };
 
     if (loading) return (
@@ -2191,7 +2422,7 @@ export const DocumentEditor: React.FC = () => {
                     <div className="h-6 w-px bg-slate-200/80 dark:bg-slate-800" />
 
                     {/* Violet Record Payment Action */}
-                    {id && docData.payment_status !== 'Paid' && (
+                    {id && docData.payment_status !== 'Paid' && docData.status !== 'Void' && (
                         <button
                             onClick={() => { setPaymentAmount(Math.max(0, totalAmount - Number(docData.amount_paid || 0))); setShowPaymentModal(true); }}
                             className="h-9 px-4 bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-700 hover:to-indigo-700 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 transition-all shadow-md shadow-violet-500/15 hover:scale-[1.02] active:scale-95"
@@ -2204,7 +2435,7 @@ export const DocumentEditor: React.FC = () => {
                     {docData.invoice_no && isEdit ? (
                         <div className="flex items-center gap-2">
                             <div className="h-9 px-3 bg-emerald-50 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-400 rounded-xl text-xs font-bold flex items-center gap-1.5 border border-emerald-200 dark:border-emerald-900/40 shadow-sm font-mono">
-                                <span className="material-symbols-outlined text-[15px] text-emerald-500">verified</span>
+                                <Lock size={13} className="text-emerald-500" />
                                 {docData.invoice_no}
                             </div>
                             
@@ -2238,72 +2469,106 @@ export const DocumentEditor: React.FC = () => {
                                 Duplicate
                             </button>
                         </div>
+                    ) : isLocked && isEdit ? (
+                        <div className="flex items-center gap-2">
+                            <div className="h-9 px-3 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold flex items-center gap-1.5 border border-slate-200 dark:border-slate-700 shadow-sm">
+                                <Lock size={13} className="text-slate-500" />
+                                Locked ({docData.status === 'Void' ? 'Void' : docData.payment_status})
+                            </div>
+                            <button 
+                                disabled={saving} 
+                                onClick={duplicateToDraft} 
+                                className="h-9 px-3 border border-amber-200 bg-amber-50 hover:bg-amber-100 dark:border-amber-900/30 dark:bg-amber-950/20 text-amber-700 dark:text-amber-400 text-xs font-bold rounded-xl flex items-center gap-1.5 transition-all disabled:opacity-50 hover:scale-[1.02] active:scale-95"
+                            >
+                                {saving ? <Loader2 size={13} className="animate-spin" /> : <Copy size={13} />}
+                                Duplicate
+                            </button>
+                        </div>
                     ) : (
                         <div className="relative flex items-center">
-                            {/* Left Side: Issue & Generate (Main action) */}
+                            {/* Left Side: Safe Top Primary Action — Save as Draft */}
                             <button
+                                type="button"
                                 disabled={saving}
-                                onClick={() => handleSave(true)}
-                                className={`h-9 pl-4 pr-3.5 text-white text-xs font-bold rounded-l-xl flex items-center gap-1.5 transition-all disabled:opacity-50 hover:opacity-95 shadow-md ${
-                                    docData.document_type === 'CreditNote'
-                                        ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-500/10'
-                                        : 'bg-orange-600 hover:bg-orange-700 shadow-orange-500/10'
-                                }`}
+                                onClick={() => handleSave(false)}
+                                className="h-9 pl-4 pr-3.5 bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-xs font-bold rounded-l-xl flex items-center gap-1.5 transition-all disabled:opacity-50 shadow-md shadow-slate-900/10"
                             >
-                                {saving ? <Loader2 size={13} className="animate-spin" /> : <CheckCircle2 size={13} />}
-                                {saving ? 'Issuing…' : `Issue & Lock ${docData.document_type === 'CreditNote' ? 'Credit Note' : docData.document_type}`}
+                                {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                                {saving ? 'Saving…' : 'Save as Draft'}
                             </button>
                             
                             {/* Right Side: Split Arrow Dropdown Trigger */}
                             <button
+                                type="button"
                                 disabled={saving}
+                                aria-expanded={isSaveDropdownOpen}
+                                aria-controls="invoice-save-actions-menu"
+                                aria-label="More save and issue options"
                                 onClick={() => setIsSaveDropdownOpen(!isSaveDropdownOpen)}
-                                className={`h-9 px-2 text-white rounded-r-xl border-l border-white/20 flex items-center justify-center transition-all disabled:opacity-50 ${
-                                    docData.document_type === 'CreditNote' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-orange-600 hover:bg-orange-700'
-                                }`}
+                                className="h-9 px-2.5 bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white rounded-r-xl border-l border-white/20 flex items-center justify-center transition-all disabled:opacity-50"
                             >
                                 <ChevronDown size={14} className={`transition-transform duration-200 ${isSaveDropdownOpen ? 'rotate-180' : ''}`} />
                             </button>
 
-                            {/* Dropdown Options Box */}
+                            {/* Dropdown Options Box: Top = Draft, Bottom = Issue & Lock */}
                             {isSaveDropdownOpen && (
                                 <>
                                     <div className="fixed inset-0 z-40" onClick={() => setIsSaveDropdownOpen(false)} />
-                                    <div className="absolute right-0 top-full mt-2 w-56 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 overflow-hidden py-1 animate-[scaleIn_0.15s_ease-out]">
+                                    <div
+                                        id="invoice-save-actions-menu"
+                                        className="absolute right-0 top-full mt-2 w-64 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 overflow-hidden py-1 animate-[scaleIn_0.15s_ease-out]"
+                                    >
                                         <button
-                                            onClick={() => {
-                                                setIsSaveDropdownOpen(false);
-                                                if (!docData.email?.trim()) {
-                                                    toast.error('Client email address is required to email invoice.');
-                                                    return;
-                                                }
-                                                handleSave(true, true);
-                                            }}
-                                            className="w-full text-left px-4 py-2.5 text-xs text-orange-600 dark:text-orange-400 hover:bg-orange-50 dark:hover:bg-orange-950/20 flex items-center gap-2 font-bold"
-                                        >
-                                            <Mail size={13} className="text-orange-500" />
-                                            Issue, Lock &amp; Email Client
-                                        </button>
-                                        <button
+                                            type="button"
                                             onClick={() => {
                                                 setIsSaveDropdownOpen(false);
                                                 handleSave(false);
                                             }}
-                                            className="w-full text-left px-4 py-2.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/50 flex items-center gap-2 font-medium border-t border-slate-100 dark:border-slate-700"
+                                            className="w-full text-left px-4 py-2.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/50 flex items-center gap-2 font-bold"
                                         >
-                                            <Save size={13} className="text-slate-400" />
+                                            <Save size={13} className="text-slate-500" />
                                             Save as Draft (No Sequence)
                                         </button>
                                         <button
+                                            type="button"
                                             onClick={() => {
                                                 setIsSaveDropdownOpen(false);
-                                                setDocData((prev: any) => ({...prev, status: 'Void'}));
-                                                setTimeout(() => handleSave(false), 0);
+                                                handleSave(false, false, 'Void');
                                             }}
                                             className="w-full text-left px-4 py-2.5 text-xs text-purple-600 dark:text-purple-400 hover:bg-purple-50 dark:hover:bg-purple-900/20 flex items-center gap-2 font-medium border-t border-slate-100 dark:border-slate-700"
                                         >
                                             <AlertCircle size={13} className="text-purple-400" />
                                             Mark as Void
+                                        </button>
+
+                                        <hr className="my-1 border-slate-100 dark:border-slate-700" />
+                                        <p className="px-4 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                                            Final Official Lock
+                                        </p>
+
+                                        <button
+                                            type="button"
+                                            onClick={() => requestIssueAndLock(true)}
+                                            className={`w-full text-left px-4 py-2.5 text-xs flex items-center gap-2 font-semibold ${
+                                                docData.document_type === 'CreditNote'
+                                                    ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/20'
+                                                    : 'text-orange-600 dark:text-orange-400 hover:bg-orange-50 dark:hover:bg-orange-950/20'
+                                            }`}
+                                        >
+                                            <Mail size={13} className={docData.document_type === 'CreditNote' ? 'text-rose-500' : 'text-orange-500'} />
+                                            Issue, Lock &amp; Email Client
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => requestIssueAndLock(false)}
+                                            className={`w-full text-left px-4 py-2.5 text-xs flex items-center gap-2 font-extrabold border-t border-slate-100 dark:border-slate-700 ${
+                                                docData.document_type === 'CreditNote'
+                                                    ? 'text-rose-700 dark:text-rose-300 bg-rose-50/70 dark:bg-rose-950/25 hover:bg-rose-100/80 dark:hover:bg-rose-950/40'
+                                                    : 'text-orange-700 dark:text-orange-300 bg-orange-50/70 dark:bg-orange-950/25 hover:bg-orange-100/80 dark:hover:bg-orange-950/40'
+                                            }`}
+                                        >
+                                            <Lock size={13} className={docData.document_type === 'CreditNote' ? 'text-rose-600' : 'text-orange-600'} />
+                                            {`Issue & Lock ${docData.document_type === 'CreditNote' ? 'Credit Note' : docData.document_type}`}
                                         </button>
                                     </div>
                                 </>
@@ -2315,6 +2580,25 @@ export const DocumentEditor: React.FC = () => {
 
             {/* Document Workspace */}
             <div className="max-w-5xl xl:max-w-6xl 2xl:max-w-[1240px] mx-auto w-full px-4 sm:px-6 lg:px-8 py-8 pb-16 print:p-0 print:max-w-none">
+                {isLocked && isEdit && (
+                    <div className="mb-5 rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/90 dark:bg-amber-950/30 px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm print:hidden">
+                        <div className="flex items-start sm:items-center gap-3">
+                            <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                                <Lock size={17} />
+                            </div>
+                            <div className="text-xs">
+                                <p className="font-extrabold text-amber-950 dark:text-amber-100">
+                                    {docData.invoice_no
+                                        ? `Locked Official Document (${docData.invoice_no})`
+                                        : `Document Locked (${docData.status === 'Void' ? 'Void' : docData.payment_status})`}
+                                </p>
+                                <p className="text-amber-800 dark:text-amber-300/90 mt-0.5">
+                                    Once an invoice is locked, you cannot edit its items, amounts, dates, or client details. You can still record payments, download or email the PDF, create a Credit Note, or Duplicate it into a new draft.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                )}
                 <div id="print-section" className="bg-white dark:bg-[#111827] rounded-2xl shadow-[0_4px_32px_rgba(0,0,0,0.06)] dark:shadow-[0_12px_40px_rgba(0,0,0,0.4)] border border-slate-200/60 dark:border-slate-800/80 overflow-hidden relative transition-all duration-300">
 
                     {/* Document Header */}
@@ -2325,7 +2609,7 @@ export const DocumentEditor: React.FC = () => {
                                 {['Invoice','Quotation','Proforma','CreditNote'].map(type => (
                                     <button
                                         key={type}
-                                        disabled={isLocked && isEdit}
+                                        disabled={isLocked}
                                         onClick={() => {
                                             setDocData({...docData, document_type: type});
                                             fetchNextPreview(type, docData.issue_date);
@@ -2334,7 +2618,7 @@ export const DocumentEditor: React.FC = () => {
                                             docData.document_type === type
                                                 ? (type === 'CreditNote' ? 'bg-rose-600 text-white shadow-sm' : 'bg-[#F26222] text-white shadow-sm')
                                                 : 'bg-slate-100 dark:bg-slate-800 text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700/80'
-                                        } ${isLocked && isEdit ? 'opacity-60 cursor-not-allowed' : 'hover:scale-105 active:scale-95'}`}
+                                        } ${isLocked ? 'opacity-60 cursor-not-allowed' : 'hover:scale-105 active:scale-95'}`}
                                     >
                                         {type === 'CreditNote' ? 'Credit Note' : type}
                                     </button>
@@ -2367,18 +2651,20 @@ export const DocumentEditor: React.FC = () => {
                                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Against Tax Invoice No</label>
                                             <input
                                                 type="text"
+                                                disabled={isLocked}
                                                 value={docData.original_invoice_no || ''}
                                                 onChange={e => setDocData({ ...docData, original_invoice_no: e.target.value })}
                                                 placeholder="e.g. ST/26-27/0001"
-                                                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 dark:text-white"
+                                                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 dark:text-white disabled:opacity-60 disabled:cursor-not-allowed"
                                             />
                                         </div>
                                         <div>
                                             <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Reason for Credit Note</label>
                                             <BrandSelect
+                                                disabled={isLocked}
                                                 value={docData.credit_reason || 'Cancellation / Revision'}
                                                 onChange={e => setDocData({ ...docData, credit_reason: e.target.value })}
-                                                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 dark:text-white cursor-pointer"
+                                                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 dark:text-white cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                                             >
                                                 <option value="Cancellation / Revision">Order Cancellation / Revision</option>
                                                 <option value="Post-sale Discount">Post-sale Discount / Rate Adjustment</option>
@@ -2423,7 +2709,7 @@ export const DocumentEditor: React.FC = () => {
                                                 });
                                                 setIsDirty(true);
                                             }}
-                                            disabled={isLocked && isEdit}
+                                            disabled={isLocked}
                                             className="font-bold text-[#091C3B] dark:text-white bg-transparent border-0 outline-none text-xs p-0 w-full print:hidden disabled:opacity-60 cursor-pointer"
                                         />
                                         <span className="hidden print:inline font-bold text-[#091C3B]">{docData.issue_date ? new Date(formatLocalDate(docData.issue_date) + 'T00:00:00').toLocaleDateString('en-IN', {day:'2-digit', month:'short', year:'numeric'}) : new Date().toLocaleDateString('en-IN', {day:'2-digit', month:'short', year:'numeric'})}</span>
@@ -2437,7 +2723,7 @@ export const DocumentEditor: React.FC = () => {
                                 <div className="bg-slate-50/50 dark:bg-slate-800/10 border border-slate-100 dark:border-slate-800/60 rounded-2xl p-3.5 flex flex-col justify-center transition-colors">
                                     <div className="flex items-center justify-between mb-1">
                                         <span className="text-[10px] text-slate-400 dark:text-slate-500 font-extrabold uppercase tracking-wider">Due Date</span>
-                                        {(!isLocked || !isEdit) && (
+                                        {!isLocked && (
                                             <div className="flex items-center gap-1 print:hidden">
                                                 <button
                                                     type="button"
@@ -2496,7 +2782,7 @@ export const DocumentEditor: React.FC = () => {
                                                 setDocData((prev: any) => ({...prev, due_date: finalDue}));
                                                 setIsDirty(true);
                                             }}
-                                            disabled={isLocked && isEdit}
+                                            disabled={isLocked}
                                             className="font-bold text-[#091C3B] dark:text-white bg-transparent border-0 outline-none text-xs p-0 w-full print:hidden disabled:opacity-60 cursor-pointer"
                                             placeholder="Not set"
                                         />
@@ -2613,7 +2899,7 @@ export const DocumentEditor: React.FC = () => {
                                 </div>
                                 <button
                                     type="button"
-                                    onClick={() => navigate(`/admin/invoices/${existingBookingInvoice.id}`)}
+                                    onClick={() => navigate(`/admin/invoices/edit/${existingBookingInvoice.id}`)}
                                     className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl transition-all flex items-center gap-1.5 whitespace-nowrap shadow-sm hover:scale-105 cursor-pointer"
                                 >
                                     <FileText size={14} /> Open Invoice #{existingBookingInvoice.invoice_no || existingBookingInvoice.id?.substring(0, 8)}
@@ -2662,30 +2948,35 @@ export const DocumentEditor: React.FC = () => {
                                     <h3 className="text-xs font-extrabold text-[#F26222] uppercase tracking-widest mb-3 flex items-center justify-between">
                                         <span className="flex items-center gap-1.5">
                                             Billed To
-                                            <span className="opacity-0 group-hover:opacity-100 transition-opacity text-slate-400 dark:text-slate-500">
-                                                <Edit3 size={11} className="inline -mt-0.5 animate-pulse" />
-                                            </span>
+                                            {!isLocked && (
+                                                <span className="opacity-0 group-hover:opacity-100 transition-opacity text-slate-400 dark:text-slate-500">
+                                                    <Edit3 size={11} className="inline -mt-0.5 animate-pulse" />
+                                                </span>
+                                            )}
                                         </span>
-                                        <button
-                                            onClick={() => {
-                                                setShowLinkPanel(true);
-                                                setSearchResults([]);
-                                                setSearchHasRun(false);
-                                                setSearchQuery('');
-                                                setTimeout(() => searchRecords(searchType, ''), 0);
-                                            }}
-                                            className="text-[10px] font-bold text-orange-600 dark:text-orange-400 hover:text-orange-700 flex items-center gap-1.5 print:hidden bg-white dark:bg-slate-800 px-2.5 py-1 rounded-lg border border-orange-200/80 dark:border-orange-500/20 shadow-sm hover:scale-105 transition-all"
-                                        >
-                                            <Link size={11} /> Link Record
-                                        </button>
+                                        {!isLocked && (
+                                            <button
+                                                onClick={() => {
+                                                    setShowLinkPanel(true);
+                                                    setSearchResults([]);
+                                                    setSearchHasRun(false);
+                                                    setSearchQuery('');
+                                                    setTimeout(() => searchRecords(searchType, ''), 0);
+                                                }}
+                                                className="text-[10px] font-bold text-orange-600 dark:text-orange-400 hover:text-orange-700 flex items-center gap-1.5 print:hidden bg-white dark:bg-slate-800 px-2.5 py-1 rounded-lg border border-orange-200/80 dark:border-orange-500/20 shadow-sm hover:scale-105 transition-all"
+                                            >
+                                                <Link size={11} /> Link Record
+                                            </button>
+                                        )}
                                     </h3>
                                     <div className="space-y-3 text-sm">
                                         {/* GST vs Non-GST Selector */}
                                         <div className="flex gap-2 print:hidden mb-2">
                                             <button
                                                 type="button"
+                                                disabled={isLocked}
                                                 onClick={() => setDocData({ ...docData, is_gst: 1 })}
-                                                className={`flex-1 py-1 px-3 rounded-lg text-[10px] font-bold transition-all border ${
+                                                className={`flex-1 py-1 px-3 rounded-lg text-[10px] font-bold transition-all border disabled:opacity-60 disabled:cursor-not-allowed ${
                                                     docData.is_gst === 1 
                                                         ? 'bg-orange-50 text-orange-600 border-orange-200 dark:bg-orange-500/10 dark:text-orange-400 dark:border-orange-500/20' 
                                                         : 'bg-white dark:bg-slate-800 text-slate-500 border-slate-200/50 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-750'
@@ -2695,8 +2986,9 @@ export const DocumentEditor: React.FC = () => {
                                             </button>
                                             <button
                                                 type="button"
+                                                disabled={isLocked}
                                                 onClick={() => setDocData({ ...docData, is_gst: 0 })}
-                                                className={`flex-1 py-1 px-3 rounded-lg text-[10px] font-bold transition-all border ${
+                                                className={`flex-1 py-1 px-3 rounded-lg text-[10px] font-bold transition-all border disabled:opacity-60 disabled:cursor-not-allowed ${
                                                     docData.is_gst === 0 
                                                         ? 'bg-orange-50 text-orange-600 border-orange-200 dark:bg-orange-500/10 dark:text-orange-400 dark:border-orange-500/20' 
                                                         : 'bg-white dark:bg-slate-800 text-slate-500 border-slate-200/50 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-750'
@@ -2708,17 +3000,19 @@ export const DocumentEditor: React.FC = () => {
 
                                         <input
                                             type="text"
+                                            disabled={isLocked}
                                             value={docData.client_name}
                                             onChange={(e) => { setDocData({ ...docData, client_name: e.target.value }); setIsDirty(true); }}
                                             placeholder="Client Name *"
-                                            className="font-bold text-base bg-transparent border-b border-dashed border-slate-200 dark:border-slate-800 hover:border-slate-350 focus:border-orange-500 w-full outline-none focus:ring-0 py-0.5 text-[#091C3B] dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-600 transition-all text-xs"
+                                            className="font-bold text-base bg-transparent border-b border-dashed border-slate-200 dark:border-slate-800 hover:border-slate-350 focus:border-orange-500 w-full outline-none focus:ring-0 py-0.5 text-[#091C3B] dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-600 transition-all text-xs disabled:opacity-70 disabled:cursor-not-allowed"
                                         />
                                         <textarea
+                                            disabled={isLocked}
                                             value={docData.address}
                                             onChange={(e) => setDocData({ ...docData, address: e.target.value })}
                                             placeholder="Billing address"
                                             rows={2}
-                                            className="bg-transparent border-b border-dashed border-slate-200 dark:border-slate-800 hover:border-slate-350 focus:border-orange-500 w-full outline-none focus:ring-0 resize-none text-xs leading-relaxed text-slate-600 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 transition-all py-0.5"
+                                            className="bg-transparent border-b border-dashed border-slate-200 dark:border-slate-800 hover:border-slate-350 focus:border-orange-500 w-full outline-none focus:ring-0 resize-none text-xs leading-relaxed text-slate-600 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 transition-all py-0.5 disabled:opacity-70 disabled:cursor-not-allowed"
                                         />
                                     </div>
                                 </div>
@@ -2728,20 +3022,22 @@ export const DocumentEditor: React.FC = () => {
                                         <span className="font-bold text-slate-400 dark:text-slate-500">Email:</span>
                                         <input
                                             type="email"
+                                            disabled={isLocked}
                                             value={docData.email}
                                             onChange={(e) => setDocData({ ...docData, email: e.target.value })}
                                             placeholder="Email address"
-                                            className="bg-transparent border-b border-dashed border-slate-200 dark:border-slate-800 hover:border-slate-350 focus:border-orange-500 flex-1 outline-none focus:ring-0 py-0.5 text-slate-605 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 transition-all text-xs"
+                                            className="bg-transparent border-b border-dashed border-slate-200 dark:border-slate-800 hover:border-slate-350 focus:border-orange-500 flex-1 outline-none focus:ring-0 py-0.5 text-slate-605 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 transition-all text-xs disabled:opacity-70 disabled:cursor-not-allowed"
                                         />
                                     </div>
                                     <div className="flex items-center gap-1.5 text-xs">
                                         <span className="font-bold text-slate-400 dark:text-slate-500">Phone:</span>
                                         <input
                                             type="tel"
+                                            disabled={isLocked}
                                             value={docData.phone || ''}
                                             onChange={(e) => setDocData({ ...docData, phone: e.target.value })}
                                             placeholder="Phone number"
-                                            className="bg-transparent border-b border-dashed border-slate-200 dark:border-slate-800 hover:border-slate-350 focus:border-orange-500 flex-1 outline-none focus:ring-0 py-0.5 text-slate-605 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 transition-all text-xs"
+                                            className="bg-transparent border-b border-dashed border-slate-200 dark:border-slate-800 hover:border-slate-350 focus:border-orange-500 flex-1 outline-none focus:ring-0 py-0.5 text-slate-605 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-600 transition-all text-xs disabled:opacity-70 disabled:cursor-not-allowed"
                                         />
                                     </div>
 
@@ -2752,6 +3048,7 @@ export const DocumentEditor: React.FC = () => {
                                                 <span className="font-bold text-slate-400 dark:text-slate-500">Client GSTIN:</span>
                                                 <input
                                                     type="text"
+                                                    disabled={isLocked}
                                                     value={docData.client_gst || ''}
                                                     onChange={(e) => {
                                                         const val = e.target.value.toUpperCase().trim();
@@ -2784,6 +3081,7 @@ export const DocumentEditor: React.FC = () => {
                                                 <div>
                                                     <span className="font-bold text-slate-400 dark:text-slate-500 block mb-0.5 text-[10px] uppercase">Place of Supply (Rule 46(d)):</span>
                                                     <BrandSelect
+                                                        disabled={isLocked}
                                                         value={docData.place_of_supply_code || '27'}
                                                         onChange={(e) => {
                                                             const selected = INDIAN_GST_STATES.find(s => s.code === e.target.value);
@@ -2797,7 +3095,7 @@ export const DocumentEditor: React.FC = () => {
                                                                 setIsDirty(true);
                                                             }
                                                         }}
-                                                        className="w-full bg-slate-100 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200 font-bold transition-all text-xs cursor-pointer"
+                                                        className="w-full bg-slate-100 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200 font-bold transition-all text-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                                                     >
                                                         {INDIAN_GST_STATES.map(s => (
                                                             <option key={s.code} value={s.code}>{s.code} - {s.name}</option>
@@ -2808,9 +3106,10 @@ export const DocumentEditor: React.FC = () => {
                                                 <div>
                                                     <span className="font-bold text-slate-400 dark:text-slate-500 block mb-0.5 text-[10px] uppercase">GST Type:</span>
                                                     <BrandSelect
+                                                        disabled={isLocked}
                                                         value={docData.gst_type || 'CGST_SGST'}
                                                         onChange={(e) => setDocData({ ...docData, gst_type: e.target.value })}
-                                                        className="w-full bg-slate-100 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200 font-bold transition-all text-xs cursor-pointer"
+                                                        className="w-full bg-slate-100 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200 font-bold transition-all text-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                                                     >
                                                         <option value="CGST_SGST">Intra-state (CGST + SGST)</option>
                                                         <option value="IGST">Inter-state (IGST)</option>
@@ -2822,9 +3121,10 @@ export const DocumentEditor: React.FC = () => {
                                                 <div>
                                                     <span className="font-bold text-slate-400 dark:text-slate-500 block mb-0.5 text-[10px] uppercase">Reverse Charge (RCM):</span>
                                                     <BrandSelect
+                                                        disabled={isLocked}
                                                         value={docData.reverse_charge || 'No'}
                                                         onChange={(e) => setDocData({ ...docData, reverse_charge: e.target.value })}
-                                                        className="w-full bg-slate-100 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200 font-semibold transition-all text-xs cursor-pointer"
+                                                        className="w-full bg-slate-100 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200 font-semibold transition-all text-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                                                     >
                                                         <option value="No">No (Standard B2C / B2B)</option>
                                                         <option value="Yes">Yes (Payable under RCM)</option>
@@ -2834,9 +3134,10 @@ export const DocumentEditor: React.FC = () => {
                                                 <div>
                                                     <span className="font-bold text-slate-400 dark:text-slate-500 block mb-0.5 text-[10px] uppercase">Copy Type (Rule 48):</span>
                                                     <BrandSelect
+                                                        disabled={isLocked}
                                                         value={docData.copy_type || 'ORIGINAL FOR RECIPIENT'}
                                                         onChange={(e) => setDocData({ ...docData, copy_type: e.target.value })}
-                                                        className="w-full bg-slate-100 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200 font-semibold transition-all text-xs cursor-pointer"
+                                                        className="w-full bg-slate-100 dark:bg-slate-850 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-slate-700 dark:text-slate-200 font-semibold transition-all text-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                                                     >
                                                         <option value="ORIGINAL FOR RECIPIENT">Original For Recipient</option>
                                                         <option value="DUPLICATE FOR SUPPLIER">Duplicate For Supplier</option>
@@ -2893,6 +3194,7 @@ export const DocumentEditor: React.FC = () => {
                                             <td className={`px-3 sm:px-4 py-3.5 align-middle min-w-[280px] lg:min-w-[340px] sticky left-12 z-10 print:static border-r border-slate-100 dark:border-slate-800 shadow-[4px_0_8px_-2px_rgba(0,0,0,0.04)] print:shadow-none print:border-none ${!isEven ? 'bg-[#f8fafc] dark:bg-[#151e2e]' : 'bg-white dark:bg-[#111827]'}`}>
                                                 <DescriptionEditorCell
                                                     value={item.description}
+                                                    disabled={isLocked}
                                                     onChange={(val) => handleItemChange(index, 'description', val)}
                                                     placeholder="Enter details of tour packages, vehicles, flights, stays..."
                                                 />
@@ -2906,6 +3208,7 @@ export const DocumentEditor: React.FC = () => {
                                                         <div className="relative w-full">
                                                             <BrandComboInput
                                                                 hideChevron
+                                                                disabled={isLocked}
                                                                 labelText="HSN / SAC Code"
                                                                 suggestions={INDIAN_TOUR_TRAVEL_SAC_CODES.map((sac) => ({
                                                                     value: sac.code,
@@ -2930,9 +3233,10 @@ export const DocumentEditor: React.FC = () => {
                                                              return (
                                                                 <button
                                                                     type="button"
+                                                                    disabled={isLocked}
                                                                     onClick={() => { setActiveSacRowIndex(index); setShowSacModal(true); }}
                                                                     title={`${sacInfo?.description || 'Click to change SAC code'}\nClick to browse standard Indian Tour/Cab SAC codes`}
-                                                                    className="text-[9px] font-semibold text-slate-600 dark:text-slate-300 hover:text-orange-600 dark:hover:text-orange-400 truncate max-w-[100px] block leading-tight px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-orange-50 dark:hover:bg-orange-950/40 border border-slate-200 dark:border-slate-700 transition-colors"
+                                                                    className="text-[9px] font-semibold text-slate-600 dark:text-slate-300 hover:text-orange-600 dark:hover:text-orange-400 truncate max-w-[100px] block leading-tight px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-orange-50 dark:hover:bg-orange-950/40 border border-slate-200 dark:border-slate-700 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                                                                 >
                                                                     {sacInfo?.shortName || 'Custom SAC'}
                                                                 </button>
@@ -2945,12 +3249,13 @@ export const DocumentEditor: React.FC = () => {
                                                 <input
                                                     type="number"
                                                     min="1"
+                                                    disabled={isLocked}
                                                     value={item.quantity === 0 ? '' : item.quantity}
                                                     onChange={(e) => {
                                                         const val = e.target.value === '' ? 0 : parseFloat(e.target.value);
                                                         handleItemChange(index, 'quantity', isNaN(val) ? 0 : val);
                                                     }}
-                                                    className="w-full bg-white dark:bg-slate-800 text-center text-slate-900 dark:text-white font-bold outline-none border border-slate-300 dark:border-slate-700 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 rounded-xl transition-all text-xs px-2 py-2 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none shadow-2xs"
+                                                    className="w-full bg-white dark:bg-slate-800 text-center text-slate-900 dark:text-white font-bold outline-none border border-slate-300 dark:border-slate-700 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 rounded-xl transition-all text-xs px-2 py-2 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none shadow-2xs disabled:opacity-70 disabled:cursor-not-allowed"
                                                 />
                                             </td>
                                             <td className="px-2 py-3.5 align-middle text-center w-36 min-w-[135px] print:text-xs">
@@ -2960,23 +3265,25 @@ export const DocumentEditor: React.FC = () => {
                                                             type="number"
                                                             min="0"
                                                             step="any"
+                                                            disabled={isLocked}
                                                             value={daysKmNum === 0 ? '' : daysKmNum}
                                                             onChange={(e) => {
                                                                 const val = e.target.value === '' ? 0 : parseFloat(e.target.value);
                                                                 const newNum = isNaN(val) ? 0 : val;
                                                                 handleItemChange(index, 'total_days_km', `${newNum} ${daysKmUnit}`);
                                                             }}
-                                                            className="w-full min-w-0 bg-transparent text-center text-slate-900 dark:text-white font-bold outline-none text-xs px-2 py-2 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                                            className="w-full min-w-0 bg-transparent text-center text-slate-900 dark:text-white font-bold outline-none text-xs px-2 py-2 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none disabled:opacity-70 disabled:cursor-not-allowed"
                                                             placeholder="1"
                                                         />
                                                         <div className="w-px bg-slate-200 dark:bg-slate-700 my-1" />
                                                         <BrandSelect
                                                             hideChevron
+                                                            disabled={isLocked}
                                                             value={daysKmUnit}
                                                             onChange={(e) => {
                                                                 handleItemChange(index, 'total_days_km', `${daysKmNum} ${e.target.value}`);
                                                             }}
-                                                            className="bg-slate-100 dark:bg-slate-700/60 text-slate-800 dark:text-slate-100 font-bold outline-none text-xs px-2 py-2 cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors shrink-0"
+                                                            className="bg-slate-100 dark:bg-slate-700/60 text-slate-800 dark:text-slate-100 font-bold outline-none text-xs px-2 py-2 cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors shrink-0 disabled:opacity-70 disabled:cursor-not-allowed"
                                                         >
                                                             <option value="Days">Days</option>
                                                             <option value="Km">Km</option>
@@ -2998,13 +3305,14 @@ export const DocumentEditor: React.FC = () => {
                                                         type="number"
                                                         min="0"
                                                         step="any"
+                                                        disabled={isLocked}
                                                         value={item.unit_price === 0 ? '' : item.unit_price}
                                                         onChange={(e) => {
                                                             const val = e.target.value === '' ? 0 : parseFloat(e.target.value);
                                                             handleItemChange(index, 'unit_price', isNaN(val) ? 0 : val);
                                                         }}
                                                         placeholder="0.00"
-                                                        className="w-full bg-white dark:bg-slate-800 text-right text-slate-900 dark:text-white font-bold outline-none border border-slate-300 dark:border-slate-700 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 rounded-xl transition-all text-xs px-2.5 py-2 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none shadow-2xs"
+                                                        className="w-full bg-white dark:bg-slate-800 text-right text-slate-900 dark:text-white font-bold outline-none border border-slate-300 dark:border-slate-700 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 rounded-xl transition-all text-xs px-2.5 py-2 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none shadow-2xs disabled:opacity-70 disabled:cursor-not-allowed"
                                                     />
                                                 </div>
                                             </td>
@@ -3012,9 +3320,10 @@ export const DocumentEditor: React.FC = () => {
                                                 <td className="px-2 py-3.5 align-middle text-center w-24 min-w-[85px]">
                                                     <BrandSelect
                                                         hideChevron
+                                                        disabled={isLocked}
                                                         value={item.tax_rate ?? 0}
                                                         onChange={(e) => handleItemChange(index, 'tax_rate', parseFloat(e.target.value) || 0)}
-                                                        className="w-full bg-white dark:bg-slate-800 text-center text-slate-900 dark:text-white font-bold outline-none border border-slate-300 dark:border-slate-700 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 rounded-xl transition-all text-xs py-2 px-1.5 cursor-pointer shadow-2xs"
+                                                        className="w-full bg-white dark:bg-slate-800 text-center text-slate-900 dark:text-white font-bold outline-none border border-slate-300 dark:border-slate-700 focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 rounded-xl transition-all text-xs py-2 px-1.5 cursor-pointer shadow-2xs disabled:opacity-70 disabled:cursor-not-allowed"
                                                     >
                                                         <option value="0">0%</option>
                                                         <option value="5">5%</option>
@@ -3025,12 +3334,14 @@ export const DocumentEditor: React.FC = () => {
                                                 </td>
                                             )}
                                             <td className="px-3 sm:px-4 py-3.5 align-middle text-right text-[#091C3B] dark:text-white tabular-nums font-black text-xs whitespace-nowrap w-32 min-w-[120px]">
-                                                ₹{(parseDaysKm(item.total_days_km) * Number(item.unit_price || 0)).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                                                ₹{computeItemBaseAmount(item).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                                             </td>
                                             <td className="p-0 align-middle print:hidden w-10 min-w-[40px] text-center">
-                                                <button onClick={() => removeItem(index)} className="p-2 text-slate-300 hover:text-red-500 hover:scale-105 active:scale-95 opacity-0 group-hover:opacity-100 transition-all rounded-lg inline-flex items-center justify-center" title="Remove row">
-                                                    <Trash2 size={14} />
-                                                </button>
+                                                {!isLocked && (
+                                                    <button onClick={() => removeItem(index)} className="p-2 text-slate-300 hover:text-red-500 hover:scale-105 active:scale-95 opacity-0 group-hover:opacity-100 transition-all rounded-lg inline-flex items-center justify-center" title="Remove row">
+                                                        <Trash2 size={14} />
+                                                    </button>
+                                                )}
                                             </td>
                                         </tr>
                                     )})}
@@ -3039,7 +3350,8 @@ export const DocumentEditor: React.FC = () => {
                         </div>
 
                         
-                        {/* Add Item Actions (Hidden in print) */}
+                        {/* Add Item Actions (Hidden in print and when locked) */}
+                        {!isLocked && (
                         <div className="flex flex-wrap items-center gap-2 print:hidden mt-2">
                             <button onClick={addItem} className="text-[#F26222] hover:text-orange-700 hover:scale-[1.02] active:scale-95 flex items-center gap-1.5 text-xs font-bold px-3.5 py-2 bg-orange-50 dark:bg-orange-500/10 hover:bg-orange-100 dark:hover:bg-orange-500/20 rounded-xl border border-orange-100/50 dark:border-orange-500/20 transition-all">
                                 <Plus size={13} /> Add Row
@@ -3058,6 +3370,7 @@ export const DocumentEditor: React.FC = () => {
                                 </button>
                             )}
                         </div>
+                        )}
 
                         {/* Totals Section */}
                         <div className="flex flex-col lg:flex-row items-stretch justify-between gap-8 pt-8 border-t border-slate-100 dark:border-slate-800/80">
@@ -3141,23 +3454,26 @@ export const DocumentEditor: React.FC = () => {
                                                             <span className="font-semibold text-slate-500 dark:text-slate-400 truncate">
                                                                 {displayLabel}:
                                                             </span>
-                                                            <button
-                                                                type="button"
-                                                                title="Rename label"
-                                                                onClick={() => setEditingLabel(key)}
-                                                                className="opacity-0 group-hover:opacity-100 transition-opacity text-slate-400 hover:text-orange-500 ml-1 flex-shrink-0 print:hidden"
-                                                            >
-                                                                <Edit3 size={10} />
-                                                            </button>
+                                                            {!isLocked && (
+                                                                <button
+                                                                    type="button"
+                                                                    title="Rename label"
+                                                                    onClick={() => setEditingLabel(key)}
+                                                                    className="opacity-0 group-hover:opacity-100 transition-opacity text-slate-400 hover:text-orange-500 ml-1 flex-shrink-0 print:hidden"
+                                                                >
+                                                                    <Edit3 size={10} />
+                                                                </button>
+                                                            )}
                                                         </>
                                                     )}
                                                 </div>
                                                 <div className="flex items-center justify-end flex-shrink-0 print:text-xs">
                                                     <input
                                                         type="number" min="0"
+                                                        disabled={isLocked}
                                                         value={(docData as any)[valueKey] || 0}
                                                         onChange={e => setDocData({ ...docData, [valueKey]: parseFloat(e.target.value) || 0 })}
-                                                        className="w-24 text-right bg-slate-50 dark:bg-slate-800/40 outline-none border border-slate-200/60 dark:border-slate-800 focus:border-orange-500 focus:ring-0 font-bold rounded-lg px-2 py-1 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 print:hidden text-slate-800 dark:text-slate-100"
+                                                        className="w-24 text-right bg-slate-50 dark:bg-slate-800/40 outline-none border border-slate-200/60 dark:border-slate-800 focus:border-orange-500 focus:ring-0 font-bold rounded-lg px-2 py-1 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 print:hidden text-slate-800 dark:text-slate-100 disabled:opacity-70 disabled:cursor-not-allowed"
                                                     />
                                                     <span className="hidden print:inline-block tabular-nums font-bold">₹{Math.round(Number((docData as any)[valueKey] || 0)).toLocaleString('en-IN')}</span>
                                                 </div>
@@ -3177,9 +3493,10 @@ export const DocumentEditor: React.FC = () => {
                                             <div className="flex items-center justify-end flex-shrink-0 print:text-xs">
                                                 <input
                                                     type="number" min="0"
+                                                    disabled={isLocked}
                                                     value={docData.advance_received || 0}
                                                     onChange={e => handleAdvanceReceivedChange(parseFloat(e.target.value) || 0)}
-                                                    className="w-24 text-right bg-slate-50 dark:bg-slate-800/40 outline-none border border-slate-200/60 dark:border-slate-800 focus:border-orange-500 focus:ring-0 font-bold rounded-lg px-2 py-1 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 print:hidden text-slate-800 dark:text-slate-100"
+                                                    className="w-24 text-right bg-slate-50 dark:bg-slate-800/40 outline-none border border-slate-200/60 dark:border-slate-800 focus:border-orange-500 focus:ring-0 font-bold rounded-lg px-2 py-1 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 print:hidden text-slate-800 dark:text-slate-100 disabled:opacity-70 disabled:cursor-not-allowed"
                                                 />
                                                 <span className="hidden print:inline-block tabular-nums font-bold">₹{Math.round(Number(docData.advance_received || 0)).toLocaleString('en-IN')}</span>
                                             </div>
@@ -3197,9 +3514,10 @@ export const DocumentEditor: React.FC = () => {
                                             <div className="flex items-center justify-end flex-shrink-0 print:text-xs">
                                                 <input
                                                     type="number" min="0"
+                                                    disabled={isLocked}
                                                     value={discount}
                                                     onChange={e => setDiscount(parseFloat(e.target.value) || 0)}
-                                                    className="w-24 text-right bg-slate-50 dark:bg-slate-800/40 outline-none border border-slate-200/60 dark:border-slate-800 focus:border-orange-500 focus:ring-0 font-bold rounded-lg px-2 py-1 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 print:hidden text-[#2D6A4F] dark:text-emerald-400"
+                                                    className="w-24 text-right bg-slate-50 dark:bg-slate-800/40 outline-none border border-slate-200/60 dark:border-slate-800 focus:border-orange-500 focus:ring-0 font-bold rounded-lg px-2 py-1 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 print:hidden text-[#2D6A4F] dark:text-emerald-400 disabled:opacity-70 disabled:cursor-not-allowed"
                                                 />
                                                 <span className="hidden print:inline-block tabular-nums text-slate-500 font-bold">(₹{Math.round(discountAmt).toLocaleString('en-IN')})</span>
                                             </div>
@@ -3211,48 +3529,55 @@ export const DocumentEditor: React.FC = () => {
                                                 {/* Label input */}
                                                 <input
                                                     type="text"
+                                                    disabled={isLocked}
                                                     placeholder="Field name…"
                                                     value={cf.label}
                                                     onChange={e => updateCustomField(idx, { label: e.target.value })}
-                                                    className="flex-1 min-w-0 text-xs font-semibold bg-slate-50 dark:bg-slate-800/40 border border-slate-200/60 dark:border-slate-800 rounded-lg px-2.5 py-1 outline-none text-slate-700 dark:text-slate-200 placeholder:text-slate-300 dark:placeholder:text-slate-600 focus:bg-white dark:focus:bg-slate-900 focus:border-orange-500 focus:ring-0 transition-all print:hidden"
+                                                    className="flex-1 min-w-0 text-xs font-semibold bg-slate-50 dark:bg-slate-800/40 border border-slate-200/60 dark:border-slate-800 rounded-lg px-2.5 py-1 outline-none text-slate-700 dark:text-slate-200 placeholder:text-slate-300 dark:placeholder:text-slate-600 focus:bg-white dark:focus:bg-slate-900 focus:border-orange-500 focus:ring-0 transition-all print:hidden disabled:opacity-70 disabled:cursor-not-allowed"
                                                 />
                                                 {/* Amount input */}
                                                 <input
                                                     type="number" min="0"
+                                                    disabled={isLocked}
                                                     value={cf.amount}
                                                     onChange={e => updateCustomField(idx, { amount: parseFloat(e.target.value) || 0 })}
-                                                    className="w-24 text-right bg-slate-50 dark:bg-slate-800/40 outline-none border border-slate-200/60 dark:border-slate-800 focus:border-orange-500 focus:ring-0 font-bold rounded-lg px-2 py-1 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 text-slate-800 dark:text-slate-100 print:hidden"
+                                                    className="w-24 text-right bg-slate-50 dark:bg-slate-800/40 outline-none border border-slate-200/60 dark:border-slate-800 focus:border-orange-500 focus:ring-0 font-bold rounded-lg px-2 py-1 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 text-slate-800 dark:text-slate-100 print:hidden disabled:opacity-70 disabled:cursor-not-allowed"
                                                 />
                                                 {/* +/- toggle */}
                                                 <button
                                                     type="button"
+                                                    disabled={isLocked}
                                                     title={cf.is_deduction ? 'Deduction (click to make charge)' : 'Charge (click to make deduction)'}
                                                     onClick={() => updateCustomField(idx, { is_deduction: !cf.is_deduction })}
-                                                    className={`flex-shrink-0 w-6 h-6 rounded-full text-[10px] font-black border transition-all print:hidden ${cf.is_deduction ? 'bg-red-50 dark:bg-red-500/10 border-red-300 dark:border-red-500/40 text-red-600 dark:text-red-400' : 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-300 dark:border-emerald-500/40 text-emerald-600 dark:text-emerald-400'}`}
+                                                    className={`flex-shrink-0 w-6 h-6 rounded-full text-[10px] font-black border transition-all print:hidden disabled:opacity-60 disabled:cursor-not-allowed ${cf.is_deduction ? 'bg-red-50 dark:bg-red-500/10 border-red-300 dark:border-red-500/40 text-red-600 dark:text-red-400' : 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-300 dark:border-emerald-500/40 text-emerald-600 dark:text-emerald-400'}`}
                                                 >
                                                     {cf.is_deduction ? '−' : '+'}
                                                 </button>
                                                 {/* Delete */}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => removeCustomField(idx)}
-                                                    className="flex-shrink-0 text-slate-300 dark:text-slate-600 hover:text-red-500 dark:hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100 print:hidden"
-                                                >
-                                                    <Trash2 size={12} />
-                                                </button>
+                                                {!isLocked && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => removeCustomField(idx)}
+                                                        className="flex-shrink-0 text-slate-300 dark:text-slate-600 hover:text-red-500 dark:hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100 print:hidden"
+                                                    >
+                                                        <Trash2 size={12} />
+                                                    </button>
+                                                )}
                                                 {/* Print display */}
                                                 <span className="hidden print:inline-block tabular-nums font-bold text-xs">
                                                     {cf.is_deduction ? '−' : '+'} ₹{Math.round(Number(cf.amount || 0)).toLocaleString('en-IN')}
                                                 </span>
                                             </div>
                                         ))}
-                                        <button
-                                            type="button"
-                                            onClick={addCustomField}
-                                            className="flex items-center gap-1.5 text-[10px] font-bold text-orange-500 hover:text-orange-600 dark:text-orange-400 dark:hover:text-orange-300 bg-orange-50 dark:bg-orange-500/10 border border-dashed border-orange-300 dark:border-orange-500/30 rounded-xl px-3 py-1.5 mt-1 transition-all hover:border-orange-400 dark:hover:border-orange-400 print:hidden w-full justify-center"
-                                        >
-                                            <Plus size={10} /> Add Custom Field
-                                        </button>
+                                        {!isLocked && (
+                                            <button
+                                                type="button"
+                                                onClick={addCustomField}
+                                                className="flex items-center gap-1.5 text-[10px] font-bold text-orange-500 hover:text-orange-600 dark:text-orange-400 dark:hover:text-orange-300 bg-orange-50 dark:bg-orange-500/10 border border-dashed border-orange-300 dark:border-orange-500/30 rounded-xl px-3 py-1.5 mt-1 transition-all hover:border-orange-400 dark:hover:border-orange-400 print:hidden w-full justify-center"
+                                            >
+                                                <Plus size={10} /> Add Custom Field
+                                            </button>
+                                        )}
 
                                         {/* Subtotal + Tax read-only rows */}
                                         <div className="flex justify-between items-center border-t border-slate-200/50 dark:border-slate-800/80 pt-2 text-[10px] text-slate-400">
@@ -3298,9 +3623,10 @@ export const DocumentEditor: React.FC = () => {
                                             <div className="flex justify-between items-center text-slate-700 dark:text-slate-200">
                                                 <span className="text-[10px] font-extrabold text-emerald-600 dark:text-emerald-400 uppercase tracking-widest">Amount Paid</span>
                                                 <BrandSelect
+                                                    disabled={isLocked}
                                                     value={docData.payment_status === 'Part Paid' ? 'Partially Paid' : docData.payment_status || 'Unpaid'}
                                                     onChange={e => handlePaymentStatusChange(e.target.value)}
-                                                    className="bg-transparent border border-emerald-500/20 rounded-lg px-2 py-0.5 outline-none print:hidden text-[10px] text-emerald-600 dark:text-emerald-400 font-extrabold cursor-pointer dark:bg-slate-900 focus:border-emerald-500"
+                                                    className="bg-transparent border border-emerald-500/20 rounded-lg px-2 py-0.5 outline-none print:hidden text-[10px] text-emerald-600 dark:text-emerald-400 font-extrabold cursor-pointer dark:bg-slate-900 focus:border-emerald-500 disabled:opacity-70 disabled:cursor-not-allowed"
                                                 >
                                                     <option value="Unpaid">Unpaid</option>
                                                     <option value="Partially Paid">Part Paid</option>
@@ -3310,9 +3636,10 @@ export const DocumentEditor: React.FC = () => {
                                             <div className="flex justify-end items-center mt-1">
                                                 <input
                                                     type="number" min="0"
+                                                    disabled={isLocked}
                                                     value={docData.amount_paid || 0}
                                                     onChange={e => handleAmountPaidChange(parseFloat(e.target.value) || 0)}
-                                                    className="w-full text-right bg-emerald-600/10 dark:bg-emerald-500/10 outline-none border border-emerald-500/20 focus:border-emerald-500 focus:ring-0 font-black rounded-lg px-2.5 py-1.5 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 text-emerald-600 dark:text-emerald-400 print:hidden"
+                                                    className="w-full text-right bg-emerald-600/10 dark:bg-emerald-500/10 outline-none border border-emerald-500/20 focus:border-emerald-500 focus:ring-0 font-black rounded-lg px-2.5 py-1.5 transition-all text-xs focus:bg-white dark:focus:bg-slate-900 text-emerald-600 dark:text-emerald-400 print:hidden disabled:opacity-70 disabled:cursor-not-allowed"
                                                 />
                                                 <span className="hidden print:inline-block tabular-nums font-bold text-emerald-600 dark:text-emerald-400">₹{Math.round(docData.amount_paid || 0).toLocaleString('en-IN')}</span>
                                             </div>
@@ -3366,7 +3693,7 @@ export const DocumentEditor: React.FC = () => {
                         <div className="hidden print:flex justify-between items-center pt-6 mt-12 border-t border-slate-300 border-dashed text-[10px] text-slate-500">
                             <div className="grid grid-cols-[100px_1fr]">
                                 <span className="font-medium">Invoice No</span>
-                                <span className="font-bold text-[#091C3B]">{id ? `${fi.invoicePrefix || 'INV'}-${id.slice(0,6).toUpperCase()}` : 'DRAFT'}</span>
+                                <span className="font-bold text-[#091C3B]">{docData.invoice_no || (id ? `DRAFT-${id.slice(0,6).toUpperCase()}` : 'DRAFT')}</span>
                             </div>
                             <div className="grid grid-cols-[100px_1fr]">
                                 <span className="font-medium">Invoice Date</span>
@@ -3394,6 +3721,7 @@ export const DocumentEditor: React.FC = () => {
                             </h3>
 
                             {/* Template selector dropdown */}
+                            {!isLocked && (
                             <div className="flex items-center gap-2">
                                 {masterTermsTemplates.filter(t => t.status === 'Active').length > 0 ? (
                                     <div className="relative">
@@ -3484,6 +3812,7 @@ export const DocumentEditor: React.FC = () => {
                                     </button>
                                 )}
                             </div>
+                            )}
                         </div>
 
                         {/* Print-only heading */}
@@ -3491,10 +3820,11 @@ export const DocumentEditor: React.FC = () => {
 
                         <div className="text-sm text-slate-800 space-y-2">
                             <textarea
+                                disabled={isLocked}
                                 value={docData.notes || "1. Please pay within 3 days from the date of invoice, overdue interest @ 14% will be charged on delayed payments.\n2. Additional 5% charges applicable for Credit card payments.\n3. Additional 1200/- Night charges applicable if trip ends after 11:45PM.\n4. For Outstation trips more than 1 day, driver stay allowance is applicable as per category of city."}
                                 onChange={(e) => setDocData({ ...docData, notes: e.target.value })}
                                 rows={6}
-                                className="w-full bg-transparent outline-none resize-y leading-relaxed text-sm font-medium focus:border-b focus:border-orange-300"
+                                className="w-full bg-transparent outline-none resize-y leading-relaxed text-sm font-medium focus:border-b focus:border-orange-300 disabled:opacity-75 disabled:cursor-not-allowed disabled:resize-none"
                             />
                         </div>
                         <div className="pt-8 text-center text-sm text-slate-500">
@@ -3505,7 +3835,7 @@ export const DocumentEditor: React.FC = () => {
                         <div className="hidden print:flex justify-between items-center pt-8 mt-[800px] border-t border-slate-300 border-dashed text-[10px] text-slate-500 absolute bottom-8 left-8 right-8">
                             <div className="grid grid-cols-[100px_1fr]">
                                 <span className="font-medium">Invoice No</span>
-                                <span className="font-bold text-[#091C3B]">{id ? `${fi.invoicePrefix || 'INV'}-${id.slice(0,6).toUpperCase()}` : 'DRAFT'}</span>
+                                <span className="font-bold text-[#091C3B]">{docData.invoice_no || (id ? `DRAFT-${id.slice(0,6).toUpperCase()}` : 'DRAFT')}</span>
                             </div>
                             <div className="grid grid-cols-[100px_1fr]">
                                 <span className="font-medium">Invoice Date</span>
@@ -3532,7 +3862,7 @@ export const DocumentEditor: React.FC = () => {
                     defaultSubject={`Your ${docData.document_type === 'CreditNote' ? 'Credit Note' : docData.document_type} ${docData.invoice_no ? '#' + docData.invoice_no : ''} from ${co.companyName || 'SHRAWELLO Travel Hub'}`}
                     defaultMessage={`Dear ${docData.client_name || 'Traveler'},\n\nPlease find the details for your ${docData.document_type} attached.\n\nDocument Reference: ${docData.invoice_no || 'DRAFT'}\nTotal Amount: ₹${Math.round(totalAmount).toLocaleString('en-IN')}\nPayment Status: ${docData.payment_status}\n\nThank you for choosing ${co.companyName || 'SHRAWELLO Travel Hub'}!`}
                     refId={emailModalRefId || id || docData.booking_id || ''}
-                    templateType={docData.document_type === 'Invoice' && (emailModalRefId || id || docData.booking_id) ? 'invoice' : 'custom'}
+                    templateType={(emailModalRefId || id || docData.booking_id) ? 'invoice' : 'custom'}
                     title={`Email ${docData.document_type}: ${docData.invoice_no || docData.client_name || 'Client'}`}
                     details={{
                         clientName: docData.client_name,
@@ -3681,6 +4011,7 @@ export const DocumentEditor: React.FC = () => {
                                                 </div>
 
                                                 {/* Action Buttons for this SAC */}
+                                                {!isLocked && (
                                                 <div className="flex items-center sm:flex-col gap-1.5 self-end sm:self-center shrink-0">
                                                     {activeSacRowIndex !== null ? (
                                                         <>
@@ -3731,6 +4062,7 @@ export const DocumentEditor: React.FC = () => {
                                                         </>
                                                     )}
                                                 </div>
+                                                )}
                                             </div>
                                         </div>
                                     );
@@ -3754,6 +4086,292 @@ export const DocumentEditor: React.FC = () => {
                     </div>
                 </div>
             )}
+
+            {/* Pre-Lock Confirmation Native <dialog> Modal */}
+            <dialog
+                ref={issueConfirmDialogRef}
+                aria-labelledby={issueConfirmTitleId}
+                aria-describedby={issueConfirmDescId}
+                {...({ closedby: 'closerequest' } as any)}
+                onCancel={(e) => {
+                    e.preventDefault();
+                    if (!saving) setPendingIssueAction(null);
+                }}
+                onClose={() => {
+                    if (issueConfirmDialogRef.current) {
+                        issueConfirmDialogRef.current.returnValue = '';
+                    }
+                }}
+                className="issue-confirm-dialog w-[calc(100%-2rem)] max-w-2xl print:hidden"
+            >
+                {pendingIssueAction && (() => {
+                    const docLabel = docData.document_type === 'CreditNote' ? 'Credit Note' : (docData.document_type || 'Invoice');
+                    const isCreditNote = docData.document_type === 'CreditNote';
+                    const driverLabel = (!fieldLabels['driver_stay_allowance'] || fieldLabels['driver_stay_allowance'] === 'Driver Stay Allowance')
+                        ? 'Driver Allowance'
+                        : fieldLabels['driver_stay_allowance'];
+                    const extraKmLabel = (!fieldLabels['extra_km_charges'] || fieldLabels['extra_km_charges'] === 'Extra Km Charges')
+                        ? 'Toll/Parking/Permit charges'
+                        : fieldLabels['extra_km_charges'];
+                    const extraHrsLabel = (!fieldLabels['extra_hrs_charges'] || fieldLabels['extra_hrs_charges'] === 'Extra Hrs. Charges')
+                        ? 'Extra Km/Hr charges'
+                        : fieldLabels['extra_hrs_charges'];
+                    const paidOrAdvance = Number(docData.amount_paid || 0) + advanceReceived;
+
+                    return (
+                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[88dvh] text-slate-900 dark:text-white">
+                            {/* Header */}
+                            <div className={`px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 ${
+                                isCreditNote
+                                    ? 'bg-gradient-to-r from-rose-500/10 via-rose-500/5 to-transparent'
+                                    : 'bg-gradient-to-r from-orange-500/10 via-amber-500/5 to-transparent'
+                            }`}>
+                                <div className="flex items-center gap-3 min-w-0">
+                                    <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                                        isCreditNote
+                                            ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                                            : 'bg-orange-500/15 text-[#F26222]'
+                                    }`}>
+                                        <Lock size={20} />
+                                    </div>
+                                    <div className="min-w-0">
+                                        <h1 id={issueConfirmTitleId} className="text-base font-black text-slate-900 dark:text-white leading-snug">
+                                            Confirm Issue &amp; Lock {docLabel}
+                                        </h1>
+                                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                            Review all items and the final amount before locking this {docLabel.toLowerCase()}.
+                                        </p>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => setPendingIssueAction(null)}
+                                    aria-label="Close confirmation dialog"
+                                    className="p-2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-40"
+                                >
+                                    <X size={18} />
+                                </button>
+                            </div>
+
+                            {/* Client & Document Meta Strip */}
+                            <div className="px-6 py-3 bg-slate-50/80 dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                                <div className="min-w-0">
+                                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">Client</span>
+                                    <span className="font-bold text-slate-800 dark:text-slate-100 truncate block">{docData.client_name}</span>
+                                    {docData.is_gst === 1 && docData.client_gst && (
+                                        <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">GSTIN: {docData.client_gst}</span>
+                                    )}
+                                </div>
+                                <div>
+                                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">Official No #</span>
+                                    <span className="font-mono font-bold text-[#091C3B] dark:text-orange-300">
+                                        {docData.invoice_no || nextSequencePreview || 'Auto Sequence'}
+                                    </span>
+                                </div>
+                                <div>
+                                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">Issue Date &amp; Tax</span>
+                                    <span className="font-bold text-slate-800 dark:text-slate-100">
+                                        {docData.issue_date ? new Date(formatLocalDate(docData.issue_date) + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Today'}
+                                        {' · '}
+                                        {docData.is_gst === 1 ? (docData.gst_type === 'IGST' ? 'IGST' : 'CGST + SGST') : 'Non-GST'}
+                                    </span>
+                                </div>
+                                {pendingIssueAction.emailAfter && (
+                                    <div className="sm:col-span-3 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 text-sky-700 dark:text-sky-300 text-[11px] font-semibold">
+                                        <Mail size={13} className="shrink-0 text-sky-500" />
+                                        <span>After locking, the PDF will be emailed automatically to <strong>{docData.email}</strong>.</span>
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Scrollable Items & Totals Breakdown */}
+                            <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
+                                <div>
+                                    <div className="flex items-center justify-between mb-2">
+                                        <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                                            Items &amp; Amounts ({items.length})
+                                        </span>
+                                        <span className="text-[11px] font-bold text-slate-400">
+                                            {docData.is_gst === 1 ? 'Base + GST = Line Total' : 'Amount'}
+                                        </span>
+                                    </div>
+
+                                    <div className="border border-slate-200/80 dark:border-slate-700/80 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden bg-white dark:bg-slate-900/60">
+                                        {items.map((item, idx) => {
+                                            const unitPrice = Number(item.unit_price || 0);
+                                            const baseAmt = computeItemBaseAmount(item);
+                                            const ratePct = docData.is_gst === 1 ? Number(item.tax_rate || 0) : 0;
+                                            const taxAmt = isLocked && Number(item?.tax_amount || 0) > 0 ? Number(item.tax_amount) : baseAmt * (ratePct / 100);
+                                            const lineTotal = baseAmt + taxAmt;
+                                            const firstLineDesc = (item.description || '').trim() || `Item #${idx + 1}`;
+
+                                            return (
+                                                <div key={item.id || idx} className="px-4 py-3 flex items-start justify-between gap-4 text-xs">
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="flex items-start gap-2">
+                                                            <span className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-slate-100 dark:bg-slate-800 text-[10px] font-black text-slate-500 shrink-0 mt-0.5">
+                                                                {idx + 1}
+                                                            </span>
+                                                            <div className="min-w-0">
+                                                                <p className="font-bold text-slate-800 dark:text-slate-100 whitespace-pre-line break-words leading-snug">
+                                                                    {firstLineDesc}
+                                                                </p>
+                                                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                                                                    Qty {item.quantity || 1} · {item.total_days_km || '1'} × ₹{formatModalCurrency(unitPrice)}
+                                                                    {docData.is_gst === 1 && (
+                                                                        <span className="ml-2 font-mono text-[10px] text-slate-400">
+                                                                            SAC {item.hsn_sac || fi.defaultSacCode || DEFAULT_SAC_CODE} · GST {ratePct}%
+                                                                        </span>
+                                                                    )}
+                                                                </p>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <div className="text-right shrink-0 tabular-nums">
+                                                        <p className="font-black text-slate-900 dark:text-white text-sm">
+                                                            ₹{formatModalCurrency(lineTotal)}
+                                                        </p>
+                                                        {docData.is_gst === 1 && taxAmt > 0 && (
+                                                            <p className="text-[10px] text-slate-400 mt-0.5">
+                                                                ₹{formatModalCurrency(baseAmt)} + ₹{formatModalCurrency(taxAmt)} tax
+                                                            </p>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+
+                                {/* Charges, Taxes & Grand Total Summary */}
+                                <div className="bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/80 rounded-2xl p-4 space-y-2 text-xs">
+                                    <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                                        <span>Subtotal (Base Items)</span>
+                                        <span className="font-bold tabular-nums">₹{formatModalCurrency(subtotal)}</span>
+                                    </div>
+                                    {driverStayAllowance > 0 && (
+                                        <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                                            <span>{driverLabel} (+)</span>
+                                            <span className="font-bold tabular-nums">+ ₹{formatModalCurrency(driverStayAllowance)}</span>
+                                        </div>
+                                    )}
+                                    {extraKmCharges > 0 && (
+                                        <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                                            <span>{extraKmLabel} (+)</span>
+                                            <span className="font-bold tabular-nums">+ ₹{formatModalCurrency(extraKmCharges)}</span>
+                                        </div>
+                                    )}
+                                    {extraHrsCharges > 0 && (
+                                        <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                                            <span>{extraHrsLabel} (+)</span>
+                                            <span className="font-bold tabular-nums">+ ₹{formatModalCurrency(extraHrsCharges)}</span>
+                                        </div>
+                                    )}
+                                    {customFields.filter(cf => Number(cf.amount || 0) > 0).map((cf, i) => (
+                                        <div key={cf.id || i} className="flex justify-between text-slate-600 dark:text-slate-300">
+                                            <span>{cf.label?.trim() || 'Custom Adjustment'} ({cf.is_deduction ? '−' : '+'})</span>
+                                            <span className={`font-bold tabular-nums ${cf.is_deduction ? 'text-rose-600 dark:text-rose-400' : ''}`}>
+                                                {cf.is_deduction ? '−' : '+'} ₹{formatModalCurrency(Number(cf.amount || 0))}
+                                            </span>
+                                        </div>
+                                    ))}
+                                    {discountAmt > 0 && (
+                                        <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
+                                            <span>{fieldLabels['discount'] || 'Discount Amount'} (−)</span>
+                                            <span className="font-bold tabular-nums">− ₹{formatModalCurrency(discountAmt)}</span>
+                                        </div>
+                                    )}
+                                    {docData.is_gst === 1 && taxTotal > 0 && (
+                                        <div className="flex justify-between text-slate-600 dark:text-slate-300">
+                                            <span>
+                                                {docData.gst_type === 'IGST' ? `IGST${igstRatesStr}` : `CGST + SGST${cgstSgstRatesStr}`}
+                                            </span>
+                                            <span className="font-bold tabular-nums">+ ₹{formatModalCurrency(taxTotal)}</span>
+                                        </div>
+                                    )}
+
+                                    <div className="pt-2.5 border-t border-slate-200 dark:border-slate-700 flex items-baseline justify-between gap-4">
+                                        <div>
+                                            <span className="text-xs font-black uppercase tracking-wider text-slate-800 dark:text-white">
+                                                Total Amount
+                                            </span>
+                                            <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                                                {numberToWords(totalAmount)}
+                                            </p>
+                                        </div>
+                                        <span className="text-xl font-black text-[#F26222] tabular-nums shrink-0">
+                                            ₹{formatModalCurrency(totalAmount)}
+                                        </span>
+                                    </div>
+
+                                    {paidOrAdvance > 0 && (
+                                        <div className="pt-2 border-t border-dashed border-slate-200 dark:border-slate-700 flex justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                                            <span>Paid / Advance Received: ₹{formatModalCurrency(paidOrAdvance)}</span>
+                                            <span className="font-bold text-slate-800 dark:text-slate-200">
+                                                Balance Due: ₹{formatModalCurrency(Math.max(0, balanceDue))}
+                                            </span>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* Permanent Lock Warning */}
+                                <div
+                                    id={issueConfirmDescId}
+                                    className="rounded-2xl border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/30 p-3.5 flex items-start gap-3 text-xs text-amber-950 dark:text-amber-200"
+                                >
+                                    <ShieldAlert size={18} className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                                    <div className="space-y-1 leading-relaxed">
+                                        <p className="font-extrabold">
+                                            Once this {docLabel.toLowerCase()} is locked, you cannot edit it.
+                                        </p>
+                                        <p className="text-[11px] text-amber-800 dark:text-amber-300/90">
+                                            Locking assigns a permanent GST serial number and makes all items, amounts, and client details read-only. If you need to make changes afterward, you can only create a <strong>Credit Note</strong> or <strong>Duplicate</strong> it into a new draft.
+                                        </p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Footer Buttons (Safe button gets initial focus) */}
+                            <div className="px-6 py-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5">
+                                <button
+                                    type="button"
+                                    autoFocus
+                                    disabled={saving}
+                                    onClick={() => setPendingIssueAction(null)}
+                                    className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors disabled:opacity-50"
+                                >
+                                    Go Back &amp; Edit
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={confirmIssueAndLock}
+                                    className={`px-5 py-2.5 rounded-xl text-xs font-bold text-white shadow-lg flex items-center justify-center gap-2 transition-all active:scale-95 disabled:opacity-60 ${
+                                        isCreditNote
+                                            ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-500/20'
+                                            : 'bg-orange-600 hover:bg-orange-700 shadow-orange-500/20'
+                                    }`}
+                                >
+                                    {saving ? (
+                                        <>
+                                            <Loader2 size={14} className="animate-spin" />
+                                            Issuing &amp; Locking…
+                                        </>
+                                    ) : (
+                                        <>
+                                            <Lock size={14} />
+                                            {pendingIssueAction.emailAfter
+                                                ? `Confirm, Issue, Lock & Email`
+                                                : `Confirm, Issue & Lock ${docLabel}`}
+                                        </>
+                                    )}
+                                </button>
+                            </div>
+                        </div>
+                    );
+                })()}
+            </dialog>
         </div>
     );
 };

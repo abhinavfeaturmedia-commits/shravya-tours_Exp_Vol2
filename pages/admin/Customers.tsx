@@ -17,6 +17,8 @@ import BrandSelect from '../../components/ui/BrandSelect';
 import BrandDatePicker from '../../components/ui/BrandDatePicker';
 import { CelebrationsCard } from '../../components/admin/CelebrationsCard';
 import { buildFromCustomerLeadState } from '../../utils/customerHistoryUtils';
+import { GuestPreferencesDisplay } from '../../components/admin/GuestPreferencesDisplay';
+import { parseGuestPreferences } from '../../utils/preferencesFormatter';
 
 // ─── Booking Match Helper ─────────────────────────────────────────────────────
 // Matches bookings to a customer using: DB foreign-key (strict) → email → phone.
@@ -1908,6 +1910,18 @@ const CustomerDetailsDrawer: React.FC<{
                                     ))}
                                 </div>
                             </div>
+
+                            {(() => {
+                                const parsed = parseGuestPreferences(customer.preferences);
+                                const extraEntries = parsed.entries.filter(e => !['dietary', 'flight', 'accommodation'].includes(e.key));
+                                if (extraEntries.length === 0 && parsed.notes.length === 0) return null;
+                                return (
+                                    <GuestPreferencesDisplay
+                                        value={customer.preferences}
+                                        title="Trip Form & Travel Preferences"
+                                    />
+                                );
+                            })()}
                         </div>
                     )}
 

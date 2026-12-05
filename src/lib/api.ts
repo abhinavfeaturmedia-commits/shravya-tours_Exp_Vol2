@@ -1,6 +1,7 @@
 import imageCompression from 'browser-image-compression';
 import { Package, Booking, Lead, LeadLog, BookingStatus, BookingType, StaffMember, Customer, Department, Designation, Branch, HierarchyManager, HierarchyChainItem, HierarchyDownline, MyReportingResponse, ApproverResolution, HRGrievance, MasterRoomType, MasterMealPlan, MasterActivity, MasterTransport, MasterPlan, MasterLeadSource, MasterTermsTemplate, CMSBanner, CMSTestimonial, CMSGalleryImage, CMSPost, FollowUp, Proposal, HotelAvailabilityRequest, HotelAvailabilityStatus, DailyTarget, TimeSession, AssignmentRule, UserActivity, Campaign, MasterHotel, Task, AuditLog, Expense, AttendanceLog, StaffLeave, AttendanceSettings, TodayAttendanceResponse, AttendanceReportResponse, Coupon, DailyMarketingLog, MarketingTarget, LogComment, LogReaction, InAppNotification, BookingDailyDeliverable, DailySlot, MembershipPlan, Account, AccountTransaction, ReportHistoryItem } from '../../types';
 import { normalisePhone } from '../../utils/phoneUtils';
+import { computeInitials, formatFallbackDisplayName } from '../../utils/nameUtils';
 import { parsePaxString, formatPaxString } from '../../utils/paxUtils';
 import { inclusiveDaysBetween, toPlainDateYMD, todayDateStr } from '../../utils/tourReadiness';
 import { parseTimeToMinutes } from '../../utils/timeUtils';
@@ -26,7 +27,9 @@ async function fetchApi(path: string, options: RequestInit = {}): Promise<any> {
 
     if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error || errBody.message || `API Error: ${res.status}`);
+        const err = new Error(errBody.error || errBody.message || `API Error: ${res.status}`) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
     }
     return res.json();
 }
@@ -188,6 +191,10 @@ const mapBookingRow = (row: any): Booking => {
         phone: row.customer_phone || '',
         assignedTo: row.assigned_to ? Number(row.assigned_to) : undefined,
         assignedStaffIds: parseStaffListSafe(row.assigned_staff_ids, row.assigned_to),
+        assignedToName: row.assigned_to_name || undefined,
+        assignedToInitials: row.assigned_to_initials || undefined,
+        assignedToColor: row.assigned_to_color || undefined,
+        assignedToRole: row.assigned_to_role || undefined,
         title: row.title || row.package_title || 'Unknown Package',
         date: formattedDate,
         endDate: formattedEndDate || formattedDate,
@@ -484,6 +491,56 @@ export function mapLeadToLookupMatch(l: Lead): LeadLookupMatchLead {
         customerId: l.customerId,
         addedOn: l.addedOn,
     };
+}
+
+export function mapStaffRow(s: any): StaffMember {
+    const rawName = (s.name || '').trim();
+    const resolvedName = rawName || formatFallbackDisplayName(s.email, 'Staff Member');
+    return {
+        id: Number(s.id),
+        employeeCode: s.employee_code || undefined,
+        employee_code: s.employee_code || undefined,
+        name: resolvedName,
+        email: s.email || '',
+        role: s.role || 'Agent',
+        userType: (s.user_type || 'Staff') as 'Staff' | 'Admin',
+        department: s.department || 'General',
+        designationId: s.designation_id || undefined,
+        designation_id: s.designation_id || undefined,
+        designationName: s.designation_name || undefined,
+        designation_name: s.designation_name || undefined,
+        gradeLevel: s.grade_level || 'L8',
+        grade_level: s.grade_level || 'L8',
+        reportingToId: s.reporting_to_id ? Number(s.reporting_to_id) : null,
+        reporting_to_id: s.reporting_to_id ? Number(s.reporting_to_id) : null,
+        managerName: s.manager_name || undefined,
+        manager_name: s.manager_name || undefined,
+        managerEmail: s.manager_email || undefined,
+        manager_email: s.manager_email || undefined,
+        managerCode: s.manager_code || undefined,
+        manager_code: s.manager_code || undefined,
+        branchId: s.branch_id || undefined,
+        branch_id: s.branch_id || undefined,
+        branchName: s.branch_name || undefined,
+        branch_name: s.branch_name || undefined,
+        employmentStatus: s.employment_status || 'Active',
+        employment_status: s.employment_status || 'Active',
+        status: s.status != null ? s.status : 'Active',
+        initials: (s.initials || '').trim() || computeInitials(resolvedName, s.email),
+        color: s.color || 'slate',
+        permissions: parsePermissionsSafe(s.permissions),
+        queryScope: s.query_scope || 'Show Assigned Query Only',
+        whatsappScope: s.whatsapp_scope || 'Assigned Queries Messages',
+        lastActive: s.last_active || 'Never',
+        phone: s.phone || '',
+        joinedDate: s.created_at || undefined,
+        attendanceStatus: s.attendance_status || 'Absent',
+        checkInTime: s.check_in_time && !isNaN(Date.parse(s.check_in_time))
+            ? new Date(s.check_in_time).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
+            : '-',
+        currentLocation: s.current_location || '',
+        ...(s.alternate_emails ? { alternate_emails: s.alternate_emails } : {}),
+    } as StaffMember;
 }
 
 export const api = {
@@ -959,13 +1016,20 @@ export const api = {
     },
 
     // --- BOOKINGS ---
-    getBookings: async (limit: number = 100): Promise<Booking[]> => {
+    getBookingsWithMeta: async (): Promise<{ bookings: Booking[]; unlinkedTransactions: any[] }> => {
         const res: any = await fetchApi(`/api/bookings-with-package`);
-        if (res && res.unlinked_transactions) {
-            (globalThis as any).__SHRAWELLO_UNLINKED_TXS__ = res.unlinked_transactions;
-        }
+        const unlinked = Array.isArray(res?.unlinked_transactions) ? res.unlinked_transactions : [];
+        (globalThis as any).__SHRAWELLO_UNLINKED_TXS__ = unlinked;
         const data = res?.data || [];
-        return data.map(mapBookingRow);
+        return {
+            bookings: data.map(mapBookingRow),
+            unlinkedTransactions: unlinked,
+        };
+    },
+
+    getBookings: async (limit: number = 100): Promise<Booking[]> => {
+        const { bookings } = await api.getBookingsWithMeta();
+        return bookings;
     },
 
     getUnlinkedTransactions: (): any[] => {
@@ -1582,79 +1646,29 @@ export const api = {
     // --- STAFF ---
     getStaff: async (): Promise<StaffMember[]> => {
         const { data } = await crud.getAll('staff_members', { order: 'created_at', asc: false });
+        return (data || []).map(mapStaffRow);
+    },
+
+    getStaffDirectory: async (includeArchived = false): Promise<StaffMember[]> => {
+        const { data } = await fetchApi(`/api/staff/directory${includeArchived ? '?includeArchived=true' : ''}`);
         return (data || []).map((s: any) => ({
-            id: s.id,
-            employeeCode: s.employee_code || undefined,
-            employee_code: s.employee_code || undefined,
-            name: s.name || 'Unknown',
-            email: s.email || '',
+            id: Number(s.id),
+            name: s.name || 'Unknown Staff',
+            email: '',
             role: s.role || 'Agent',
-            userType: s.user_type || 'Staff',
+            userType: (s.user_type || 'Staff') as 'Staff' | 'Admin',
             department: s.department || 'General',
-            designationId: s.designation_id || undefined,
-            designation_id: s.designation_id || undefined,
-            designationName: s.designation_name || undefined,
-            designation_name: s.designation_name || undefined,
-            gradeLevel: s.grade_level || 'L8',
-            grade_level: s.grade_level || 'L8',
-            reportingToId: s.reporting_to_id ? Number(s.reporting_to_id) : null,
-            reporting_to_id: s.reporting_to_id ? Number(s.reporting_to_id) : null,
-            managerName: s.manager_name || undefined,
-            manager_name: s.manager_name || undefined,
-            managerEmail: s.manager_email || undefined,
-            manager_email: s.manager_email || undefined,
-            managerCode: s.manager_code || undefined,
-            manager_code: s.manager_code || undefined,
-            branchId: s.branch_id || undefined,
-            branch_id: s.branch_id || undefined,
-            branchName: s.branch_name || undefined,
-            branch_name: s.branch_name || undefined,
-            employmentStatus: s.employment_status || 'Active',
-            employment_status: s.employment_status || 'Active',
-            status: s.status != null ? s.status : 'Active',
-            initials: s.initials || (s.name ? s.name.split(' ').map((n: string) => n[0]).join('').toUpperCase().substring(0, 2) : 'XX'),
+            status: (s.status != null ? s.status : 'Active') as 'Active' | 'Inactive',
+            initials: s.initials || computeInitials(s.name),
             color: s.color || 'slate',
-            permissions: parsePermissionsSafe(s.permissions),
-            queryScope: s.query_scope || 'Show Assigned Query Only',
-            whatsappScope: s.whatsapp_scope || 'Assigned Queries Messages',
-            lastActive: s.last_active || 'Never',
-            phone: s.phone || '',
-            joinedDate: s.created_at || undefined,
-            attendanceStatus: s.attendance_status || 'Absent',
-            checkInTime: s.check_in_time && !isNaN(Date.parse(s.check_in_time))
-                ? new Date(s.check_in_time).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
-                : '-',
-            currentLocation: s.current_location || ''
+            lastActive: 'Never',
         }));
     },
 
     getStaffByEmail: async (email: string): Promise<StaffMember | null> => {
         const { data } = await crud.getAll('staff_members', { filters: { email } });
         if (!data || data.length === 0) return null;
-        const s = data[0];
-        return {
-            id: s.id,
-            name: s.name,
-            email: s.email,
-            role: s.role,
-            userType: s.user_type,
-            department: s.department,
-            // Fix: same safe null check for status
-            status: s.status != null ? s.status : 'Active',
-            initials: s.initials,
-            color: s.color,
-            permissions: parsePermissionsSafe(s.permissions),
-            queryScope: s.query_scope,
-            whatsappScope: s.whatsapp_scope,
-            lastActive: s.last_active,
-            phone: s.phone,
-            joinedDate: s.created_at || undefined,
-            attendanceStatus: s.attendance_status || 'Absent',
-            checkInTime: s.check_in_time && !isNaN(Date.parse(s.check_in_time))
-                ? new Date(s.check_in_time).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
-                : '-',
-            currentLocation: s.current_location || ''
-        };
+        return mapStaffRow(data[0]);
     },
 
     // Get the currently logged-in staff member's own profile (no permission needed)
@@ -1662,28 +1676,7 @@ export const api = {
         try {
             const { data: s } = await fetchApi('/api/staff/me');
             if (!s) return null;
-            return {
-                id: s.id,
-                name: s.name || 'Unknown',
-                email: s.email || '',
-                role: s.role || 'Agent',
-                userType: s.user_type || 'Staff',
-                department: s.department || 'General',
-                status: s.status != null ? s.status : 'Active',
-                initials: s.initials || (s.name ? s.name.split(' ').map((n: string) => n[0]).join('').toUpperCase().substring(0, 2) : 'XX'),
-                color: s.color || 'slate',
-                permissions: parsePermissionsSafe(s.permissions),
-                queryScope: s.query_scope || 'Show Assigned Query Only',
-                whatsappScope: s.whatsapp_scope || 'Assigned Queries Messages',
-                lastActive: s.last_active || 'Never',
-                phone: s.phone || '',
-                joinedDate: s.created_at || undefined,
-                attendanceStatus: s.attendance_status || 'Absent',
-                checkInTime: s.check_in_time && !isNaN(Date.parse(s.check_in_time))
-                    ? new Date(s.check_in_time).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
-                    : '-',
-                currentLocation: s.current_location || ''
-            };
+            return mapStaffRow(s);
         } catch {
             return null;
         }
@@ -4254,7 +4247,7 @@ export const api = {
         return fetchApi(`/api/public/trip-details/${encodeURIComponent(token)}`);
     },
 
-    submitPublicTripDetailsForm: async (token: string, payload: any): Promise<{ success: boolean; message: string }> => {
+    submitPublicTripDetailsForm: async (token: string, payload: any): Promise<{ success: boolean; message: string; isUpdate?: boolean; editCount?: number; editSummary?: string; form?: any }> => {
         return fetchApi(`/api/public/trip-details/${encodeURIComponent(token)}/submit`, {
             method: 'POST',
             body: JSON.stringify(payload)
@@ -4324,11 +4317,12 @@ export const api = {
         });
     },
 
-    // ─── Unified Backend AI Proxy ───
+    // ─── Unified Backend AI Proxy (Free OpenRouter Only) ───
     aiComplete: async (payload: {
         prompt: string;
         systemPrompt?: string;
         model?: string;
+        taskType?: string;
         jsonMode?: boolean;
         temperature?: number;
         maxTokens?: number;
@@ -4342,6 +4336,73 @@ export const api = {
             method: 'POST',
             body: JSON.stringify(payload),
             ...(options?.signal ? { signal: options.signal } : {}),
+        });
+    },
+
+    aiGetFreeModels: async (refresh = false): Promise<{
+        policy: string;
+        defaultModel: string;
+        configured: boolean;
+        models: Array<{
+            id: string;
+            name: string;
+            provider: string;
+            badge?: string;
+            speed?: string;
+            description?: string;
+            supportsVision?: boolean;
+            contextLength?: number;
+            recommended?: boolean;
+            recommendedFor?: string[];
+            liveAvailable?: boolean;
+        }>;
+    }> => {
+        return fetchApi(`/api/ai/free-models${refresh ? '?refresh=1' : ''}`);
+    },
+
+    aiGetLogs: async (limit = 40): Promise<{
+        logs: Array<{
+            id: string;
+            task_type: string;
+            requested_model: string | null;
+            used_model: string | null;
+            provider: string;
+            status: string;
+            http_status: number | null;
+            latency_ms: number | null;
+            prompt_chars: number;
+            response_chars: number;
+            used_fallback: number;
+            error_message: string | null;
+            created_at: string;
+        }>;
+        stats: Array<{
+            used_model: string;
+            total_calls: number;
+            ok_calls: number;
+            rate_limited_calls: number;
+            avg_latency_ms: number | null;
+        }>;
+    }> => {
+        return fetchApi(`/api/ai/logs?limit=${encodeURIComponent(String(limit))}`);
+    },
+
+    aiBenchmarkModels: async (models?: string[]): Promise<{
+        benchmarkedAt: string;
+        recommendedModel: string;
+        results: Array<{
+            model: string;
+            ok: boolean;
+            jsonValid: boolean;
+            schemaMatch?: boolean;
+            latencyMs: number;
+            httpStatus?: number;
+            error?: string;
+        }>;
+    }> => {
+        return fetchApi('/api/ai/benchmark', {
+            method: 'POST',
+            body: JSON.stringify({ ...(models ? { models } : {}) }),
         });
     },
 

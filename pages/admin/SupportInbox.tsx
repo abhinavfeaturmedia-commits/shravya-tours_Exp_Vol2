@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import { format } from 'date-fns';
 import { toast } from 'sonner';
 import BrandSelect from '../../components/ui/BrandSelect';
+import { GuestPreferencesDisplay } from '../../components/admin/GuestPreferencesDisplay';
 
 const safeFormatDate = (dateVal: any, fmtStr: string = 'MMM dd, yyyy', fallback: string = 'N/A'): string => {
   if (!dateVal) return fallback;
@@ -897,9 +898,9 @@ export const SupportInbox: React.FC = () => {
               {selectedConversation.travel_preferences && (
                 <div className="pt-2 border-t border-slate-50 dark:border-slate-800">
                   <span className="text-slate-400 text-[10px] font-bold block mb-1">Travel preferences:</span>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed font-medium bg-slate-50 dark:bg-slate-900/60 p-2.5 rounded-xl">
-                    {selectedConversation.travel_preferences}
-                  </p>
+                  <div className="bg-slate-50 dark:bg-slate-900/60 p-2.5 rounded-xl">
+                    <GuestPreferencesDisplay value={selectedConversation.travel_preferences} variant="compact" hideHeader />
+                  </div>
                 </div>
               )}
             </div>
@@ -1085,9 +1086,9 @@ export const SupportInbox: React.FC = () => {
                 {selectedConversation.travel_preferences && (
                   <div className="pt-2 border-t border-slate-50 dark:border-slate-800">
                     <span className="text-slate-400 text-[10px] font-bold block mb-1">Travel preferences:</span>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed font-medium bg-slate-50 dark:bg-slate-900/60 p-2.5 rounded-xl">
-                      {selectedConversation.travel_preferences}
-                    </p>
+                    <div className="bg-slate-50 dark:bg-slate-900/60 p-2.5 rounded-xl">
+                      <GuestPreferencesDisplay value={selectedConversation.travel_preferences} variant="compact" hideHeader />
+                    </div>
                   </div>
                 )}
               </div>

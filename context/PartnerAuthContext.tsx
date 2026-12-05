@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { Partner } from '../types';
 import { decodeJwtPayload, isJwtExpired } from '../src/lib/jwtUtils';
+import { formatFallbackDisplayName } from '../utils/nameUtils';
 
 const PARTNER_JWT_KEY = 'shrawello_partner_jwt';
 const PARTNER_PROFILE_CACHE_KEY = 'shrawello_partner_profile_cache';
@@ -139,7 +140,7 @@ export const PartnerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ c
         if (payload.email) {
           setPartner({
             id: payload.partnerId || payload.id || 0,
-            name: payload.email.split('@')[0],
+            name: formatFallbackDisplayName(payload.email, 'Partner'),
             email: payload.email,
             phone: '',
             companyName: '',

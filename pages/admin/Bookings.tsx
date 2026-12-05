@@ -8,7 +8,8 @@ import { SupplierManagementModal } from '../../components/admin/SupplierManageme
 import { BookingAvailabilityModal } from '../../components/admin/BookingAvailabilityModal';
 import { LedgerManagementModal } from '../../components/admin/LedgerManagementModal';
 import { TourChecklistModal } from '../../components/admin/TourChecklistModal';
-import { getBookingReadiness, getBalanceFlag, parseDay, startOfToday, addDaysToDateStr, inclusiveDaysBetween, READINESS_STYLES, BALANCE_FLAG_STYLES } from '../../utils/tourReadiness';
+import { getBookingReadiness, getBalanceFlag, parseDay, startOfToday, addDaysToDateStr, inclusiveDaysBetween, toPlainDateYMD, READINESS_STYLES, BALANCE_FLAG_STYLES } from '../../utils/tourReadiness';
+import { resolveYearMonthFilter } from '../../utils/financeMetrics';
 
 import { ActionMenu } from '../../components/ui/ActionMenu';
 import { SuggestPopup, isDismissed, isSnoozed } from '../../components/ui/SuggestPopup';
@@ -51,6 +52,28 @@ export const Bookings: React.FC = () => {
             return new URLSearchParams(window.location.search).get('search') || '';
         } catch {
             return '';
+        }
+    });
+    const [urlMonthFilter, setUrlMonthFilter] = useState<string | null>(() => {
+        try {
+            const p = new URLSearchParams(window.location.search);
+            return resolveYearMonthFilter(p.get('month'), p.get('year'));
+        } catch {
+            return null;
+        }
+    });
+    const [urlDateBasis, setUrlDateBasis] = useState<'cash' | 'trip'>(() => {
+        try {
+            return new URLSearchParams(window.location.search).get('dateBasis') === 'trip' ? 'trip' : 'cash';
+        } catch {
+            return 'cash';
+        }
+    });
+    const [urlAssignedToFilter, setUrlAssignedToFilter] = useState<string | null>(() => {
+        try {
+            return new URLSearchParams(window.location.search).get('assignedTo') || null;
+        } catch {
+            return null;
         }
     });
 
@@ -600,6 +623,9 @@ export const Bookings: React.FC = () => {
             setSearch(searchParam);
             setActiveTab('All'); // Force active tab to "All" so the searched booking is visible
         }
+        setUrlMonthFilter(resolveYearMonthFilter(searchParams.get('month'), searchParams.get('year')));
+        setUrlDateBasis(searchParams.get('dateBasis') === 'trip' ? 'trip' : 'cash');
+        setUrlAssignedToFilter(searchParams.get('assignedTo') || null);
     }, [location.search]);
 
     // Handle deep linking for specific booking detail modal
@@ -940,16 +966,17 @@ export const Bookings: React.FC = () => {
     const handleGenerateInvoice = async (booking: Booking) => {
         try {
             const token = localStorage.getItem('shravya_jwt') || localStorage.getItem('token') || localStorage.getItem('auth_token');
-            const res = await fetch(`/api/crud/invoices?booking_id=${booking.id}`, {
+            const res = await fetch(`/api/crud/invoices?eq_booking_id=${encodeURIComponent(booking.id)}`, {
                 headers: token ? { 'Authorization': `Bearer ${token}` } : {}
             });
             if (res.ok) {
-                const invoices = await res.json();
+                const payload = await res.json();
+                const invoices = Array.isArray(payload) ? payload : (payload?.data || []);
                 const active = Array.isArray(invoices) ? invoices.filter((i: any) => i.status !== 'Void') : [];
                 if (active.length > 0) {
                     const existingNo = active[0].invoice_no || active[0].id.substring(0, 8);
                     toast.info(`Booking already has active Tax Invoice #${existingNo}. Opening existing record.`);
-                    navigate(`/admin/invoices/${active[0].id}`);
+                    navigate(`/admin/invoices/edit/${active[0].id}`);
                     return;
                 }
             }
@@ -1025,7 +1052,26 @@ export const Bookings: React.FC = () => {
             matchesAssignment = isBookingAssigned || isLeadAssigned;
         }
 
-        return matchesTab && matchesSearch && matchesAssignment;
+        let matchesUrlMonth = true;
+        if (urlMonthFilter) {
+            if (urlDateBasis === 'trip') {
+                const tripYmd = toPlainDateYMD(b.date || b.createdAt);
+                matchesUrlMonth = Boolean(tripYmd && tripYmd.slice(0, 7) === urlMonthFilter);
+            } else {
+                matchesUrlMonth = (b.transactions || []).some((t: any) => {
+                    if (t.type !== 'Payment' || t.status !== 'Verified') return false;
+                    const txYmd = toPlainDateYMD(t.date || t.payment_date || t.created_at);
+                    return Boolean(txYmd && txYmd.slice(0, 7) === urlMonthFilter);
+                });
+            }
+        }
+
+        const matchesUrlAssignedTo =
+            !urlAssignedToFilter ||
+            String(b.assignedTo || '') === urlAssignedToFilter ||
+            (b.assignedStaffIds || []).map(String).includes(urlAssignedToFilter);
+
+        return matchesTab && matchesSearch && matchesAssignment && matchesUrlMonth && matchesUrlAssignedTo;
     });
 
     // Pagination for bookings list
@@ -2914,6 +2960,35 @@ export const Bookings: React.FC = () => {
                         </div>
                     </div>
                 </div>
+                {(urlMonthFilter || urlAssignedToFilter) && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-xs">
+                        <div className="flex flex-wrap items-center gap-2 text-indigo-800 dark:text-indigo-200 font-semibold">
+                            <span>Filtered from Analytics / Dashboard:</span>
+                            {urlMonthFilter && (
+                                <span className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 font-mono font-bold">
+                                    {urlDateBasis === 'trip' ? 'Travel Month' : 'Cash Month'}: {urlMonthFilter}
+                                </span>
+                            )}
+                            {urlAssignedToFilter && (
+                                <span className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 font-bold">
+                                    Agent: {staff?.find(s => String(s.id) === urlAssignedToFilter)?.name || `Staff #${urlAssignedToFilter}`}
+                                </span>
+                            )}
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setUrlMonthFilter(null);
+                                setUrlAssignedToFilter(null);
+                                navigate('/admin/bookings', { replace: true });
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 text-rose-600 dark:text-rose-400 font-bold border border-slate-200 dark:border-slate-700 hover:bg-rose-50 transition-colors"
+                        >
+                            <X className="h-3.5 w-3.5" />
+                            Clear Drilldown Filter
+                        </button>
+                    </div>
+                )}
             </div>
 
             {/* Content Area */}
@@ -2981,7 +3056,7 @@ export const Bookings: React.FC = () => {
                                                                     return (
                                                                         <div className="flex items-center gap-1 mt-1 text-[11px] font-semibold text-slate-500">
                                                                             <span className="material-symbols-outlined text-[13px] text-primary">group</span>
-                                                                            <span>{firstStaff?.name || `Staff #${assignedStaffIds[0]}`}</span>
+                                                                            <span>{firstStaff?.name || booking.assignedToName || `Former Staff (#${assignedStaffIds[0]})`}</span>
                                                                             {extraCount > 0 && (
                                                                                 <span className="px-1.5 py-0.2 bg-primary/10 text-primary rounded-full text-[10px] font-bold">
                                                                                     +{extraCount}
@@ -3663,7 +3738,7 @@ export const Bookings: React.FC = () => {
                                                             return (
                                                                 <div className="flex items-center gap-1 mt-0.5 text-[11px] font-semibold text-slate-500">
                                                                     <span className="material-symbols-outlined text-[13px] text-primary">group</span>
-                                                                    <span>{firstStaff?.name || `Staff #${assignedStaffIds[0]}`}</span>
+                                                                    <span>{firstStaff?.name || booking.assignedToName || `Former Staff (#${assignedStaffIds[0]})`}</span>
                                                                     {extraCount > 0 && (
                                                                         <span className="px-1.5 py-0.2 bg-primary/10 text-primary rounded-full text-[10px] font-bold">
                                                                             +{extraCount}
@@ -3868,7 +3943,7 @@ export const Bookings: React.FC = () => {
                                                         return (
                                                             <div className="flex items-center gap-1 mb-2 text-[10px] font-semibold text-slate-500">
                                                                 <span className="material-symbols-outlined text-[12px] text-primary">group</span>
-                                                                <span className="truncate max-w-[120px]">{firstStaff?.name || `Staff #${assignedStaffIds[0]}`}</span>
+                                                                <span className="truncate max-w-[120px]">{firstStaff?.name || booking.assignedToName || `Former Staff (#${assignedStaffIds[0]})`}</span>
                                                                 {extraCount > 0 && (
                                                                     <span className="px-1.5 py-0.2 bg-primary/10 text-primary rounded-full text-[9px] font-bold">
                                                                         +{extraCount}

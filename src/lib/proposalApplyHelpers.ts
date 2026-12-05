@@ -27,6 +27,13 @@ import {
 import { createSafeId, DayMeta, FAQItem, ItineraryItem, ServiceType, TripDetails } from '../../components/itinerary/ItineraryContext';
 import { ParsedDmcPackage, ParsedItineraryItem } from './pdfItineraryParser';
 import {
+  buildMasterItineraryFromParsed,
+  formatHotelTimelineTitle,
+  isNarrativeHotelFakeName,
+  MasterItineraryRecord,
+  normalizeCleanHotelLabel,
+} from './masterItinerarySchema';
+import {
   matchMasterActivity,
   matchMasterHotel,
   matchMasterLocation,
@@ -264,6 +271,7 @@ export interface BuiltItineraryImportPayload {
   itemsToApply: Omit<ItineraryItem, 'sellPrice'>[];
   dayMetaUpdates: Record<number, DayMeta>;
   nextFaqs?: FAQItem[];
+  masterItinerary?: MasterItineraryRecord;
   taxConfigPatch?: Partial<TaxConfig>;
   matchedCatalogCount: number;
   unmatchedCities: string[];
@@ -496,13 +504,24 @@ export function buildItineraryPayloadFromParsedDmc(
   const flatEntries: FlatEntry[] = [];
   const dayMetaUpdates: Record<number, DayMeta> = {};
 
-  parsedData.daysPlan.forEach(day => {
+  const masterItinerary: MasterItineraryRecord = buildMasterItineraryFromParsed(parsedData);
+
+  parsedData.daysPlan.forEach((day, dIdx) => {
     const targetDayNum = baseDayOffset + day.day;
+    const masterDay = masterItinerary.daysPlan[dIdx];
     const locRes = day.overnightCity ? resolveCity(day.overnightCity) : null;
+    const startLocRes = masterDay?.startCity ? resolveCity(masterDay.startCity) : null;
+    const endLocRes = masterDay?.endCity ? resolveCity(masterDay.endCity) : null;
+
     dayMetaUpdates[targetDayNum] = {
       theme: day.title,
       notes: day.notes,
-      location: locRes?.matchedName || day.overnightCity || undefined,
+      location: locRes?.matchedName || masterDay?.overnightCity || day.overnightCity || undefined,
+      ...(masterDay?.dayRole ? { dayRole: masterDay.dayRole } : {}),
+      ...(masterDay?.startCity ? { startCity: startLocRes?.matchedName || masterDay.startCity } : {}),
+      ...(masterDay?.endCity ? { endCity: endLocRes?.matchedName || masterDay.endCity } : {}),
+      ...(masterDay?.overnightCity ? { overnightCity: locRes?.matchedName || masterDay.overnightCity } : {}),
+      ...(masterDay?.hotelStay?.hotelName ? { hotelName: masterDay.hotelStay.hotelName } : {}),
     };
 
     (day.items || []).forEach((act, actIdx) => {
@@ -584,16 +603,19 @@ export function buildItineraryPayloadFromParsedDmc(
       } : undefined);
 
       if (resolvedHotelSource) {
-        optionHotelName = resolvedHotelSource.hotelName;
+        const cleanResolved = normalizeCleanHotelLabel(resolvedHotelSource.hotelName, overnightCity);
+        optionHotelName = cleanResolved.hotelName;
         optionHotelMeal = resolvedHotelSource.mealPlan;
         optionHotelRoom = resolvedHotelSource.roomType;
         optionHotelStar = resolvedHotelSource.starRating;
-        if (
-          resolvedHotelSource.hotelName &&
-          !/^(?:selected hotel|luxury hotel|deluxe hotel|3\/4-star)/i.test(resolvedHotelSource.hotelName) &&
-          !act.title.toLowerCase().includes(resolvedHotelSource.hotelName.toLowerCase())
-        ) {
-          resolvedTitle = `Stay at ${resolvedHotelSource.hotelName}`;
+        if (cleanResolved.isConfirmedName) {
+          resolvedTitle = formatHotelTimelineTitle(
+            cleanResolved.hotelName,
+            overnightCity,
+            /\bcheck[\s-]*in\b/i.test(act.title) ? 'checkin' : 'stay'
+          );
+        } else if (/^stay\s+at\s+stay\s+at/i.test(act.title) || isNarrativeHotelFakeName(act.title)) {
+          resolvedTitle = formatHotelTimelineTitle(cleanResolved.hotelName, overnightCity, 'checkin');
         }
       }
 
@@ -654,7 +676,10 @@ export function buildItineraryPayloadFromParsedDmc(
       }
     }
 
-    const effectiveHotelName = optionHotelName || act.hotelDetails?.hotelName;
+    const rawEffectiveHotel = optionHotelName || act.hotelDetails?.hotelName;
+    const effectiveHotelName = rawEffectiveHotel
+      ? normalizeCleanHotelLabel(rawEffectiveHotel, overnightCity).hotelName
+      : undefined;
     const effectiveRoomType = act.hotelDetails?.roomType || optionHotelRoom;
     const effectiveMealPlan = act.hotelDetails?.mealPlan || optionHotelMeal;
     const effectiveStar = act.hotelDetails?.starRating || optionHotelStar;
@@ -726,6 +751,7 @@ export function buildItineraryPayloadFromParsedDmc(
     itemsToApply,
     dayMetaUpdates,
     nextFaqs,
+    masterItinerary,
     ...(taxConfigPatch ? { taxConfigPatch } : {}),
     matchedCatalogCount,
     unmatchedCities: Array.from(unmatchedCitiesSet),

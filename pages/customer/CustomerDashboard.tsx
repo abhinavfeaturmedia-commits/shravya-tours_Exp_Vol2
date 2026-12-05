@@ -5,6 +5,7 @@ import { useCustomerAuth, CUSTOMER_JWT_KEY } from '../../context/CustomerAuthCon
 import { useData } from '../../context/DataContext';
 import { generatePackingChecklist, OPENROUTER_FREE_MODELS } from '../../src/lib/gemini';
 import { formatPrice } from '../../utils/packageUtils';
+import { extractFirstName } from '../../utils/nameUtils';
 import { BrandSelect } from '../../components/ui/BrandSelect';
 import { CustomerPortalShell } from '../../components/customer/CustomerPortalShell';
 import { PortalDialog } from '../../components/customer/PortalDialog';
@@ -666,7 +667,7 @@ export const CustomerDashboard: React.FC = () => {
       return sum;
     }, 0);
 
-  const firstName = (customer?.name || 'Traveler').split(' ')[0];
+  const firstName = extractFirstName(customer?.name, customer?.email, 'Traveler');
   const heroBadgeText =
     myMembership?.status === 'Active'
       ? `${myMembership.planName || myMembership.tier} VIP`

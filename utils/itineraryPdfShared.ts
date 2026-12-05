@@ -12,6 +12,13 @@ import {
 } from '../types';
 import { calculateTransitMatrix, TransitMatrixResult } from './transitDistanceEngine';
 import { CurrencyRateMap, formatPdfCurrencyAmount } from './currencyUtils';
+import {
+    isNarrativeHotelFakeName,
+    isSupplierNoiseLine,
+    MasterItineraryRecord,
+    normalizeCleanHotelLabel,
+    scrubClicheSlop,
+} from '../src/lib/masterItinerarySchema';
 
 export type ItineraryPdfTemplateId = 'portfolio' | 'magazine' | 'express';
 
@@ -79,8 +86,19 @@ export interface ItineraryPdfParams {
     getMealPlanShortName?: (code?: string) => string;
     getRoomTypeName?: (id?: string) => string;
     itineraryList: { day: number; title: string; desc: string; items: any[] }[];
-    // Optional enriched fields from StepReview / Settings / Auth
-    dayMeta?: Record<number, { image?: string; notes?: string; theme?: string }>;
+    // Optional enriched fields from StepReview / Settings / Auth / Master Itinerary
+    dayMeta?: Record<number, {
+        image?: string;
+        notes?: string;
+        theme?: string;
+        location?: string;
+        dayRole?: 'arrival' | 'sightseeing' | 'transfer' | 'leisure' | 'departure';
+        startCity?: string;
+        endCity?: string;
+        overnightCity?: string;
+        hotelName?: string;
+    }>;
+    masterItinerary?: MasterItineraryRecord;
     taxConfig?: TaxConfig;
     taxAmount?: number;
     faqs?: Array<{ q: string; a: string }>;
@@ -1607,40 +1625,53 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         return parts.join(' - ');
     })();
 
-    // Hotels table rows
+    // Hotels table rows (Single Source of Truth: Master stays / validated hotels, never narrative sentences)
     const validHotels = accommodations.filter((a) => {
         const t = (a.title || '').toLowerCase();
-        return !/^(breakfast|lunch|dinner|meal|check-out|early breakfast)/i.test(t) && !t.includes('drop-off');
+        return !/^(breakfast|lunch|dinner|meal|check-out|early breakfast)/i.test(t) && !t.includes('drop-off') && !isNarrativeHotelFakeName(a.hotelDetails?.hotelName || a.title);
     });
 
     const hotelRows: string[][] = [];
     const ensureSimilarSuffix = (name: string) => (/\s*\/\s*Similar$/i.test(name) ? name : `${name} / Similar`);
+    const masterLegs = Array.isArray(params.masterItinerary?.hotelsByStayLeg) ? params.masterItinerary!.hotelsByStayLeg : [];
 
     if (tripDetails.destinations && tripDetails.destinations.length > 0) {
         let currentDayCounter = 1;
         tripDetails.destinations.forEach((leg: any, legIdx: number) => {
             const locName = cleanText(masterLocations?.find((l) => String(l.id) === String(leg.locationId))?.name || leg.locationId);
+            const masterLeg = masterLegs.find((ml) => ml.city && ml.city.toLowerCase() === locName.toLowerCase()) || masterLegs[legIdx];
             const legHotel = validHotels.find((i) => i.day === currentDayCounter)
                 || validHotels.find((i) => cleanText(i.title).toLowerCase().includes(locName.toLowerCase()))
                 || validHotels[legIdx]
                 || null;
-            const rawHotelName = legHotel
-                ? cleanText(legHotel.title).replace(/^Check-in\s*(?:at|to)\s*/i, '')
-                : '3/4-Star Deluxe Hotel';
-            const roomTypeDesc = legHotel?.roomTypeId ? getRoomTypeName(legHotel.roomTypeId) : 'Deluxe Room';
+            const candidateHotel = masterLeg?.hotelName
+                || legHotel?.hotelDetails?.hotelName
+                || (legHotel ? cleanText(legHotel.title) : '');
+            const normalizedHotel = normalizeCleanHotelLabel(candidateHotel, locName);
+            const roomTypeDesc = (legHotel?.roomTypeId ? getRoomTypeName(legHotel.roomTypeId) : '') || masterLeg?.roomCategory || 'Deluxe Room';
             const roomWord = roomsCount === 1
                 ? roomTypeDesc.replace(/\bRooms$/i, 'Room')
                 : roomTypeDesc.replace(/\bRoom$/i, 'Rooms');
             hotelRows.push([
                 locName,
                 `${leg.nights} Night${leg.nights > 1 ? 's' : ''}`,
-                ensureSimilarSuffix(rawHotelName),
+                ensureSimilarSuffix(normalizedHotel.hotelName),
                 `${roomsCount} ${roomWord} (${roomSharing} Sharing)`,
             ]);
             currentDayCounter += leg.nights || 1;
         });
+    } else if (masterLegs.length > 0) {
+        masterLegs.forEach((ml) => {
+            const normalizedHotel = normalizeCleanHotelLabel(ml.hotelName, ml.city);
+            hotelRows.push([
+                ml.city || cleanText(destinationName),
+                `${ml.nights} Night${ml.nights > 1 ? 's' : ''}`,
+                ensureSimilarSuffix(normalizedHotel.hotelName),
+                `${roomsCount} ${ml.roomCategory || (roomsCount === 1 ? 'Deluxe Room' : 'Deluxe Rooms')} (${roomSharing} Sharing)`,
+            ]);
+        });
     } else if (validHotels.length > 0) {
-        const uniqueHotels = Array.from(new Set(validHotels.map((h) => cleanText(h.title).replace(/^Check-in\s*(?:at|to)\s*/i, ''))));
+        const uniqueHotels = Array.from(new Set(validHotels.map((h) => normalizeCleanHotelLabel(h.hotelDetails?.hotelName || cleanText(h.title), cleanText(destinationName)).hotelName)));
         uniqueHotels.forEach((hTitle) => {
             hotelRows.push([
                 cleanText(destinationName),
@@ -1685,12 +1716,39 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         'Kumarakom', 'Alleppey', 'Kovalam', 'Poovar', 'Kanyakumari', 'Shirdi', 'Nashik', 'Pune', 'Mumbai',
     ].filter(Boolean)));
 
+    // Map each night number -> destination city cleanly so stayCity never prints a hotel sentence or hotel name
+    const nightCityByDay = new Map<number, string>();
+    if (Array.isArray(tripDetails.destinations) && tripDetails.destinations.length > 0) {
+        let dayPtr = 1;
+        tripDetails.destinations.forEach((leg: any) => {
+            const locName = cleanText(masterLocations?.find((l) => String(l.id) === String(leg.locationId))?.name || leg.locationId);
+            const nightsCount = Math.max(1, Number(leg.nights) || 1);
+            for (let k = 0; k < nightsCount; k++) {
+                if (locName) nightCityByDay.set(dayPtr, locName);
+                dayPtr++;
+            }
+        });
+    }
+
     const preparedDays: PreparedDayEntry[] = itineraryList.map((dayObj) => {
-        const isLastDay = dayObj.day === safeDays || /departure|airport\s*drop|tour\s*concludes/i.test(dayObj.title || '');
-        const dayHotel = (dayObj.items || []).find((i) => i.type === 'hotel' && !/breakfast|lunch|dinner|meal|check-out/i.test(i.title || ''));
-        const stayCity = dayHotel
-            ? cleanText(dayHotel.title).replace(/^Check-in\s*(?:at|to)\s*/i, '').replace(/\s*\/\s*Similar$/i, '')
-            : (destinationNames[Math.min(dayObj.day - 1, Math.max(0, destinationNames.length - 1))] || cleanText(destinationName));
+        const metaDay = dayMeta?.[dayObj.day];
+        const masterDay = params.masterItinerary?.daysPlan?.find((d) => d.dayNumber === dayObj.day);
+        // CRITICAL: Never match middle-trip intercity "Departure & Sangam Darshan" as tour-ending Departure Day!
+        const isLastDay = Boolean(
+            metaDay?.dayRole === 'departure'
+            || masterDay?.dayRole === 'departure'
+            || (safeDays > 1 && dayObj.day === safeDays)
+            || (safeDays === 1 && /tour\s*concludes|airport\s*drop/i.test(dayObj.title || ''))
+        );
+        const stayCityRaw = cleanText(
+            metaDay?.overnightCity
+            || metaDay?.location
+            || masterDay?.overnightCity
+            || nightCityByDay.get(dayObj.day)
+            || destinationNames[Math.min(dayObj.day - 1, Math.max(0, destinationNames.length - 1))]
+            || cleanText(destinationName)
+        ).replace(/^stay\s+at\s+/i, '').trim();
+        const stayCity = stayCityRaw || cleanText(destinationName);
 
         const normalizedHeader = normalizeDayHeaderTitle(dayObj.title || '');
         const calendarDate = addDaysCalendar(tripDetails.startDate, dayObj.day - 1);
@@ -1716,25 +1774,28 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         if (dayObj.items && dayObj.items.length > 0) {
             dayObj.items.forEach((item) => {
                 const time = item.time ? cleanText(item.time) : '';
-                const rawTitle = sanitizeTimelineCopy(item.title || '', time, knownCityTokens);
-                const rawDesc = sanitizeTimelineCopy(item.description || '', time, knownCityTokens);
+                const rawTitlePre = sanitizeTimelineCopy(item.title || '', time, knownCityTokens);
+                if (!rawTitlePre || isSupplierNoiseLine(rawTitlePre, displayTitle)) return;
+                const rawTitle = rawTitlePre;
+                const rawDescScrubbed = scrubClicheSlop(item.description || '', rawTitle, stayCity);
+                const rawDesc = sanitizeTimelineCopy(rawDescScrubbed, time, knownCityTokens);
                 if (!rawTitle && !rawDesc) return;
-                if (item.type === 'hotel' && /overnight|restful night/i.test(rawTitle)) return;
+                if (item.type === 'hotel' && (/overnight|restful night/i.test(rawTitle) || isNarrativeHotelFakeName(rawTitle))) return;
 
                 let displayText = rawTitle || rawDesc;
 
                 if (item.type === 'hotel') {
-                    const cleanHotelTitle = (rawTitle || stayCity).replace(/^Check-in\s*(?:at|to)\s*/i, '');
-                    const hotelKey = cleanHotelTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
+                    const cleanHotelObj = normalizeCleanHotelLabel(item.hotelDetails?.hotelName || rawTitle, stayCity);
+                    const hotelKey = cleanHotelObj.hotelName.toLowerCase().replace(/[^a-z0-9]/g, '');
                     const isRepeatStay = visitedHotels.has(hotelKey);
                     visitedHotels.add(hotelKey);
                     const prefix = isRepeatStay ? 'Stay at' : 'Check-in at';
-                    const roomLabel = item.roomTypeId ? getRoomTypeName(item.roomTypeId) : 'Deluxe Room';
+                    const roomLabel = item.roomTypeId ? getRoomTypeName(item.roomTypeId) : (item.hotelDetails?.roomType || 'Deluxe Room');
                     const sharingLabel = item.roomSharing || roomSharing;
                     if (!rawDesc || isHotelMetadataNoise(rawDesc)) {
-                        displayText = `${prefix} ${cleanHotelTitle} (${roomLabel}, ${sharingLabel} Sharing)`;
+                        displayText = `${prefix} ${cleanHotelObj.hotelName} (${roomLabel}, ${sharingLabel} Sharing)`;
                     } else {
-                        displayText = `${prefix} ${cleanHotelTitle} - ${rawDesc}`;
+                        displayText = `${prefix} ${cleanHotelObj.hotelName} - ${rawDesc}`;
                     }
                 } else if (rawDesc && rawTitle && rawDesc !== rawTitle && !rawDesc.toLowerCase().includes(rawTitle.toLowerCase())) {
                     displayText = `${rawTitle} - ${rawDesc}`;
@@ -1804,7 +1865,10 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         };
     });
 
-    const transitMatrix = calculateTransitMatrix(itineraryList, tripDetails, destinationNames);
+    const transitMatrix = calculateTransitMatrix(itineraryList, tripDetails, destinationNames, {
+        dayMeta,
+        masterItinerary: params.masterItinerary,
+    });
 
     const baseInclusions = [
         `${String(safeNights).padStart(2, '0')} ${safeNights === 1 ? 'Night' : 'Nights'} stay in verified 3/4-Star category hotels.`,
@@ -1816,9 +1880,12 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         'Driver allowance, fuel, highway tolls & commercial parking.',
         'All applicable commercial transport permits and hotel taxes.',
     ];
-    const activeInclusions = (tripDetails.included && tripDetails.included.length > 0)
-        ? Array.from(new Set([...baseInclusions, ...tripDetails.included.map(cleanText)]))
-        : baseInclusions;
+    const userIncluded = Array.isArray(tripDetails.included) ? tripDetails.included.map(cleanText).filter(Boolean) : [];
+    const activeInclusions = userIncluded.length >= 3
+        ? Array.from(new Set(userIncluded))
+        : userIncluded.length > 0
+            ? Array.from(new Set([...userIncluded, ...baseInclusions]))
+            : baseInclusions;
 
     const baseExclusions = [
         ...(isTaxIncluded ? [] : [`${gstRateLabel} / statutory taxes as per government regulations.`]),
@@ -1833,9 +1900,12 @@ export async function prepareItineraryPdfContext(params: ItineraryPdfParams): Pr
         'Personal travel / medical insurance or unforeseen exigencies.',
         ...(isTaxIncluded ? ['Early check-in, late check-out & optional room upgrades.'] : []),
     ];
-    const activeExclusions = (tripDetails.notIncluded && tripDetails.notIncluded.length > 0)
-        ? Array.from(new Set([...baseExclusions, ...tripDetails.notIncluded.map(cleanText)]))
-        : baseExclusions;
+    const userExcluded = Array.isArray(tripDetails.notIncluded) ? tripDetails.notIncluded.map(cleanText).filter(Boolean) : [];
+    const activeExclusions = userExcluded.length >= 3
+        ? Array.from(new Set(userExcluded))
+        : userExcluded.length > 0
+            ? Array.from(new Set([...userExcluded, ...baseExclusions]))
+            : baseExclusions;
 
     const includeOptionalUpgrades = (tripDetails as any).includeOptionalUpgrades !== false;
     const { regionalHighlights, driveTips, advisoryCards, optServices } = buildRegionalCircuitContent(

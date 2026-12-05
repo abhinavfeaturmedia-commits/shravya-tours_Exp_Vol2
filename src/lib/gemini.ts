@@ -1,12 +1,16 @@
 
 import { api } from "./api";
+import { OPENROUTER_FREE_MODELS as SHARED_OPENROUTER_FREE_MODELS, DEFAULT_FREE_MODEL } from "../../backend/config/openrouterFreeModels.js";
+import { ANTI_SLOP_COPY_RULES, scrubClicheSlop } from "./masterItinerarySchema";
+import { formatPreferencesAsPlainText } from "../../utils/preferencesFormatter";
 
 // AI requests run through backend /api/ai/complete so secrets never reach the browser.
+// Strictly uses Free OpenRouter models (:free / openrouter/free).
 
 const getAIResponse = async (
     prompt: string,
     imageBase64?: string,
-    options?: { model?: string; jsonMode?: boolean; timeoutMs?: number }
+    options?: { model?: string; jsonMode?: boolean; timeoutMs?: number; taskType?: string }
 ): Promise<string> => {
     const expectsJson = options?.jsonMode ?? (
         /return\s+only\s+(?:a\s+)?(?:valid\s+)?(?:raw\s+)?json/i.test(prompt) ||
@@ -15,12 +19,13 @@ const getAIResponse = async (
     const res = await api.aiComplete({
         prompt,
         imageBase64,
-        model: options?.model,
+        model: options?.model || DEFAULT_FREE_MODEL,
+        taskType: options?.taskType || 'gemini_helper',
         jsonMode: expectsJson,
         timeoutMs: options?.timeoutMs ?? 35000,
     });
     if (!res?.text) {
-        throw new Error("AI service returned an empty response. Please check OpenRouter / Gemini configuration in Settings.");
+        throw new Error("Free AI service returned an empty response. Please check OpenRouter configuration in Settings.");
     }
     return res.text;
 };
@@ -349,8 +354,23 @@ Return ONLY a valid JSON object matching this exact structure (no markdown fence
 `;
 
     try {
-        const text = await getAIResponse(prompt);
-        return robustParseJson(text);
+        const text = await getAIResponse(`${prompt}\n\n${ANTI_SLOP_COPY_RULES}`, undefined, {
+            jsonMode: true,
+            taskType: 'itinerary_generate',
+        });
+        const parsed = robustParseJson(text);
+        if (parsed && Array.isArray(parsed.days)) {
+            parsed.days = parsed.days.map((d: any) => ({
+                ...d,
+                items: Array.isArray(d.items)
+                    ? d.items.map((it: any) => ({
+                          ...it,
+                          description: scrubClicheSlop(it.description, it.title, destination),
+                      }))
+                    : [],
+            }));
+        }
+        return parsed;
     } catch (error) {
         console.error("Itinerary Generation Error:", error);
         throw error;
@@ -418,8 +438,19 @@ Return ONLY a valid JSON object matching this structure:
 }
 `;
 
-    const text = await getAIResponse(prompt);
-    return robustParseJson(text);
+    const text = await getAIResponse(
+        `${prompt}\n\n${ANTI_SLOP_COPY_RULES}`,
+        undefined,
+        { jsonMode: true, taskType: 'itinerary_day_regen' }
+    );
+    const parsed = robustParseJson(text);
+    if (parsed && Array.isArray(parsed.items)) {
+        parsed.items = parsed.items.map((it: any) => ({
+            ...it,
+            description: scrubClicheSlop(it.description, it.title, city),
+        }));
+    }
+    return parsed;
 };
 
 /**
@@ -427,25 +458,31 @@ Return ONLY a valid JSON object matching this structure:
  */
 export const polishItineraryCopy = async (itemTitle: string, itemDescription: string, type: string, destination?: string) => {
     const prompt = `
-You are a senior luxury travel copywriter. Polish and elevate this travel itinerary item into an evocative, irresistible brochure description.
+You are a senior luxury travel copywriter for SHRAWELLO. Write an authentic, informative, specific travel description (no generic cliché fluff).
 
 Destination: ${destination || 'Destination'}
 Item Type: ${type}
 Current Title: "${itemTitle}"
 Current Description: "${itemDescription || 'Standard sightseeing'}"
 
+${ANTI_SLOP_COPY_RULES}
+
 Requirements:
-- Keep the title clear, premium, and concise.
-- Write a vivid, sensory 2-3 sentence description highlighting the unique experience, atmosphere, and what makes it unmissable.
+- Keep the title clear, grounded, and concise.
+- Write a crisp 2-sentence description naming real highlights, cultural/practical details, or route experience.
 - Return ONLY a JSON object:
 {
-  "title": "Polished Catchy Title",
-  "description": "Evocative, descriptive copy..."
+  "title": "Polished Title",
+  "description": "Concrete, informative copy..."
 }
 `;
 
-    const text = await getAIResponse(prompt, undefined, { jsonMode: true });
-    return robustParseJson(text);
+    const text = await getAIResponse(prompt, undefined, { jsonMode: true, taskType: 'polish_item' });
+    const parsed = robustParseJson(text);
+    if (parsed?.description) {
+        parsed.description = scrubClicheSlop(parsed.description, parsed.title || itemTitle, destination || '');
+    }
+    return parsed;
 };
 
 /**
@@ -457,25 +494,31 @@ export const polishDayItems = async (
 ): Promise<Array<{ id: string; title: string; description: string }>> => {
     if (!dayItems.length) return [];
     const prompt = `
-You are a senior luxury travel copywriter. Polish ALL itinerary items for a single day into evocative, irresistible brochure copy.
+You are a senior luxury travel copywriter for SHRAWELLO. Polish ALL itinerary items for a single day into grounded, non-repetitive travel brochure prose.
 
 Destination: ${destination || 'Destination'}
+
+${ANTI_SLOP_COPY_RULES}
 
 ITEMS TO POLISH:
 ${JSON.stringify(dayItems.map(i => ({ id: i.id, type: i.type, title: i.title, description: i.description || '' })))}
 
 Requirements:
 - Preserve each item's exact "id".
-- Make each "title" clear, premium, and concise.
-- Write a vivid, sensory 2-sentence "description" for each item.
+- Make each "title" clear, factual, and unique (never repeat another item's description pattern).
+- Write a crisp 2-sentence "description" tailored specifically to THAT attraction, transfer, or stay.
 - Return ONLY a valid JSON array:
 [
-  { "id": "exact-item-id", "title": "Polished Title", "description": "Evocative description..." }
+  { "id": "exact-item-id", "title": "Polished Title", "description": "Specific, grounded description..." }
 ]
 `;
-    const text = await getAIResponse(prompt, undefined, { jsonMode: true, timeoutMs: 30000 });
+    const text = await getAIResponse(prompt, undefined, { jsonMode: true, timeoutMs: 30000, taskType: 'polish_day' });
     const parsed = robustParseJson(text);
-    return Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : []);
+    const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : []);
+    return list.map((it: any) => ({
+        ...it,
+        description: scrubClicheSlop(it.description, it.title, destination || ''),
+    }));
 };
 
 /**
@@ -622,7 +665,7 @@ export const analyzeLead = async (lead: any) => {
     Destination: ${lead.destination}
     Budget: ${lead.budget}
     Status: ${lead.status}
-    Notes: ${lead.preferences}
+    Notes: ${formatPreferencesAsPlainText(lead.preferences) || 'None'}
     Interactions: ${JSON.stringify(lead.logs.map((l: any) => l.content).join(' | '))}
 
     Return ONLY JSON:
@@ -725,18 +768,13 @@ export const generateWeeklyStandupSummary = async (logs: any[], staffNamesMap: R
     }
 };
 
-// List of available free OpenRouter models & Smart Engine
+// List of available 100% Free OpenRouter models & Smart Engine (synced with backend registry)
 export const OPENROUTER_FREE_MODELS = [
-  { id: 'openrouter/free', name: '🌟 OpenRouter Dynamic Free Router (Auto Load-Balance & Failover)', provider: 'OpenRouter' },
-  { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: '🧠 NVIDIA Nemotron 3 Ultra 550B (1M Context, Frontier Reasoning)', provider: 'NVIDIA' },
-  { id: 'google/gemma-4-26b-a4b-it:free', name: '⚡ Google Gemma 4 26B MoE (Fast & High Intelligence)', provider: 'Google DeepMind' },
-  { id: 'google/gemma-4-31b-it:free', name: '✍️ Google Gemma 4 31B (Creative Proposals & Marketing Copy)', provider: 'Google DeepMind' },
-  { id: 'nvidia/nemotron-3.5-super-vl:free', name: '👁️ NVIDIA Nemotron 3.5 Super VL (Vision & Document/PDF Parsing)', provider: 'NVIDIA' },
-  { id: 'nvidia/nemotron-3.5-lightning:free', name: '🚀 NVIDIA Nemotron 3.5 Lightning (Ultra-Fast 1M Context)', provider: 'NVIDIA' },
-  { id: 'recursive/flint-v1.0:free', name: '🎯 Recursive Flint (Precision Agent & Strict JSON Schema)', provider: 'Recursive' },
-  { id: 'thinkingmachines/inkling:free', name: '🌐 Thinking Machines Inkling 975B (Deep Consultation & Logic)', provider: 'Thinking Machines' },
-  { id: 'dots-studio/dots-3-note-preview:free', name: '📋 Dots 3 Note (Voucher & Rate Card Summarization)', provider: 'Dots Studio' },
-  { id: 'liquid/lfm-2.5-2.6b:free', name: '⏱️ LiquidAI LFM 2.6B (Instant Intent & Destination Extraction)', provider: 'Liquid AI' },
+  ...SHARED_OPENROUTER_FREE_MODELS.map(m => ({
+    id: m.id,
+    name: `${m.recommended ? '✨ ' : ''}${m.name} (${m.badge})`,
+    provider: m.provider,
+  })),
   { id: 'smart-logic-engine', name: '⚙️ Instant Smart Reasoning Engine (Offline Travel Logic)', provider: 'Deterministic AI' }
 ];
 

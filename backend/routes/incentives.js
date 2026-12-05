@@ -1623,10 +1623,19 @@ export function createIncentiveRoutes(app, pool, authMiddleware) {
     router.get('/my-summary', async (req, res) => {
         try {
             const user = getUser(req);
-            let empId = user.id;
+            // Resolve staff_members.id (staffId in JWT) instead of users.id
+            let empId = user.staffId || null;
+            if (!empId && user.email) {
+                const [sRows] = await pool.query(
+                    'SELECT id FROM staff_members WHERE LOWER(email) = LOWER(?) OR alternate_emails LIKE ? LIMIT 1',
+                    [user.email, `%"${user.email}"%`]
+                );
+                if (sRows.length > 0) empId = sRows[0].id;
+            }
+            if (!empId) empId = user.id;
 
             // Allow admin to specify employeeId query parameter for preview
-            if (req.query.employeeId && (user.role === 'admin' || user.role === 'Administrator')) {
+            if (req.query.employeeId && (user.role === 'admin' || user.role === 'Administrator' || user.userType === 'Admin')) {
                 empId = req.query.employeeId;
             }
 
@@ -1660,6 +1669,40 @@ export function createIncentiveRoutes(app, pool, authMiddleware) {
             const currYear = now.getFullYear();
             const currMonth = now.getMonth() + 1;
             const currentMonthStr = `${currYear}-${String(currMonth).padStart(2, '0')}`;
+
+            // Live current-month bookings closed by this employee (independent of finalized incentive runs)
+            let liveCurrentMonth = { monthYear: currentMonthStr, bookingCount: 0, achievedBusiness: 0 };
+            if (empId) {
+                const empNum = Number(empId);
+                const empStr = String(empId);
+                const [liveRows] = await pool.query(`
+                    SELECT
+                        COUNT(*) as cnt,
+                        COALESCE(SUM(COALESCE(total_price, 0)), 0) as total_val
+                    FROM bookings
+                    WHERE LOWER(COALESCE(status, '')) != 'cancelled'
+                      AND DATE_FORMAT(COALESCE(booking_date, created_at), '%Y-%m') = ?
+                      AND (
+                          assigned_to = ?
+                          OR JSON_CONTAINS(COALESCE(assigned_staff_ids, '[]'), ?)
+                          OR JSON_CONTAINS(COALESCE(assigned_staff_ids, '[]'), ?)
+                      )
+                `, [
+                    currentMonthStr,
+                    empId,
+                    JSON.stringify(isNaN(empNum) ? empStr : empNum),
+                    JSON.stringify(empStr)
+                ]);
+                if (liveRows && liveRows.length > 0) {
+                    liveCurrentMonth = {
+                        monthYear: currentMonthStr,
+                        bookingCount: Number(liveRows[0].cnt) || 0,
+                        achievedBusiness: parseFloat(liveRows[0].total_val) || 0
+                    };
+                }
+            }
+
+            const currentMonthSummary = summaries.find(s => s.month_year === currentMonthStr) || null;
 
             const nextMonthDate = new Date(currYear, currMonth, 1); // 1st of next month
             const nextYear = nextMonthDate.getFullYear();
@@ -1704,6 +1747,8 @@ export function createIncentiveRoutes(app, pool, authMiddleware) {
                 data: {
                     employeeId: empId,
                     summaries,
+                    currentMonthSummary,
+                    liveCurrentMonth,
                     recentBookings: ledger,
                     disputes,
                     targetsInfo

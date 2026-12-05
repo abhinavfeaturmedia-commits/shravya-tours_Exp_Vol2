@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useState } from 'react';
+import React, { useId, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle, AlertTriangle, Calendar, Car, CheckCircle2, ChevronDown, ChevronUp,
   Clock, DollarSign, Edit3, HelpCircle, Hotel, Info, Link2, ListChecks, MapPin,
@@ -8,6 +8,19 @@ import {
 import {
   ExtractionStyleMode, ParsedDayPlan, ParsedDmcPackage, ParsedItineraryItem, reconcileDaysPlan
 } from '../../../src/lib/pdfItineraryParser';
+import {
+  buildMasterItineraryFromParsed,
+  DayRole,
+  MasterItineraryRecord,
+  syncMasterToParsedPackage,
+} from '../../../src/lib/masterItinerarySchema';
+import {
+  applyIssueDecisionToMaster,
+  runAiConsistencyAudit,
+  validateMasterItinerary,
+  ValidationReport,
+} from '../../../src/lib/itineraryValidator';
+import { ValidationPanel } from '../ValidationPanel';
 import { getInrRateForCurrency, normalizeCurrencyCode } from '../../../utils/currencyUtils';
 import {
   matchMasterActivity, matchMasterHotel, matchMasterLocation, matchMasterTransport
@@ -86,7 +99,7 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
   onResetInput,
 }) => {
   const uid = useId();
-  const [activeTab, setActiveTab] = useState<'plan' | 'terms' | 'source'>('plan');
+  const [activeTab, setActiveTab] = useState<'plan' | 'validation' | 'terms' | 'source'>('plan');
   const [expandedDays, setExpandedDays] = useState<Set<number>>(() => new Set([1]));
   const [editingItemKey, setEditingItemKey] = useState<string | null>(null);
   const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -98,6 +111,70 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
   const [newAddonUnit, setNewAddonUnit] = useState('Person');
   const [newFaqQ, setNewFaqQ] = useState('');
   const [newFaqA, setNewFaqA] = useState('');
+  const [previousReport, setPreviousReport] = useState<ValidationReport | null>(null);
+  const [isRunningAiAudit, setIsRunningAiAudit] = useState(false);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const liveMaster: MasterItineraryRecord = useMemo(
+    () => buildMasterItineraryFromParsed(parsedData),
+    [parsedData]
+  );
+
+  const liveValidationReport: ValidationReport = useMemo(
+    () => validateMasterItinerary(liveMaster, previousReport),
+    [liveMaster, previousReport]
+  );
+
+  const handleValidationDecision = (
+    issueId: string,
+    decision: 'accepted' | 'rejected' | 'manual_edit',
+    manualValue?: string
+  ) => {
+    const { master: nextMaster, report: nextReport } = applyIssueDecisionToMaster(
+      liveMaster,
+      liveValidationReport,
+      issueId,
+      decision,
+      manualValue
+    );
+    setPreviousReport(nextReport);
+    onChangeParsedData(prev => (prev ? syncMasterToParsedPackage(prev, nextMaster) : null));
+  };
+
+  const handleRunAiAudit = async () => {
+    setIsRunningAiAudit(true);
+    try {
+      const extraIssues = await runAiConsistencyAudit(liveMaster);
+      if (extraIssues.length > 0) {
+        const mergedIds = new Set(liveValidationReport.issues.map(i => i.id));
+        const merged = {
+          ...liveValidationReport,
+          issues: [
+            ...liveValidationReport.issues,
+            ...extraIssues.filter(i => !mergedIds.has(i.id)),
+          ],
+        };
+        setPreviousReport(merged);
+      }
+    } finally {
+      setIsRunningAiAudit(false);
+    }
+  };
+
+  const tabOrder: Array<'plan' | 'validation' | 'terms' | 'source'> = ['plan', 'validation', 'terms', 'source'];
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = tabOrder.indexOf(activeTab);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabOrder.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabOrder.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      setActiveTab(tabOrder[nextIdx]);
+      tabRefs.current[nextIdx]?.focus();
+    }
+  };
   const [addingCity, setAddingCity] = useState<string | null>(null);
   const [savingMasterKey, setSavingMasterKey] = useState<string | null>(null);
   const [zoomedImageIdx, setZoomedImageIdx] = useState<number | null>(null);
@@ -1036,33 +1113,73 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
         </div>
       </div>
 
-      {/* Single-Row Accessible Tabs */}
-      <div role="tablist" aria-label="Proposal preview sections" className="dmc-tablist">
+      {/* Single-Row Accessible Tabs (WAI-ARIA arrow-key navigation) */}
+      <div
+        role="tablist"
+        aria-label="Proposal preview sections"
+        onKeyDown={handleTabKeyDown}
+        className="dmc-tablist"
+      >
         <button
+          ref={el => { tabRefs.current[0] = el; }}
           id={`${uid}-tab-plan`}
           type="button"
           role="tab"
+          tabIndex={activeTab === 'plan' ? 0 : -1}
           aria-selected={activeTab === 'plan'}
+          aria-controls={`${uid}-panel-plan`}
           onClick={() => setActiveTab('plan')}
           className="dmc-tab flex items-center gap-1.5"
         >
           <Calendar size={14} aria-hidden="true" /> Day-by-Day Plan ({parsedData.daysPlan.length} Days)
         </button>
         <button
+          ref={el => { tabRefs.current[1] = el; }}
+          id={`${uid}-tab-validation`}
+          type="button"
+          role="tab"
+          tabIndex={activeTab === 'validation' ? 0 : -1}
+          aria-selected={activeTab === 'validation'}
+          aria-controls={`${uid}-panel-validation`}
+          onClick={() => setActiveTab('validation')}
+          className="dmc-tab flex items-center gap-1.5"
+        >
+          <ShieldCheck size={14} aria-hidden="true" /> Checks &amp; Fixes
+          {liveValidationReport.summary.pendingCriticalCount > 0 ? (
+            <span className="ml-1 px-1.5 py-0.2 rounded-full bg-rose-600 text-white text-[10px] font-black">
+              {liveValidationReport.summary.pendingCriticalCount}
+            </span>
+          ) : liveValidationReport.summary.pendingWarningCount > 0 ? (
+            <span className="ml-1 px-1.5 py-0.2 rounded-full bg-amber-600 text-white text-[10px] font-black">
+              {liveValidationReport.summary.pendingWarningCount}
+            </span>
+          ) : (
+            <span className="ml-1 px-1.5 py-0.2 rounded-full bg-emerald-600 text-white text-[10px] font-black">
+              OK
+            </span>
+          )}
+        </button>
+        <button
+          ref={el => { tabRefs.current[2] = el; }}
           id={`${uid}-tab-terms`}
           type="button"
           role="tab"
+          tabIndex={activeTab === 'terms' ? 0 : -1}
           aria-selected={activeTab === 'terms'}
+          aria-controls={`${uid}-panel-terms`}
           onClick={() => setActiveTab('terms')}
           className="dmc-tab flex items-center gap-1.5"
         >
           <ListChecks size={14} aria-hidden="true" /> Inclusions ({parsedData.included.length}) &amp; Terms
         </button>
         <button
+          ref={el => { tabRefs.current[3] = el; }}
           id={`${uid}-tab-source`}
           type="button"
           role="tab"
+          tabIndex={activeTab === 'source' ? 0 : -1}
           aria-selected={activeTab === 'source'}
+          aria-controls={`${uid}-panel-source`}
           onClick={() => setActiveTab('source')}
           className="dmc-tab flex items-center gap-1.5"
         >
@@ -1070,8 +1187,22 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
         </button>
       </div>
 
+      {/* Supplier Identity Stripped Banner (preserved for internal ops reference, excluded from guest PDF) */}
+      {parsedData.supplierIdentity?.companyName && (
+        <div className="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong className="font-black text-slate-900">Supplier Detected &amp; Isolated:</strong>{' '}
+            {parsedData.supplierIdentity.companyName}
+            {parsedData.supplierIdentity.tagline ? ` (${parsedData.supplierIdentity.tagline})` : ''}
+          </span>
+          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+            Removed from Customer PDF Timeline
+          </span>
+        </div>
+      )}
+
       {/* Tab Panel 1: Day-by-Day Plan */}
-      <div role="tabpanel" aria-labelledby={`${uid}-tab-plan`} hidden={activeTab !== 'plan'}>
+      <div id={`${uid}-panel-plan`} role="tabpanel" aria-labelledby={`${uid}-tab-plan`} hidden={activeTab !== 'plan'}>
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-[11px] font-semibold text-stone-500">
@@ -1139,11 +1270,22 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
                           <span className="text-xs font-black text-stone-900 block truncate">
                             {day.title}
                           </span>
-                          {day.overnightCity && (
-                            <span className="text-[10px] text-stone-500 font-bold block">
-                              Overnight: {day.overnightCity}
-                            </span>
-                          )}
+                          <span className="text-[10px] text-stone-500 font-bold flex flex-wrap items-center gap-1.5 mt-0.5">
+                            {day.dayRole && (
+                              <span className="uppercase px-1.5 py-0.2 rounded bg-stone-200/70 text-stone-700 text-[9px] font-black">
+                                {day.dayRole}
+                              </span>
+                            )}
+                            {(day.startCity || day.endCity) && (
+                              <span>{day.startCity || 'Start'} → {day.endCity || day.overnightCity || 'End'}</span>
+                            )}
+                            {day.overnightCity && <span>· Overnight: {day.overnightCity}</span>}
+                            {day.sourceSnippet && (
+                              <span className="text-emerald-700 bg-emerald-50 px-1 rounded border border-emerald-200 text-[9px]">
+                                Supplier Verified{day.pageNumber ? ` (P.${day.pageNumber})` : ''}
+                              </span>
+                            )}
+                          </span>
                         </div>
                       </div>
 
@@ -1170,8 +1312,8 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
                 </div>
 
                 <div id={panelId} hidden={!isExpanded} className="p-3.5 space-y-3 border-t border-stone-200">
-                  {/* Editable Day Header Row */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {/* Editable Day Header Row + Route Role / Cities */}
+                  <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
                     <div className="sm:col-span-2 space-y-1">
                       <label htmlFor={`${uid}-dtitle-${day.day}`} className="text-[10px] font-bold text-stone-500 uppercase">
                         Day {day.day} Title
@@ -1181,6 +1323,49 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
                         type="text"
                         value={day.title}
                         onChange={(e) => updateDayField(day.day, { title: e.target.value })}
+                        className="w-full bg-stone-50 border border-stone-200 rounded-lg px-2.5 py-1.5 text-xs font-bold text-stone-900"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-drole-${day.day}`} className="text-[10px] font-bold text-stone-500 uppercase">
+                        Day Role
+                      </label>
+                      <select
+                        id={`${uid}-drole-${day.day}`}
+                        value={day.dayRole || (day.day === parsedData.days ? 'departure' : day.day === 1 ? 'arrival' : 'sightseeing')}
+                        onChange={(e) => updateDayField(day.day, { dayRole: e.target.value as DayRole })}
+                        className="w-full bg-stone-50 border border-stone-200 rounded-lg px-2 py-1.5 text-xs font-bold text-stone-900"
+                      >
+                        <option value="arrival">Arrival</option>
+                        <option value="sightseeing">Sightseeing</option>
+                        <option value="transfer">Transfer</option>
+                        <option value="leisure">Leisure</option>
+                        <option value="departure">Departure</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-dstart-${day.day}`} className="text-[10px] font-bold text-stone-500 uppercase">
+                        Start City
+                      </label>
+                      <input
+                        id={`${uid}-dstart-${day.day}`}
+                        type="text"
+                        value={day.startCity || ''}
+                        placeholder="e.g. Varanasi"
+                        onChange={(e) => updateDayField(day.day, { startCity: e.target.value })}
+                        className="w-full bg-stone-50 border border-stone-200 rounded-lg px-2.5 py-1.5 text-xs font-bold text-stone-900"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-dend-${day.day}`} className="text-[10px] font-bold text-stone-500 uppercase">
+                        End City
+                      </label>
+                      <input
+                        id={`${uid}-dend-${day.day}`}
+                        type="text"
+                        value={day.endCity || ''}
+                        placeholder="e.g. Prayagraj"
+                        onChange={(e) => updateDayField(day.day, { endCity: e.target.value })}
                         className="w-full bg-stone-50 border border-stone-200 rounded-lg px-2.5 py-1.5 text-xs font-bold text-stone-900"
                       />
                     </div>
@@ -1649,7 +1834,7 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
       </div>
 
       {/* Tab Panel 2: Inclusions, Exclusions & Terms */}
-      <div role="tabpanel" aria-labelledby={`${uid}-tab-terms`} hidden={activeTab !== 'terms'}>
+      <div id={`${uid}-panel-terms`} role="tabpanel" aria-labelledby={`${uid}-tab-terms`} hidden={activeTab !== 'terms'}>
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="p-4 rounded-2xl border border-emerald-200 bg-emerald-50/30 space-y-3">
@@ -2068,7 +2253,7 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
       </div>
 
       {/* Tab Panel 3: Visual Pages + Raw Source Inspection */}
-      <div role="tabpanel" aria-labelledby={`${uid}-tab-source`} hidden={activeTab !== 'source'}>
+      <div id={`${uid}-panel-source`} role="tabpanel" aria-labelledby={`${uid}-tab-source`} hidden={activeTab !== 'source'}>
         <div className="space-y-3">
           <p className="text-xs font-bold text-stone-600">
             Extracted Source Preview ({parsedData.fileKind || 'text'}
@@ -2123,6 +2308,17 @@ export const ProposalPreviewEditor: React.FC<ProposalPreviewEditorProps> = ({
             <code>{parsedData.rawTextPreview || 'No plain text extracted (processed purely via uploaded image/OCR screenshots shown above).'}</code>
           </pre>
         </div>
+      </div>
+
+      {/* Tab Panel 4: Cross-Document Validation & AI Corrections */}
+      <div id={`${uid}-panel-validation`} role="tabpanel" aria-labelledby={`${uid}-tab-validation`} hidden={activeTab !== 'validation'}>
+        <ValidationPanel
+          report={liveValidationReport}
+          auditTrail={liveMaster.auditTrail}
+          onDecision={handleValidationDecision}
+          onRunAiAudit={handleRunAiAudit}
+          isRunningAiAudit={isRunningAiAudit}
+        />
       </div>
     </div>
   );

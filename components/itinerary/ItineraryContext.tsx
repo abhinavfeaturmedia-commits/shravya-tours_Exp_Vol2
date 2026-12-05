@@ -92,6 +92,11 @@ export interface DayMeta {
     image?: string;
     notes?: string;
     location?: string;
+    dayRole?: 'arrival' | 'sightseeing' | 'transfer' | 'leisure' | 'departure';
+    startCity?: string;
+    endCity?: string;
+    overnightCity?: string;
+    hotelName?: string;
 }
 
 export interface TripDestination {
@@ -224,6 +229,7 @@ interface ItineraryContextType {
     getItemsForDay: (day: number) => ItineraryItem[];
     getDayMeta: (day: number) => DayMeta;
     updateDayMeta: (day: number, meta: DayMeta) => void;
+    updateExtraBuilderData: (patch: Record<string, any> | ((prev: Record<string, any>) => Record<string, any>)) => void;
     moveItem: (id: string, direction: 'up' | 'down') => void;
     formatCurrency: (amount: number) => string;
     convertCurrency: (amountInINR: number) => number;
@@ -790,6 +796,19 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         setIsDirty(true);
     }, []);
 
+    const updateExtraBuilderData = useCallback(
+        (patch: Record<string, any> | ((prev: Record<string, any>) => Record<string, any>)) => {
+            setExtraBuilderData(prev => {
+                if (typeof patch === 'function') {
+                    return patch(prev || {}) || {};
+                }
+                return { ...(prev || {}), ...(patch || {}) };
+            });
+            setIsDirty(true);
+        },
+        []
+    );
+
     const moveItem = useCallback((id: string, direction: 'up' | 'down') => {
         setItems(prev => {
             const targetItem = prev.find(i => i.id === id);
@@ -1150,6 +1169,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         getItemsForDay,
         getDayMeta,
         updateDayMeta,
+        updateExtraBuilderData,
         moveItem,
         setCurrency,
         setCustomFxRate,
@@ -1170,7 +1190,7 @@ export const ItineraryProvider: React.FC<{ children: ReactNode }> = ({ children 
         step, tripDetails, items, currency, fxRates, taxConfig, packageMarkupPercent, packageMarkupFlat,
         subtotal, totalNetCost, itemMarkupTotal, packageMarkupAmount, discountAmount, preTaxTotal, taxAmount, grandTotal,
         editPackageId, isDirty, updateTripDetails, addDay, removeDay, addItem, updateItem, removeItem, replaceAllItems,
-        reorderItems, sortDayByTime, duplicateDay, getItemsForDay, getDayMeta, updateDayMeta, moveItem, setCurrency,
+        reorderItems, sortDayByTime, duplicateDay, getItemsForDay, getDayMeta, updateDayMeta, updateExtraBuilderData, moveItem, setCurrency,
         setCustomFxRate, updateTaxConfig, setPackageMarkup, applyCategoryMarkup, loadPackage, loadDraftSnapshot, clearDraft, markSaved,
         formatCurrency, convertCurrency, dayMeta, faqs, setFaqs, extraBuilderData,
     ]);

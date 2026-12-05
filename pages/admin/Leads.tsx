@@ -15,7 +15,7 @@ import {
     ChevronRight, Sparkles, Edit2, Trash2, ArrowRight, MessageCircle,
     FileText, Bell, CheckCircle2, MoreHorizontal, Filter, Save, CalendarDays,
     ChevronDown, ChevronUp, Lock, AlertCircle, Mic, UserCheck, Copy, Crown, Ticket, ClipboardPaste,
-    LayoutList, Columns, RotateCcw
+    LayoutList, Columns, RotateCcw, Loader2
 } from 'lucide-react';
 import { TravelerSelector } from '../../components/ui/TravelerSelector';
 import { StaffMultiSelect } from '../../components/admin/StaffMultiSelect';
@@ -27,9 +27,14 @@ import BrandSelect from '../../components/ui/BrandSelect';
 import BrandDatePicker from '../../components/ui/BrandDatePicker';
 import { normalisePhone, normalisePhoneLast10, phonesMatch } from '../../utils/phoneUtils';
 import { parsePaxString, formatPaxString } from '../../utils/paxUtils';
-import { parseWhatsAppInquiry } from '../../utils/whatsappLeadParser';
+import { parseWhatsAppInquiry, parseWhatsAppInquiryWithAI, ParsedWhatsAppLead } from '../../utils/whatsappLeadParser';
 import { getCustomerLoyaltySummary, matchCustomerForLead } from '../../utils/customerHistoryUtils';
 import { todayDateStr } from '../../utils/tourReadiness';
+import {
+    extractEditablePreferenceNote,
+    getStructuredPreferenceChips,
+    mergePreferenceNote,
+} from '../../utils/preferencesFormatter';
 import { useMicrophone } from 'voice-glow';
 import { confirmAction } from '../../components/ui/ConfirmDialog';
 import { AddLeadTypeDialog } from '../../components/admin/AddLeadTypeDialog';
@@ -54,7 +59,7 @@ import {
 export const Leads: React.FC = () => {
     const {
         addFollowUp, followUps, customers, tasks, updateTask, addTask, deleteTask, updateFollowUp,
-        customerMemberships, coupons, membershipPlans, masterLocations, packages
+        customerMemberships, coupons, membershipPlans, masterLocations, packages, masterLeadSources
     } = useData();
     const { leads, addLead, updateLead, deleteLead, addLeadLog, updateLeadLog, deleteLeadLog, convertLeadToBooking, isLoading, refetchLeads } = useLeads();
     const { bookings } = useBookings();
@@ -115,7 +120,31 @@ export const Leads: React.FC = () => {
     const [isPasteBoxOpen, setIsPasteBoxOpen] = useState(false);
     const [pasteInquiryText, setPasteInquiryText] = useState('');
     const [autoFilledFields, setAutoFilledFields] = useState<string[]>([]);
+    const [useAiPasteExtract, setUseAiPasteExtract] = useState(true);
+    const [isAiParsingPaste, setIsAiParsingPaste] = useState(false);
+    const [pasteParseEngine, setPasteParseEngine] = useState<'ai' | 'heuristic' | null>(null);
+    const [pasteStatusNote, setPasteStatusNote] = useState<string | null>(null);
+    const pasteAiAbortRef = useRef<AbortController | null>(null);
+    const manuallyEditedFieldsRef = useRef<Set<string>>(new Set());
     const [stagePromptState, setStagePromptState] = useState<{ lead: Lead; newStatus: string } | null>(null);
+
+    const markLeadFieldEdited = useCallback((...fields: string[]) => {
+        fields.forEach((f) => manuallyEditedFieldsRef.current.add(f));
+    }, []);
+
+    useEffect(() => {
+        if (!isModalOpen) {
+            pasteAiAbortRef.current?.abort();
+            pasteAiAbortRef.current = null;
+            setIsAiParsingPaste(false);
+        }
+    }, [isModalOpen]);
+
+    useEffect(() => {
+        return () => {
+            pasteAiAbortRef.current?.abort();
+        };
+    }, []);
 
     const location = useLocation();
     useEffect(() => {
@@ -128,6 +157,14 @@ export const Leads: React.FC = () => {
         const searchParam = searchParams.get('search');
         if (searchParam) {
             setSearch(searchParam);
+        }
+        const assignedToParam = searchParams.get('assignedTo');
+        if (assignedToParam) {
+            setOwnerFilter(assignedToParam as any);
+        }
+        const sourceParam = searchParams.get('source');
+        if (sourceParam) {
+            setSourceFilter(sourceParam);
         }
 
         // Handle navigation from Customer Details Drawer -> New Inquiry
@@ -298,6 +335,16 @@ export const Leads: React.FC = () => {
         return Array.from(new Set([...locs, ...pkgs]));
     }, [masterLocations, packages]);
 
+    const knownSources = useMemo(() => {
+        const master = (masterLeadSources || []).map((s: any) => s.name).filter(Boolean);
+        return Array.from(new Set([
+            ...master,
+            'Manual Entry', 'WhatsApp', 'Website', 'Portal', 'TravelTriangle', 'JustDial',
+            'Sulekha', 'TripCrafters', 'MakeMyTrip', 'Instagram', 'Facebook', 'Google Ads',
+            'Email', 'Referral', 'Walk-in', 'Existing Customer',
+        ]));
+    }, [masterLeadSources]);
+
     const maybePromptStageFollowUp = useCallback((lead: Lead, newStatus: string) => {
         if (!['Warm', 'Hot', 'Offer Sent'].includes(newStatus)) return;
         if (lead.status === newStatus) return;
@@ -335,52 +382,157 @@ export const Leads: React.FC = () => {
         toast.success(`Follow-up reminder set for ${payload.lead.name}!`);
     }, [addFollowUp, currentUser]);
 
-    const handleApplyWhatsAppPaste = useCallback((textToParse?: string) => {
-        const raw = textToParse !== undefined ? textToParse : pasteInquiryText;
-        if (!raw.trim()) {
-            toast.error('Paste a WhatsApp or inquiry message first.');
-            return;
-        }
-        const parsed = parseWhatsAppInquiry(raw, knownDestinations);
-        if (parsed.filledFields.length === 0) {
-            toast.info('Could not recognize standard phone, dates, or destination patterns. You can still type them below.');
-            return;
-        }
-
+    const applyParsedToLeadForm = useCallback((parsed: ParsedWhatsAppLead) => {
+        const edited = manuallyEditedFieldsRef.current;
         setLeadForm(prev => {
             const isLinkedCustomer = Boolean(prev.customerId);
-            const nextPhone = !isLinkedCustomer && parsed.phone ? parsed.phone : prev.phone;
-            const nextWhatsapp = !isLinkedCustomer && parsed.phone && (prev.isWhatsappSame ?? true)
-                ? parsed.phone
-                : prev.whatsapp;
+            const allow = (key: string, contactField = false) =>
+                !edited.has(key) && (!contactField || !isLinkedCustomer);
+
+            const nextPhone = allow('phone', true) && parsed.phone ? parsed.phone : prev.phone;
+            const nextAltPhone = allow('altPhone', true) && parsed.altPhone ? parsed.altPhone : prev.altPhone;
+
+            let nextIsWhatsappSame = prev.isWhatsappSame ?? true;
+            let nextWhatsapp = prev.whatsapp;
+            if (!isLinkedCustomer && !edited.has('whatsapp') && !edited.has('isWhatsappSame')) {
+                if (parsed.whatsapp && parsed.isWhatsappSame === false) {
+                    nextIsWhatsappSame = false;
+                    nextWhatsapp = parsed.whatsapp;
+                } else if (nextPhone && (parsed.isWhatsappSame ?? true)) {
+                    nextIsWhatsappSame = true;
+                    nextWhatsapp = nextPhone;
+                }
+            }
+
             return {
                 ...prev,
-                ...(!isLinkedCustomer && parsed.name ? { name: parsed.name } : {}),
-                ...(!isLinkedCustomer && parsed.email ? { email: parsed.email } : {}),
-                ...(nextPhone ? { phone: nextPhone, whatsapp: nextWhatsapp } : {}),
-                ...(parsed.destination ? { destination: parsed.destination } : {}),
-                ...(!isLinkedCustomer && parsed.location ? { location: parsed.location } : {}),
-                ...(parsed.travelers ? {
+                ...(allow('name', true) && parsed.name ? { name: parsed.name } : {}),
+                ...(allow('email', true) && parsed.email ? { email: parsed.email } : {}),
+                ...(nextPhone !== prev.phone ? { phone: nextPhone } : {}),
+                ...(nextAltPhone !== prev.altPhone ? { altPhone: nextAltPhone } : {}),
+                isWhatsappSame: nextIsWhatsappSame,
+                whatsapp: nextWhatsapp,
+                ...(allow('residentialAddress', true) && parsed.residentialAddress ? { residentialAddress: parsed.residentialAddress } : {}),
+                ...(allow('officeAddress', true) && parsed.officeAddress ? { officeAddress: parsed.officeAddress } : {}),
+                ...(allow('destination') && parsed.destination ? { destination: parsed.destination } : {}),
+                ...(allow('location', true) && parsed.location ? { location: parsed.location } : {}),
+                ...(allow('travelers') && parsed.travelers ? {
                     travelers: parsed.travelers,
                     paxAdult: parsed.paxAdult ?? prev.paxAdult,
                     paxChild: parsed.paxChild ?? prev.paxChild,
                     paxInfant: parsed.paxInfant ?? prev.paxInfant,
                 } : {}),
-                ...(parsed.startDate ? { startDate: parsed.startDate } : {}),
-                ...(parsed.endDate ? { endDate: parsed.endDate } : {}),
-                ...(parsed.budget ? { budget: parsed.budget } : {}),
-                ...(parsed.potentialValue ? { potentialValue: parsed.potentialValue } : {}),
-                ...(parsed.preferences && !prev.preferences ? { preferences: parsed.preferences } : {}),
-                source: (!prev.source || prev.source === 'Manual Entry') ? 'WhatsApp' : prev.source,
+                ...(allow('startDate') && parsed.startDate ? { startDate: parsed.startDate } : {}),
+                ...(allow('endDate') && parsed.endDate ? { endDate: parsed.endDate } : {}),
+                ...(allow('budget') && parsed.budget ? { budget: parsed.budget } : {}),
+                ...(allow('potentialValue') && parsed.potentialValue ? { potentialValue: parsed.potentialValue } : {}),
+                ...(allow('type') && parsed.type ? { type: parsed.type } : {}),
+                ...(allow('priority') && parsed.priority ? { priority: parsed.priority } : {}),
+                ...(allow('preferences') && parsed.preferences ? { preferences: mergePreferenceNote(prev.preferences, parsed.preferences) } : {}),
+                ...(!isLinkedCustomer && !edited.has('source') && parsed.source
+                    ? { source: parsed.source }
+                    : (!prev.source || prev.source === 'Manual Entry') && !isLinkedCustomer
+                        ? { source: 'WhatsApp' }
+                        : {}),
             };
         });
 
-        if (parsed.phone || parsed.email) {
+        if (parsed.phone || parsed.altPhone || parsed.whatsapp || parsed.email) {
             setIsPhoneFieldTouched(true);
+            setLiveLookup(prev => ({ ...prev, dismissedCustomerKey: null }));
         }
-        setAutoFilledFields(parsed.filledFields);
-        toast.success(`Auto-filled ${parsed.filledFields.join(', ')}!`);
-    }, [pasteInquiryText, knownDestinations]);
+    }, []);
+
+    const handleApplyWhatsAppPaste = useCallback(async (textToParse?: string) => {
+        const raw = textToParse !== undefined ? textToParse : pasteInquiryText;
+        if (!raw.trim()) {
+            toast.error('Paste a WhatsApp or inquiry message first.');
+            return;
+        }
+
+        pasteAiAbortRef.current?.abort();
+        const controller = new AbortController();
+        pasteAiAbortRef.current = controller;
+
+        // Stage 1: Instant deterministic extraction (0 ms)
+        const instantParsed = parseWhatsAppInquiry(raw, knownDestinations);
+        if (instantParsed.filledFields.length > 0) {
+            applyParsedToLeadForm(instantParsed);
+            setAutoFilledFields(instantParsed.filledFields);
+            setPasteParseEngine('heuristic');
+            setPasteStatusNote(
+                useAiPasteExtract
+                    ? 'Instant match applied — AI is checking remaining details...'
+                    : `Auto-filled ${instantParsed.filledFields.join(', ')}.`
+            );
+        } else {
+            setAutoFilledFields([]);
+            setPasteParseEngine(null);
+            setPasteStatusNote(
+                useAiPasteExtract
+                    ? 'Reading inquiry with AI...'
+                    : 'Could not recognize standard phone, dates, or destination patterns. Try enabling AI Smart Parse or type below.'
+            );
+        }
+
+        if (!useAiPasteExtract) {
+            setIsAiParsingPaste(false);
+            if (instantParsed.filledFields.length > 0) {
+                toast.success(`Auto-filled ${instantParsed.filledFields.join(', ')}!`);
+            } else {
+                toast.info('Could not recognize standard phone, dates, or destination patterns. You can enable AI Smart Parse or type below.');
+            }
+            return;
+        }
+
+        // Stage 2: Backend AI Smart Extraction with strict validation & offline fallback
+        setIsAiParsingPaste(true);
+        try {
+            const aiParsed = await parseWhatsAppInquiryWithAI(raw, {
+                knownDestinations,
+                knownSources,
+                signal: controller.signal,
+            });
+
+            if (controller.signal.aborted) return;
+
+            if (aiParsed.filledFields.length > 0) {
+                applyParsedToLeadForm(aiParsed);
+                setAutoFilledFields(aiParsed.filledFields);
+                setPasteParseEngine(aiParsed.engine || 'ai');
+                if (aiParsed.engine === 'ai') {
+                    setPasteStatusNote(`AI extracted ${aiParsed.filledFields.length} fields.`);
+                    toast.success(`AI auto-filled ${aiParsed.filledFields.join(', ')}!`);
+                } else {
+                    setPasteStatusNote('AI unavailable — applied smart offline extraction.');
+                    if (instantParsed.filledFields.length === 0) {
+                        toast.success(`Auto-filled ${aiParsed.filledFields.join(', ')}!`);
+                    } else {
+                        toast.info('AI service busy — kept smart offline extraction.');
+                    }
+                }
+            } else {
+                setPasteParseEngine(aiParsed.engine || 'heuristic');
+                setPasteStatusNote('No structured inquiry details detected. You can fill fields manually below.');
+                toast.info('Could not recognize lead details from that text. You can still type them below.');
+            }
+        } catch (err: any) {
+            if (err?.name === 'AbortError' || controller.signal.aborted) return;
+            if (instantParsed.filledFields.length > 0) {
+                setPasteParseEngine('heuristic');
+                setPasteStatusNote('AI unavailable — kept instant smart extraction.');
+                toast.info('AI unavailable — kept instant smart extraction.');
+            } else {
+                setPasteStatusNote('AI unavailable right now. Please enter fields below.');
+                toast.error('AI extraction failed. Please fill fields manually.');
+            }
+        } finally {
+            if (pasteAiAbortRef.current === controller) {
+                pasteAiAbortRef.current = null;
+                setIsAiParsingPaste(false);
+            }
+        }
+    }, [pasteInquiryText, knownDestinations, knownSources, useAiPasteExtract, applyParsedToLeadForm]);
     const linkedBooking = useMemo(() => getLinkedBooking(selectedLead), [getLinkedBooking, selectedLead]);
     const isLeadLockedToBooking = Boolean(
         (selectedLead?.status === 'Converted' || Boolean(selectedLead?.convertedBookingId)) &&
@@ -1431,12 +1583,18 @@ export const Leads: React.FC = () => {
     };
 
     const openNewLeadForm = useCallback(() => {
+        pasteAiAbortRef.current?.abort();
+        pasteAiAbortRef.current = null;
+        manuallyEditedFieldsRef.current.clear();
         setModalMode('add');
         const myStaffId = resolveDefaultStaffId();
         setIsPhoneFieldTouched(false);
         setIsPasteBoxOpen(false);
         setPasteInquiryText('');
         setAutoFilledFields([]);
+        setIsAiParsingPaste(false);
+        setPasteParseEngine(null);
+        setPasteStatusNote(null);
         setLiveLookup({
             phoneMatches: [],
             nameMatches: [],
@@ -1447,6 +1605,7 @@ export const Leads: React.FC = () => {
         });
         setLeadForm({
             status: 'New',
+            priority: 'Medium',
             travelers: '2 Adults',
             source: 'Manual Entry',
             altPhone: '',
@@ -1465,6 +1624,10 @@ export const Leads: React.FC = () => {
     }, [resolveDefaultStaffId]);
 
     const handleSelectReturningCustomer = useCallback((customer: LeadLookupCustomer) => {
+        pasteAiAbortRef.current?.abort();
+        pasteAiAbortRef.current = null;
+        manuallyEditedFieldsRef.current.clear();
+        setIsAiParsingPaste(false);
         const preserveTrip = isModalOpen && modalMode === 'add';
         applyCustomerToLeadForm(customer, { preserveTripFields: preserveTrip });
         setModalMode('add');
@@ -1521,6 +1684,10 @@ export const Leads: React.FC = () => {
         };
 
         const parsedPax = parsePaxString(selectedLead.travelers);
+        pasteAiAbortRef.current?.abort();
+        pasteAiAbortRef.current = null;
+        manuallyEditedFieldsRef.current.clear();
+        setIsAiParsingPaste(false);
         setModalMode('edit');
         setLeadForm({ 
             ...selectedLead, 
@@ -1696,10 +1863,23 @@ export const Leads: React.FC = () => {
     const hasActiveLeadSubOverlay = Boolean(isModalOpen || isTransferModalOpen || emailModalLead);
 
     const leadFormModalNode = isModalOpen ? (
-        <div className="fixed inset-0 z-[200] bg-black/50 flex items-end sm:items-center justify-center sm:p-4 backdrop-blur-sm animate-in fade-in">
-            <div className="bg-white dark:bg-[#1A2633] rounded-t-3xl sm:rounded-2xl w-full max-w-lg shadow-2xl p-6 animate-in slide-in-from-bottom-4 sm:zoom-in-95 max-h-[95vh] sm:max-h-[90vh] overflow-y-auto custom-scrollbar">
+        <div
+            className="fixed inset-0 z-[200] bg-black/50 flex items-end sm:items-center justify-center sm:p-4 backdrop-blur-sm animate-in fade-in"
+            onKeyDown={(e) => {
+                if (e.key === 'Escape' && !document.querySelector('[data-portal-popup="true"]')) {
+                    e.stopPropagation();
+                    setIsModalOpen(false);
+                }
+            }}
+        >
+            <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="lead-form-modal-title"
+                className="bg-white dark:bg-[#1A2633] rounded-t-3xl sm:rounded-2xl w-full max-w-lg shadow-2xl p-6 animate-in slide-in-from-bottom-4 sm:zoom-in-95 max-h-[95vh] sm:max-h-[90vh] overflow-y-auto custom-scrollbar"
+            >
                 <div className="flex justify-between items-center mb-5 border-b border-slate-100 dark:border-slate-800 pb-4">
-                    <h3 className="font-bold text-lg text-slate-900 dark:text-white">
+                    <h3 id="lead-form-modal-title" className="font-bold text-lg text-slate-900 dark:text-white">
                         {modalMode === 'edit'
                             ? 'Edit Lead Details'
                             : (leadForm.customerId ? 'Add Lead — Returning Customer' : 'Add New Lead')}
@@ -1732,60 +1912,124 @@ export const Leads: React.FC = () => {
                         id="whatsapp-paste-panel"
                         className="mb-5 p-3.5 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800/50 space-y-2.5 animate-in fade-in"
                     >
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
                             <label htmlFor="lead-whatsapp-paste" className="text-xs font-black text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
                                 <Sparkles size={14} aria-hidden="true" className="text-emerald-600 dark:text-emerald-400" />
                                 <span>Paste WhatsApp / Portal Message</span>
                             </label>
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setPasteInquiryText('');
-                                    setAutoFilledFields([]);
-                                }}
-                                className="text-[11px] font-bold text-slate-500 hover:text-slate-700 dark:text-slate-400"
-                            >
-                                Clear
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    aria-pressed={useAiPasteExtract}
+                                    onClick={() => setUseAiPasteExtract(prev => !prev)}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
+                                        useAiPasteExtract
+                                            ? 'bg-emerald-600/15 text-emerald-800 dark:text-emerald-200 border-emerald-400/60 dark:border-emerald-700'
+                                            : 'bg-white/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                                    }`}
+                                    title="Use AI + smart rules for messy or conversational messages"
+                                >
+                                    <Sparkles size={11} aria-hidden="true" />
+                                    <span>AI Extract: {useAiPasteExtract ? 'On' : 'Off'}</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        pasteAiAbortRef.current?.abort();
+                                        pasteAiAbortRef.current = null;
+                                        manuallyEditedFieldsRef.current.clear();
+                                        setIsAiParsingPaste(false);
+                                        setPasteInquiryText('');
+                                        setAutoFilledFields([]);
+                                        setPasteParseEngine(null);
+                                        setPasteStatusNote(null);
+                                    }}
+                                    className="text-[11px] font-bold text-slate-500 hover:text-slate-700 dark:text-slate-400"
+                                >
+                                    Clear
+                                </button>
+                            </div>
                         </div>
                         <textarea
                             id="lead-whatsapp-paste"
+                            name="pasteInquiryText"
                             rows={3}
                             value={pasteInquiryText}
                             onChange={(e) => setPasteInquiryText(e.target.value)}
                             onPaste={(e) => {
                                 const pasted = e.clipboardData.getData('text');
-                                if (pasted && !pasteInquiryText.trim()) {
+                                const el = e.currentTarget;
+                                const replacesAll = !el.value.trim() || (el.selectionStart === 0 && el.selectionEnd === el.value.length);
+                                if (pasted && replacesAll) {
+                                    manuallyEditedFieldsRef.current.clear();
                                     setTimeout(() => handleApplyWhatsAppPaste(pasted), 0);
                                 }
                             }}
                             placeholder='e.g. "Rahul Verma 9822012345 Kerala 5N/6D 4 adults Dec 15 budget 80k"'
-                            className="w-full bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 rounded-xl px-3 py-2 text-xs font-medium text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500"
+                            className="w-full bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 rounded-xl px-3 py-2 text-xs font-medium text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500 resize-y"
                         />
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-1" role="status" aria-live="polite">
-                                {autoFilledFields.length > 0 ? (
-                                    autoFilledFields.map(field => (
-                                        <span
-                                            key={field}
-                                            className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[10px] font-bold"
-                                        >
-                                            ✓ {field}
-                                        </span>
-                                    ))
-                                ) : (
-                                    <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                                        Extracts name, phone, destination, pax, dates &amp; budget automatically.
-                                    </span>
+                            <div className="flex-1 min-w-0 space-y-1" role="status" aria-live="polite">
+                                {isAiParsingPaste && (
+                                    <p className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                                        <Loader2 size={12} aria-hidden="true" className="animate-spin shrink-0" />
+                                        <span>{pasteStatusNote || 'AI reading message...'}</span>
+                                    </p>
                                 )}
+                                {!isAiParsingPaste && pasteStatusNote && (
+                                    <p className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                                        {pasteParseEngine === 'ai' ? '✨ ' : '⚡ '}
+                                        {pasteStatusNote}
+                                    </p>
+                                )}
+                                <div className="flex flex-wrap items-center gap-1">
+                                    {autoFilledFields.length > 0 ? (
+                                        autoFilledFields.map(field => (
+                                            <span
+                                                key={field}
+                                                className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-[10px] font-bold"
+                                            >
+                                                ✓ {field}
+                                            </span>
+                                        ))
+                                    ) : !isAiParsingPaste && !pasteStatusNote ? (
+                                        <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                                            Extracts name, phones, addresses, destination, pax, dates, budget &amp; notes with AI.
+                                        </span>
+                                    ) : null}
+                                </div>
                             </div>
-                            <button
-                                type="button"
-                                onClick={() => handleApplyWhatsAppPaste()}
-                                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors shrink-0"
-                            >
-                                Auto-Fill Form
-                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                                {isAiParsingPaste && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            pasteAiAbortRef.current?.abort();
+                                            pasteAiAbortRef.current = null;
+                                            setIsAiParsingPaste(false);
+                                            setPasteStatusNote('AI extraction cancelled.');
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-700 text-[11px] font-bold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/40 transition-colors"
+                                    >
+                                        Stop
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    disabled={isAiParsingPaste}
+                                    onClick={() => handleApplyWhatsAppPaste()}
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-70 text-white text-xs font-bold shadow-xs transition-colors shrink-0"
+                                >
+                                    {isAiParsingPaste ? (
+                                        <>
+                                            <Loader2 size={12} aria-hidden="true" className="animate-spin" />
+                                            <span>Extracting...</span>
+                                        </>
+                                    ) : (
+                                        <span>Auto-Fill Form</span>
+                                    )}
+                                </button>
+                            </div>
                         </div>
                     </div>
                 )}
@@ -1910,10 +2154,10 @@ export const Leads: React.FC = () => {
                     </div>
                 )}
 
-                <form onSubmit={handleFormSubmit} className="space-y-4">
+                <form aria-labelledby="lead-form-modal-title" onSubmit={handleFormSubmit} className="space-y-4">
                     <div>
                         <label htmlFor="lead-form-name" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Full Name</label>
-                        <input id="lead-form-name" name="name" autoComplete="name" required placeholder="Client Name" value={leadForm.name || ''} onChange={e => setLeadForm({ ...leadForm, name: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                        <input id="lead-form-name" name="name" autoComplete="name" required placeholder="Client Name" value={leadForm.name || ''} onChange={e => { markLeadFieldEdited('name'); setLeadForm({ ...leadForm, name: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         {modalMode === 'add' && !leadForm.customerId && !activePhoneMatch && liveLookup.nameMatches.length > 0 && (
                             <div className="mt-2 p-2.5 rounded-xl bg-sky-50 dark:bg-sky-900/20 border border-sky-200 dark:border-sky-800/40">
                                 <p className="text-[11px] font-bold text-sky-900 dark:text-sky-300">
@@ -1943,24 +2187,25 @@ export const Leads: React.FC = () => {
                     <div className="grid grid-cols-2 gap-3">
                         <div>
                             <label htmlFor="lead-form-phone" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Phone</label>
-                            <input id="lead-form-phone" name="phone" type="tel" inputMode="tel" autoComplete="tel" required placeholder="Phone Number" value={leadForm.phone || ''} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => setLeadForm({ ...leadForm, phone: e.target.value, whatsapp: leadForm.isWhatsappSame ? e.target.value : leadForm.whatsapp })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <input id="lead-form-phone" name="phone" type="tel" inputMode="tel" autoComplete="tel" required placeholder="Phone Number" value={leadForm.phone || ''} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => { markLeadFieldEdited('phone'); setLeadForm({ ...leadForm, phone: e.target.value, whatsapp: (leadForm.isWhatsappSame ?? true) ? e.target.value : leadForm.whatsapp }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                         <div>
                             <label htmlFor="lead-form-email" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Email</label>
-                            <input id="lead-form-email" name="email" type="email" autoComplete="email" required placeholder="Email Address" value={leadForm.email || ''} onChange={e => setLeadForm({ ...leadForm, email: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <input id="lead-form-email" name="email" type="email" autoComplete="email" autoCorrect="off" autoCapitalize="none" spellCheck={false} required placeholder="Email Address" value={leadForm.email || ''} onChange={e => { markLeadFieldEdited('email'); setLeadForm({ ...leadForm, email: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                         <div>
                             <label htmlFor="lead-form-alt-phone" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Alternate Phone</label>
-                            <input id="lead-form-alt-phone" name="altPhone" type="tel" inputMode="tel" placeholder="Alternate Number" value={leadForm.altPhone || ''} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => setLeadForm({ ...leadForm, altPhone: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <input id="lead-form-alt-phone" name="altPhone" type="tel" inputMode="tel" placeholder="Alternate Number" value={leadForm.altPhone || ''} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => { markLeadFieldEdited('altPhone'); setLeadForm({ ...leadForm, altPhone: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                         <div>
                             <div className="flex items-center justify-between mb-1">
                                 <label htmlFor="lead-form-whatsapp" className="text-xs font-bold text-slate-500 uppercase block">WhatsApp Number</label>
                                 <div className="flex items-center gap-1.5">
-                                    <input type="checkbox" id="lead-is-whatsapp-same" checked={leadForm.isWhatsappSame} onChange={e => {
+                                    <input type="checkbox" id="lead-is-whatsapp-same" checked={Boolean(leadForm.isWhatsappSame ?? true)} onChange={e => {
                                         const checked = e.target.checked;
+                                        markLeadFieldEdited('isWhatsappSame', 'whatsapp');
                                         setLeadForm({
                                             ...leadForm,
                                             isWhatsappSame: checked,
@@ -1970,49 +2215,49 @@ export const Leads: React.FC = () => {
                                     <label htmlFor="lead-is-whatsapp-same" className="text-[10px] font-bold text-slate-400 cursor-pointer select-none">Same as Phone</label>
                                 </div>
                             </div>
-                            <input id="lead-form-whatsapp" name="whatsapp" type="tel" inputMode="tel" placeholder="WhatsApp Number" disabled={leadForm.isWhatsappSame} value={leadForm.isWhatsappSame ? (leadForm.phone || '') : (leadForm.whatsapp || '')} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => setLeadForm({ ...leadForm, whatsapp: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary disabled:opacity-55 disabled:cursor-not-allowed" />
+                            <input id="lead-form-whatsapp" name="whatsapp" type="tel" inputMode="tel" placeholder="WhatsApp Number" disabled={Boolean(leadForm.isWhatsappSame ?? true)} value={(leadForm.isWhatsappSame ?? true) ? (leadForm.phone || '') : (leadForm.whatsapp || '')} onBlur={() => setIsPhoneFieldTouched(true)} onChange={e => { markLeadFieldEdited('whatsapp'); setLeadForm({ ...leadForm, whatsapp: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary disabled:opacity-55 disabled:cursor-not-allowed" />
                         </div>
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                         <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Residential Address</label>
-                            <input placeholder="Home Address" value={leadForm.residentialAddress || ''} onChange={e => setLeadForm({ ...leadForm, residentialAddress: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <label htmlFor="lead-form-res-address" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Residential Address</label>
+                            <input id="lead-form-res-address" name="residentialAddress" autoComplete="street-address" placeholder="Home Address" value={leadForm.residentialAddress || ''} onChange={e => { markLeadFieldEdited('residentialAddress'); setLeadForm({ ...leadForm, residentialAddress: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                         <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Office Address</label>
-                            <input placeholder="Work Address" value={leadForm.officeAddress || ''} onChange={e => setLeadForm({ ...leadForm, officeAddress: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
-                        </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Destination</label>
-                            <input required placeholder="e.g. Kyoto, Japan" value={leadForm.destination || ''} onChange={e => setLeadForm({ ...leadForm, destination: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
-                        </div>
-                        <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Customer Home Location</label>
-                            <input placeholder="e.g. Mumbai, IN" value={leadForm.location || ''} onChange={e => setLeadForm({ ...leadForm, location: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <label htmlFor="lead-form-office-address" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Office Address</label>
+                            <input id="lead-form-office-address" name="officeAddress" placeholder="Work Address" value={leadForm.officeAddress || ''} onChange={e => { markLeadFieldEdited('officeAddress'); setLeadForm({ ...leadForm, officeAddress: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                         <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Estimated Value (₹)</label>
-                            <input type="number" placeholder="0" value={leadForm.potentialValue !== undefined ? leadForm.potentialValue : ''} onChange={e => setLeadForm({ ...leadForm, potentialValue: Number(e.target.value) || 0 })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <label htmlFor="lead-form-destination" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Destination</label>
+                            <input id="lead-form-destination" name="destination" required placeholder="e.g. Kyoto, Japan" value={leadForm.destination || ''} onChange={e => { markLeadFieldEdited('destination'); setLeadForm({ ...leadForm, destination: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                         <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Target Budget Range (₹)</label>
-                            <input placeholder="e.g. 50,000 – 80,000" value={leadForm.budget || ''} onChange={e => setLeadForm({ ...leadForm, budget: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <label htmlFor="lead-form-location" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Customer Home Location</label>
+                            <input id="lead-form-location" name="location" placeholder="e.g. Mumbai, IN" value={leadForm.location || ''} onChange={e => { markLeadFieldEdited('location'); setLeadForm({ ...leadForm, location: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                         <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Trip Type</label>
-                            <BrandSelect value={leadForm.type || 'Tour'} onChange={e => setLeadForm({ ...leadForm, type: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary">
+                            <label htmlFor="lead-form-potential-value" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Estimated Value (₹)</label>
+                            <input id="lead-form-potential-value" name="potentialValue" type="number" inputMode="numeric" placeholder="0" value={leadForm.potentialValue !== undefined ? leadForm.potentialValue : ''} onChange={e => { markLeadFieldEdited('potentialValue'); setLeadForm({ ...leadForm, potentialValue: Number(e.target.value) || 0 }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                        </div>
+                        <div>
+                            <label htmlFor="lead-form-budget" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Target Budget Range (₹)</label>
+                            <input id="lead-form-budget" name="budget" placeholder="e.g. 50,000 – 80,000" value={leadForm.budget || ''} onChange={e => { markLeadFieldEdited('budget'); setLeadForm({ ...leadForm, budget: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                        </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                        <div>
+                            <label htmlFor="lead-form-type" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Trip Type</label>
+                            <BrandSelect id="lead-form-type" name="type" value={leadForm.type || 'Tour'} onChange={e => { markLeadFieldEdited('type'); setLeadForm({ ...leadForm, type: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary">
                                 {['Tour', 'Hotel', 'Car', 'Bus', 'Train', 'Flight', 'Custom Package'].map(t => <option key={t} value={t}>{t}</option>)}
                             </BrandSelect>
                         </div>
                         <div>
                             <div className="flex items-center justify-between mb-1">
-                                <label className="text-xs font-bold text-slate-500 uppercase block">Status</label>
+                                <label htmlFor="lead-form-status" className="text-xs font-bold text-slate-500 uppercase block">Status</label>
                                 {isFormLeadLocked && formLinkedBooking && (
                                     <span className="flex items-center gap-1 text-[10px] font-bold text-amber-600 dark:text-amber-400">
                                         <Lock size={10} /> Locked
@@ -2020,9 +2265,11 @@ export const Leads: React.FC = () => {
                                 )}
                             </div>
                             <BrandSelect
+                                id="lead-form-status"
+                                name="status"
                                 value={leadForm.status}
                                 disabled={isFormLeadLocked}
-                                onChange={e => setLeadForm({ ...leadForm, status: e.target.value as any })}
+                                onChange={e => { markLeadFieldEdited('status'); setLeadForm({ ...leadForm, status: e.target.value as any }); }}
                                 className={`w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none ${
                                     isFormLeadLocked
                                         ? 'opacity-60 cursor-not-allowed bg-slate-100 dark:bg-slate-800/60'
@@ -2037,6 +2284,34 @@ export const Leads: React.FC = () => {
                                     <span>Locked to Booking #{formLinkedBooking.bookingNumber || formLinkedBooking.id}. Delete booking to change status.</span>
                                 </p>
                             )}
+                        </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                        <div>
+                            <label htmlFor="lead-form-source" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Lead Source</label>
+                            <BrandSelect
+                                id="lead-form-source"
+                                name="source"
+                                value={leadForm.source || 'Manual Entry'}
+                                onChange={e => { markLeadFieldEdited('source'); setLeadForm({ ...leadForm, source: e.target.value }); }}
+                                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary"
+                            >
+                                {Array.from(new Set([leadForm.source, ...knownSources].filter(Boolean) as string[])).map(src => (
+                                    <option key={src} value={src}>{src}</option>
+                                ))}
+                            </BrandSelect>
+                        </div>
+                        <div>
+                            <label htmlFor="lead-form-priority" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Priority</label>
+                            <BrandSelect
+                                id="lead-form-priority"
+                                name="priority"
+                                value={leadForm.priority || 'Medium'}
+                                onChange={e => { markLeadFieldEdited('priority'); setLeadForm({ ...leadForm, priority: e.target.value as any }); }}
+                                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary"
+                            >
+                                {['High', 'Medium', 'Low'].map(p => <option key={p} value={p}>{p}</option>)}
+                            </BrandSelect>
                         </div>
                     </div>
                     <div>
@@ -2072,25 +2347,62 @@ export const Leads: React.FC = () => {
                         )}
                     </div>
                     <div>
-                        <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Special Preferences / Notes</label>
-                        <textarea placeholder="Accommodation preferences, dietary requirements, special requests..." value={leadForm.preferences || ''} onChange={e => setLeadForm({ ...leadForm, preferences: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary h-20 resize-none" />
+                        <label htmlFor="lead-form-preferences" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Special Preferences / Notes</label>
+                        {(() => {
+                            const prefChips = getStructuredPreferenceChips(leadForm.preferences);
+                            const editableNote = extractEditablePreferenceNote(leadForm.preferences);
+                            return (
+                                <>
+                                    {prefChips.length > 0 && (
+                                        <div className="mb-2 p-2.5 rounded-xl bg-violet-50/70 dark:bg-violet-950/20 border border-violet-200/70 dark:border-violet-800/40">
+                                            <p className="text-[10px] font-black uppercase tracking-wider text-violet-700 dark:text-violet-300 mb-1.5">
+                                                Trip Form Preferences (Preserved Automatically)
+                                            </p>
+                                            <div className="flex flex-wrap gap-1.5">
+                                                {prefChips.map((chip) => (
+                                                    <span
+                                                        key={`${chip.label}-${chip.value}`}
+                                                        className="inline-flex items-baseline gap-1 px-2 py-0.5 rounded-md bg-white/90 dark:bg-slate-900/70 border border-violet-200/60 dark:border-violet-800/50 text-[11px]"
+                                                    >
+                                                        <span className="font-bold text-slate-500 dark:text-slate-400">{chip.label}:</span>
+                                                        <span className="font-bold text-slate-800 dark:text-slate-100">{chip.value}</span>
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+                                    <textarea
+                                        id="lead-form-preferences"
+                                        name="preferences"
+                                        placeholder={prefChips.length > 0 ? 'Add additional guest notes or follow-up preferences...' : 'Accommodation preferences, dietary requirements, special requests...'}
+                                        value={editableNote}
+                                        onChange={e => {
+                                            markLeadFieldEdited('preferences');
+                                            const nextVal = e.target.value;
+                                            setLeadForm(prev => ({ ...prev, preferences: mergePreferenceNote(prev.preferences, nextVal) }));
+                                        }}
+                                        className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary min-h-[5rem] resize-y"
+                                    />
+                                </>
+                            );
+                        })()}
                     </div>
                     <div>
-                        <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Travelers</label>
+                        <span className="text-xs font-bold text-slate-500 uppercase mb-1 block">Travelers</span>
                         <TravelerSelector
                             value={leadForm.travelers || '2 Adults'}
-                            onChange={(val) => setLeadForm(prev => ({ ...prev, travelers: val }))}
+                            onChange={(val) => { markLeadFieldEdited('travelers'); setLeadForm(prev => ({ ...prev, travelers: val })); }}
                             onCountsChange={(counts) => setLeadForm(prev => ({ ...prev, paxAdult: counts.adults, paxChild: counts.children, paxInfant: counts.infants }))}
                         />
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                         <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Start Date</label>
-                            <BrandDatePicker type="date" value={leadForm.startDate || ''} onChange={e => setLeadForm({ ...leadForm, startDate: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <label htmlFor="lead-form-start-date" className="text-xs font-bold text-slate-500 uppercase mb-1 block">Start Date</label>
+                            <BrandDatePicker id="lead-form-start-date" name="startDate" type="date" value={leadForm.startDate || ''} onChange={e => { markLeadFieldEdited('startDate'); setLeadForm({ ...leadForm, startDate: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                         <div>
-                            <label className="text-xs font-bold text-slate-500 uppercase mb-1 block">End Date</label>
-                            <BrandDatePicker type="date" value={leadForm.endDate || ''} onChange={e => setLeadForm({ ...leadForm, endDate: e.target.value })} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
+                            <label htmlFor="lead-form-end-date" className="text-xs font-bold text-slate-500 uppercase mb-1 block">End Date</label>
+                            <BrandDatePicker id="lead-form-end-date" name="endDate" type="date" value={leadForm.endDate || ''} onChange={e => { markLeadFieldEdited('endDate'); setLeadForm({ ...leadForm, endDate: e.target.value }); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-primary" />
                         </div>
                     </div>
                     <button type="submit" disabled={isSubmittingLead} className="w-full bg-primary text-white py-4 rounded-xl font-bold shadow-lg shadow-primary/20 hover:bg-primary-dark transition-all mt-2 disabled:opacity-60 disabled:cursor-not-allowed">

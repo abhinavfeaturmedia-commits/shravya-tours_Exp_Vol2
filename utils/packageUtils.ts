@@ -42,18 +42,32 @@ export const formatPrice = (value: number | string | null | undefined): string =
 
 /**
  * formatPriceCompact — short format for dashboard KPIs and tight spaces.
+ * Handles negative numbers and crores cleanly.
  *
- * @example formatPriceCompact(250000)  → "₹2.5L"
- * @example formatPriceCompact(45000)   → "₹45k"
- * @example formatPriceCompact(500)     → "₹500"
+ * @example formatPriceCompact(15000000) → "₹1.5Cr"
+ * @example formatPriceCompact(250000)   → "₹2.5L"
+ * @example formatPriceCompact(-45000)   → "-₹45k"
+ * @example formatPriceCompact(500)      → "₹500"
  */
 export const formatPriceCompact = (value: number | string | null | undefined): string => {
   const num = typeof value === 'string' ? parseFloat(value) : (value ?? 0);
   if (isNaN(num)) return '₹0';
   const rounded = Math.round(num);
-  if (rounded >= 100000) return `₹${(rounded / 100000).toFixed(rounded % 100000 === 0 ? 0 : 1)}L`;
-  if (rounded >= 1000) return `₹${(rounded / 1000).toFixed(rounded % 1000 === 0 ? 0 : 1)}k`;
-  return `₹${rounded}`;
+  const sign = rounded < 0 ? '-' : '';
+  const abs = Math.abs(rounded);
+  if (abs >= 10000000) {
+    const cr = abs / 10000000;
+    return `${sign}₹${cr % 1 === 0 ? cr.toFixed(0) : cr.toFixed(1)}Cr`;
+  }
+  if (abs >= 100000) {
+    const lakhs = abs / 100000;
+    return `${sign}₹${lakhs % 1 === 0 ? lakhs.toFixed(0) : lakhs.toFixed(1)}L`;
+  }
+  if (abs >= 1000) {
+    const k = abs / 1000;
+    return `${sign}₹${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
+  }
+  return `${sign}₹${abs.toLocaleString('en-IN')}`;
 };
 
 export interface TripDurationInfo {

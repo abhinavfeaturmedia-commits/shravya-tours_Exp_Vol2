@@ -5,7 +5,7 @@ import {
     ChevronDown, FileText, CheckCircle2, Clock
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { getIndianFinancialYear } from '../../utils/gstUtils';
+import { getIndianFinancialYear, getAvailableFinancialYears } from '../../utils/gstUtils';
 import { downloadInvoicesAsZip, InvoiceCopyType, BatchProgress } from '../../utils/batchInvoiceDownloader';
 import BrandSelect from '../ui/BrandSelect';
 import BrandDatePicker from '../ui/BrandDatePicker';
@@ -14,6 +14,7 @@ interface BatchInvoicesDownloadModalProps {
     isOpen: boolean;
     onClose: () => void;
     selectedInvoices: any[];
+    selectedIds?: string[];
     onClearSelection: () => void;
     companySettings: any;
     financeSettings: any;
@@ -43,6 +44,7 @@ export const BatchInvoicesDownloadModal: React.FC<BatchInvoicesDownloadModalProp
     isOpen,
     onClose,
     selectedInvoices,
+    selectedIds,
     onClearSelection,
     companySettings,
     financeSettings,
@@ -55,8 +57,14 @@ export const BatchInvoicesDownloadModal: React.FC<BatchInvoicesDownloadModalProp
     const currentMonth = now.getMonth();
     const currentFy = useMemo(() => getIndianFinancialYear(now), [now]);
 
+    const effectiveSelectedIds = useMemo(
+        () => (selectedIds && selectedIds.length > 0 ? selectedIds : selectedInvoices.map(inv => inv.id)),
+        [selectedIds, selectedInvoices]
+    );
+    const effectiveSelectedCount = effectiveSelectedIds.length;
+
     // Mode: 'selected' | 'months' | 'range'
-    const [tabMode, setTabMode] = useState<TabMode>(selectedInvoices.length > 0 ? 'selected' : 'months');
+    const [tabMode, setTabMode] = useState<TabMode>(effectiveSelectedCount > 0 ? 'selected' : 'months');
 
     // Financial Year for Month selection
     const [selectedFy, setSelectedFy] = useState<string>(currentFy);
@@ -92,12 +100,12 @@ export const BatchInvoicesDownloadModal: React.FC<BatchInvoicesDownloadModalProp
 
     // If user opens modal with selected rows, default to 'selected' tab
     useEffect(() => {
-        if (selectedInvoices.length > 0 && tabMode === 'selected') {
-            // Already on selected
-        } else if (selectedInvoices.length === 0 && tabMode === 'selected') {
+        if (effectiveSelectedCount > 0 && isOpen) {
+            setTabMode('selected');
+        } else if (effectiveSelectedCount === 0 && tabMode === 'selected') {
             setTabMode('months');
         }
-    }, [selectedInvoices.length]);
+    }, [effectiveSelectedCount, isOpen]);
 
     // Build the 12 months for the selected Indian Financial Year (Apr to Mar)
     const fyMonths = useMemo<MonthOption[]>(() => {
@@ -286,7 +294,7 @@ export const BatchInvoicesDownloadModal: React.FC<BatchInvoicesDownloadModalProp
     // Execute Download
     const handleDownload = async () => {
         if (tabMode === 'selected') {
-            if (selectedInvoices.length === 0) {
+            if (effectiveSelectedCount === 0) {
                 toast.error('No invoices selected');
                 return;
             }
@@ -294,19 +302,53 @@ export const BatchInvoicesDownloadModal: React.FC<BatchInvoicesDownloadModalProp
             onClose();
             onStartDownload({
                 current: 0,
-                total: selectedInvoices.length,
+                total: effectiveSelectedCount,
                 message: 'Preparing selected invoices...',
                 percent: 0
             });
 
             try {
+                const byId = new Map<string, any>();
+                selectedInvoices.forEach(inv => {
+                    if (inv?.id) byId.set(inv.id, inv);
+                });
+                const missingIds = effectiveSelectedIds.filter(id => !byId.has(id));
+                if (missingIds.length > 0) {
+                    const token = getToken();
+                    const fetched = await Promise.all(
+                        missingIds.map(async id => {
+                            try {
+                                const r = await fetch(`/api/crud/invoices/${encodeURIComponent(id)}`, {
+                                    headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+                                });
+                                if (!r.ok) return null;
+                                return await r.json();
+                            } catch {
+                                return null;
+                            }
+                        })
+                    );
+                    fetched.forEach(row => {
+                        if (row?.id) byId.set(row.id, row);
+                    });
+                }
+
+                const resolvedInvoices = effectiveSelectedIds
+                    .map(id => byId.get(id))
+                    .filter(Boolean);
+
+                if (resolvedInvoices.length === 0) {
+                    toast.error('Selected invoices could not be loaded');
+                    return;
+                }
+
                 const res = await downloadInvoicesAsZip({
-                    invoices: selectedInvoices,
+                    invoices: resolvedInvoices,
                     companySettings,
                     financeSettings,
                     copyType,
                     groupByMonth,
-                    customZipName: `Invoices_Selected_${selectedInvoices.length}_${formatDateInput(new Date())}`,
+                    customZipName: `Invoices_Selected_${resolvedInvoices.length}_${formatDateInput(new Date())}`,
                     onProgress: (prog) => onStartDownload(prog),
                     getToken
                 });
@@ -462,7 +504,7 @@ export const BatchInvoicesDownloadModal: React.FC<BatchInvoicesDownloadModalProp
                         }`}
                     >
                         <CheckSquare size={15} />
-                        <span>Selected ({selectedInvoices.length})</span>
+                        <span>Selected ({effectiveSelectedCount})</span>
                     </button>
                 </div>
 
@@ -478,9 +520,9 @@ export const BatchInvoicesDownloadModal: React.FC<BatchInvoicesDownloadModalProp
                                     onChange={e => setSelectedFy(e.target.value)}
                                     className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-white cursor-pointer outline-none focus:ring-2 focus:ring-amber-500"
                                 >
-                                    <option value="26-27">FY 2026-27</option>
-                                    <option value="25-26">FY 2025-26</option>
-                                    <option value="24-25">FY 2024-25</option>
+                                    {getAvailableFinancialYears(3, 1).map(item => (
+                                        <option key={item.fy} value={item.fy}>{item.label}</option>
+                                    ))}
                                 </BrandSelect>
                             </div>
 
@@ -767,14 +809,14 @@ export const BatchInvoicesDownloadModal: React.FC<BatchInvoicesDownloadModalProp
                     <button
                         type="button"
                         onClick={handleDownload}
-                        disabled={tabMode === 'selected' ? selectedInvoices.length === 0 : (summary?.total_count === 0 || loadingSummary)}
+                        disabled={tabMode === 'selected' ? effectiveSelectedCount === 0 : (summary?.total_count === 0 || loadingSummary)}
                         className="flex items-center gap-2 px-6 py-2.5 text-xs font-bold bg-[#F59E0B] hover:bg-[#D97706] text-white rounded-xl shadow-lg shadow-amber-500/25 active:scale-95 transition-all disabled:opacity-50 cursor-pointer"
                     >
                         <Archive size={16} />
                         <span>
                             Download Combined ZIP
                             {tabMode === 'selected'
-                                ? ` (${selectedInvoices.length} Invoices)`
+                                ? ` (${effectiveSelectedCount} Invoices)`
                                 : summary?.total_count ? ` (${summary.total_count} Invoices)` : ''}
                         </span>
                     </button>

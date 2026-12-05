@@ -38,6 +38,7 @@ export interface GstInvoiceRecord {
         id?: string;
         description?: string;
         quantity?: number;
+        total_days_km?: string | number;
         unit_price?: number;
         tax_rate?: number;
         tax_amount?: number;
@@ -669,46 +670,86 @@ export function buildGstr1Sheets(invoices: GstInvoiceRecord[]) {
         const posName = inv.place_of_supply || 'Maharashtra';
         const posFormatted = `${posCode}-${posName}`;
         const isInterState = isInterStateSupply(inv);
-        const taxRate = 5; // Standard travel composite rate
 
-        if (isCreditNote) {
-            cdnrRows.push([
-                rawGst || 'URP',
-                inv.client_name || 'Customer',
-                invNo,
-                invDate,
-                'C', // Credit
-                posFormatted,
-                inv.reverse_charge === 'Y' ? 'Y' : 'N',
-                invValue,
-                '',
-                taxRate,
-                taxable,
-                0
-            ]);
-            return;
+        // Derive actual rate-wise taxable breakdown from line items when present (avoid hardcoded 5%)
+        const fallbackRate = Number(inv.is_gst) === 0
+            ? 0
+            : (taxTotal > 0 && taxable > 0 ? Math.round((taxTotal / taxable) * 100) : 5);
+
+        const rateBuckets = new Map<number, number>();
+        if (Array.isArray(inv.items) && inv.items.length > 0) {
+            let itemBaseSum = 0;
+            inv.items.forEach(it => {
+                const itRate = Number(inv.is_gst) === 0 ? 0 : Number(it.tax_rate ?? fallbackRate);
+                const storedTotal = Number(it.total || 0);
+                const storedTax = Number(it.tax_amount || 0);
+                const qty = Math.max(1, Number(it.quantity || 1));
+                const daysStr = String(it.total_days_km || '1');
+                const daysMatch = daysStr.match(/([\d.]+)/);
+                const daysVal = daysMatch ? (parseFloat(daysMatch[1]) || 1) : 1;
+                const itBase = storedTotal > 0
+                    ? (storedTax > 0 ? storedTotal - storedTax : (itRate > 0 ? storedTotal / (1 + itRate / 100) : storedTotal))
+                    : (qty * daysVal * Number(it.unit_price || 0));
+                if (itBase > 0 || inv.items!.length === 1) {
+                    itemBaseSum += itBase;
+                    rateBuckets.set(itRate, (rateBuckets.get(itRate) || 0) + itBase);
+                }
+            });
+            // Reconcile bucket sums proportionally to invoice header taxable value if discounts/allowances shifted totals
+            if (rateBuckets.size > 0 && itemBaseSum > 0 && Math.abs(itemBaseSum - taxable) > 0.5) {
+                const scale = taxable / itemBaseSum;
+                for (const [r, val] of rateBuckets.entries()) {
+                    rateBuckets.set(r, toCurr(val * scale));
+                }
+            } else if (rateBuckets.size === 1) {
+                const onlyRate = Array.from(rateBuckets.keys())[0];
+                rateBuckets.set(onlyRate, taxable);
+            }
+        }
+        if (rateBuckets.size === 0) {
+            rateBuckets.set(fallbackRate, taxable);
         }
 
-        if (hasGstin) {
-            // B2B
-            b2bRows.push([
-                rawGst.toUpperCase(),
-                inv.client_name || 'Customer',
-                invNo,
-                invDate,
-                invValue,
-                posFormatted,
-                inv.reverse_charge === 'Y' ? 'Y' : 'N',
-                '',
-                'Regular',
-                '',
-                taxRate,
-                taxable,
-                0
-            ]);
-        } else {
-            // B2C: Large if inter-state and total > 2,50,000
-            if (isInterState && invValue > 250000) {
+        rateBuckets.forEach((bucketTaxable, taxRate) => {
+            const cleanTaxable = toCurr(bucketTaxable);
+
+            if (isCreditNote) {
+                cdnrRows.push([
+                    rawGst || 'URP',
+                    inv.client_name || 'Customer',
+                    invNo,
+                    invDate,
+                    'C', // Credit
+                    posFormatted,
+                    inv.reverse_charge === 'Y' ? 'Y' : 'N',
+                    invValue,
+                    '',
+                    taxRate,
+                    cleanTaxable,
+                    0
+                ]);
+                return;
+            }
+
+            if (hasGstin) {
+                // B2B
+                b2bRows.push([
+                    rawGst.toUpperCase(),
+                    inv.client_name || 'Customer',
+                    invNo,
+                    invDate,
+                    invValue,
+                    posFormatted,
+                    inv.reverse_charge === 'Y' ? 'Y' : 'N',
+                    '',
+                    'Regular',
+                    '',
+                    taxRate,
+                    cleanTaxable,
+                    0
+                ]);
+            } else if (isInterState && invValue > 250000) {
+                // B2C Large
                 b2clRows.push([
                     invNo,
                     invDate,
@@ -716,7 +757,7 @@ export function buildGstr1Sheets(invoices: GstInvoiceRecord[]) {
                     posFormatted,
                     '',
                     taxRate,
-                    taxable,
+                    cleanTaxable,
                     0,
                     ''
                 ]);
@@ -726,9 +767,9 @@ export function buildGstr1Sheets(invoices: GstInvoiceRecord[]) {
                 if (!b2csMap[key]) {
                     b2csMap[key] = { pos: posFormatted, rate: taxRate, taxable: 0 };
                 }
-                b2csMap[key].taxable = toCurr(b2csMap[key].taxable + taxable);
+                b2csMap[key].taxable = toCurr(b2csMap[key].taxable + cleanTaxable);
             }
-        }
+        });
     });
 
     const b2csRows: any[][] = [b2csHeaders];

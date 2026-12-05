@@ -114,6 +114,10 @@ export interface Booking {
   packageId?: string;
   assignedTo?: number;
   assignedStaffIds?: number[];
+  assignedToName?: string;
+  assignedToInitials?: string;
+  assignedToColor?: string;
+  assignedToRole?: string;
   supplierBookings?: SupplierBooking[];
   transactions?: BookingTransaction[];
   notes?: BookingNote[];

@@ -16,7 +16,7 @@ import {
     GstAuditReport,
     GstInvoiceRecord
 } from '../../src/lib/gstExportEngine';
-import { getIndianFinancialYear } from '../../utils/gstUtils';
+import { getIndianFinancialYear, getAvailableFinancialYears, getAvailableCalendarYears } from '../../utils/gstUtils';
 import BrandSelect from '../ui/BrandSelect';
 import BrandDatePicker from '../ui/BrandDatePicker';
 
@@ -241,7 +241,7 @@ export const GstExportModal: React.FC<GstExportModalProps> = ({ isOpen, onClose 
         const tid = toast.loading(`Generating ${getReportTitle(reportType)}...`);
 
         try {
-            const needItems = reportType === 'hsn_sac' || reportType === 'master';
+            const needItems = reportType === 'hsn_sac' || reportType === 'master' || reportType === 'gstr1';
             let url = `/api/invoices/export-query?start_date=${startDate}&end_date=${endDate}&include_items=${needItems ? 'true' : 'false'}`;
             if (docTypeFilter !== 'All') url += `&doc_type=${encodeURIComponent(docTypeFilter)}`;
             if (statusFilter !== 'All') url += `&status=${encodeURIComponent(statusFilter)}`;
@@ -438,7 +438,7 @@ export const GstExportModal: React.FC<GstExportModalProps> = ({ isOpen, onClose 
                                             onChange={e => setSelectedMonthYear(Number(e.target.value))}
                                             className="w-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-xs font-bold text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-amber-500/40"
                                         >
-                                            {[2024, 2025, 2026, 2027, 2028].map(y => (
+                                            {getAvailableCalendarYears(2, 2).map(y => (
                                                 <option key={y} value={y}>{y}</option>
                                             ))}
                                         </BrandSelect>
@@ -456,9 +456,9 @@ export const GstExportModal: React.FC<GstExportModalProps> = ({ isOpen, onClose 
                                             onChange={e => setSelectedQuarterFy(e.target.value)}
                                             className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-800 dark:text-white outline-none"
                                         >
-                                            <option value="26-27">FY 2026-27</option>
-                                            <option value="25-26">FY 2025-26</option>
-                                            <option value="24-25">FY 2024-25</option>
+                                            {getAvailableFinancialYears(3, 1).map(item => (
+                                                <option key={item.fy} value={item.fy}>{item.label}</option>
+                                            ))}
                                         </BrandSelect>
                                     </div>
                                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -490,11 +490,7 @@ export const GstExportModal: React.FC<GstExportModalProps> = ({ isOpen, onClose 
                             {/* Mode: Financial Year */}
                             {periodMode === 'fy' && (
                                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                    {[
-                                        { fy: '26-27', label: 'FY 2026-27', dates: '1 Apr 2026 – 31 Mar 2027', current: true },
-                                        { fy: '25-26', label: 'FY 2025-26', dates: '1 Apr 2025 – 31 Mar 2026' },
-                                        { fy: '24-25', label: 'FY 2024-25', dates: '1 Apr 2024 – 31 Mar 2025' },
-                                    ].map(item => (
+                                    {getAvailableFinancialYears(2, 0).map(item => (
                                         <button
                                             key={item.fy}
                                             onClick={() => setSelectedFy(item.fy)}
@@ -506,7 +502,7 @@ export const GstExportModal: React.FC<GstExportModalProps> = ({ isOpen, onClose 
                                         >
                                             <div className="flex items-center justify-between">
                                                 <p className="text-xs font-bold">{item.label}</p>
-                                                {item.current && (
+                                                {item.isCurrent && (
                                                     <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
                                                         selectedFy === item.fy ? 'bg-amber-600 text-white' : 'bg-slate-100 dark:bg-slate-700 text-slate-500'
                                                     }`}>
@@ -524,10 +520,10 @@ export const GstExportModal: React.FC<GstExportModalProps> = ({ isOpen, onClose 
 
                             {/* Mode: Calendar Year */}
                             {periodMode === 'year' && (
-                                <div className="flex items-center gap-3">
+                                <div className="flex items-center gap-3 flex-wrap">
                                     <span className="text-xs font-bold text-slate-600 dark:text-slate-300">Calendar Year:</span>
-                                    <div className="flex gap-2">
-                                        {[2024, 2025, 2026, 2027].map(yr => (
+                                    <div className="flex gap-2 flex-wrap">
+                                        {getAvailableCalendarYears(2, 1).map(yr => (
                                             <button
                                                 key={yr}
                                                 onClick={() => setSelectedCalYear(yr)}

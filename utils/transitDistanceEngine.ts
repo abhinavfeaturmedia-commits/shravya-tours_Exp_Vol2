@@ -382,7 +382,13 @@ function detectDayTransitInfo(
   dayDesc: string,
   items: any[],
   destinationsList: string[],
-  currentCity: string
+  currentCity: string,
+  structuredDay?: {
+    dayRole?: string;
+    startCity?: string;
+    endCity?: string;
+    overnightCity?: string;
+  }
 ): {
   fromCity: string;
   toCity: string;
@@ -391,20 +397,50 @@ function detectDayTransitInfo(
   isArrival: boolean;
   isDeparture: boolean;
 } {
+  const fallbackHubKey = matchKnownCity(destinationsList[0] || '', destinationsList)?.key || normalizeCityName(destinationsList[0] || '');
+
+  // Priority 1: Use explicit Master Itinerary / DayMeta city links whenever present (Single Source of Truth)
+  if (structuredDay?.startCity || structuredDay?.endCity) {
+    const startRaw = structuredDay.startCity || currentCity;
+    const endRaw = structuredDay.endCity || structuredDay.overnightCity || startRaw;
+    const normStart = matchKnownCity(startRaw, destinationsList)?.key || normalizeCityName(startRaw) || currentCity;
+    const normEnd = matchKnownCity(endRaw, destinationsList)?.key || normalizeCityName(endRaw) || normStart;
+    const isDep = structuredDay.dayRole === 'departure' || (totalDays > 1 && dayNum === totalDays);
+    const isArr = !isDep && (structuredDay.dayRole === 'arrival' || dayNum === 1);
+
+    const isDifferent = Boolean(normStart && normEnd && normStart !== normEnd);
+    const routeCities = isDifferent ? [normStart, normEnd] : [normEnd || normStart || currentCity];
+
+    return {
+      fromCity: routeCities[0],
+      toCity: routeCities.at(-1)!,
+      routeCities,
+      isInterCity: isDifferent,
+      isArrival: isArr,
+      isDeparture: isDep,
+    };
+  }
+
+  // Priority 2: Hardened fallback parser for legacy saved packages without structured city fields
   const allItemTitles = (items || []).map((i) => i.title || '').join(' ');
-  const isArrival =
-    dayNum === 1 ||
-    /\b(airport\s*(?:pick-?up|meet)|station\s*pick-?up|welcome\s*to)\b/i.test(`${dayTitle} ${allItemTitles}`) ||
-    (dayNum === 1 && /\barrival\b/i.test(dayTitle));
   const isDeparture =
-    dayNum === totalDays ||
+    (totalDays > 1 && dayNum === totalDays) ||
     (dayNum > 1 &&
+      dayNum === totalDays &&
       /\b(airport\s*drop|station\s*drop|railway\s*drop|farewell|tour\s*concludes|check-?out\s*&\s*departure|departure\s+transfer)\b/i.test(
         `${dayTitle} ${allItemTitles}`
       ));
+  const isArrival =
+    !isDeparture &&
+    (dayNum === 1 ||
+      /\b(airport\s*(?:pick-?up|meet)|station\s*pick-?up|welcome\s*to)\b/i.test(`${dayTitle} ${allItemTitles}`));
 
-  // 1. Primary strategy: extract ordered known cities directly from the day title
-  const titleCities = extractOrderedCitiesFromText(dayTitle, destinationsList);
+  // Strip hotel-meal clauses ("Breakfast at Varanasi Hotel", "stay in Varanasi") before scanning route endpoints
+  const cleanedRouteTitle = (dayTitle || '')
+    .replace(/\b(?:breakfast|lunch|dinner|stay|check[\s-]*(?:in|out)|hotel)\s+(?:at|in)\s+[a-zA-Z\s]{2,25}(?:\bhotel\b)?/gi, ' ')
+    .trim();
+
+  const titleCities = extractOrderedCitiesFromText(cleanedRouteTitle, destinationsList);
 
   let routeCities: string[] = [];
   let fromCity = currentCity;
@@ -416,19 +452,30 @@ function detectDayTransitInfo(
     toCity = titleCities.at(-1)!;
   } else if (titleCities.length === 1) {
     const mentioned = titleCities[0];
-    if (mentioned !== currentCity && !isArrival) {
+    if (isDeparture && mentioned !== currentCity) {
       fromCity = currentCity;
       toCity = mentioned;
       routeCities = [currentCity, mentioned];
+    } else if (mentioned !== currentCity && !isArrival) {
+      fromCity = currentCity;
+      toCity = mentioned;
+      routeCities = [currentCity, mentioned];
+    } else if (isDeparture && fallbackHubKey && fallbackHubKey !== currentCity && /\b(airport|station|return)\b/i.test(`${dayTitle} ${allItemTitles}`)) {
+      fromCity = currentCity;
+      toCity = fallbackHubKey;
+      routeCities = [currentCity, fallbackHubKey];
     } else {
       fromCity = mentioned;
       toCity = mentioned;
       routeCities = [mentioned];
     }
   } else {
-    // 2. Fallback: look for verified known cities across item titles (hotels & transport)
-    const itemText = (items || []).map(i => `${i.title || ''}`).join(' ');
-    const itemCities = extractOrderedCitiesFromText(`${itemText} ${dayDesc}`, destinationsList);
+    // Fallback: scan explicit transport/transfer item titles only
+    const transportText = (items || [])
+      .filter((i) => i.type === 'transport' || i.type === 'flight')
+      .map((i) => `${i.title || ''}`)
+      .join(' ');
+    const itemCities = extractOrderedCitiesFromText(transportText || dayDesc, destinationsList);
     if (itemCities.length >= 2) {
       routeCities = itemCities;
       fromCity = itemCities[0];
@@ -437,6 +484,10 @@ function detectDayTransitInfo(
       fromCity = currentCity;
       toCity = itemCities[0];
       routeCities = [currentCity, itemCities[0]];
+    } else if (isDeparture && fallbackHubKey && fallbackHubKey !== currentCity) {
+      fromCity = currentCity;
+      toCity = fallbackHubKey;
+      routeCities = [currentCity, fallbackHubKey];
     } else {
       routeCities = [currentCity];
     }
@@ -464,7 +515,13 @@ export function calculateTransitMatrix(
     nights: number;
     destinations?: Array<{ locationId: string; nights: number }>;
   },
-  destinationNames: string[] = []
+  destinationNames: string[] = [],
+  options?: {
+    dayMeta?: Record<number, { dayRole?: string; startCity?: string; endCity?: string; overnightCity?: string }>;
+    masterItinerary?: {
+      daysPlan?: Array<{ dayNumber: number; dayRole?: string; startCity?: string; endCity?: string; overnightCity?: string }>;
+    };
+  }
 ): TransitMatrixResult {
   const daysCount = Math.max(1, tripDetails.days || itineraryList.length || 1);
   const rows: string[][] = [];
@@ -480,8 +537,18 @@ export function calculateTransitMatrix(
     const title = dayObj.title || '';
     const desc = dayObj.desc || '';
     const items = dayObj.items || [];
+    const masterDay = options?.masterItinerary?.daysPlan?.find((d) => d.dayNumber === dNum);
+    const metaDay = options?.dayMeta?.[dNum];
+    const structuredDay = (masterDay || metaDay)
+      ? {
+          dayRole: metaDay?.dayRole || masterDay?.dayRole,
+          startCity: metaDay?.startCity || masterDay?.startCity,
+          endCity: metaDay?.endCity || masterDay?.endCity,
+          overnightCity: metaDay?.overnightCity || masterDay?.overnightCity,
+        }
+      : undefined;
 
-    const transitInfo = detectDayTransitInfo(dNum, daysCount, title, desc, items, destinationNames, currentCity);
+    const transitInfo = detectDayTransitInfo(dNum, daysCount, title, desc, items, destinationNames, currentCity, structuredDay);
     const { fromCity, toCity, routeCities, isInterCity, isArrival, isDeparture } = transitInfo;
 
     let routeLabel = '';

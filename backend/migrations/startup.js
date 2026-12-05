@@ -177,6 +177,10 @@ export async function runStartupMigrations(pool) {
                 passengers_data LONGTEXT DEFAULT NULL,
                 applied_coupon_code VARCHAR(100) DEFAULT NULL,
                 coupon_discount_amount DECIMAL(10,2) DEFAULT 0.00,
+                trip_occasion VARCHAR(80) DEFAULT NULL,
+                edit_count INT DEFAULT 0,
+                last_edited_at DATETIME DEFAULT NULL,
+                last_edit_summary TEXT DEFAULT NULL,
                 status ENUM('Pending', 'Submitted', 'Reviewed') DEFAULT 'Pending',
                 submitted_at DATETIME DEFAULT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -187,6 +191,18 @@ export async function runStartupMigrations(pool) {
                 INDEX idx_tf_customer (customer_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         `);
+        // Add edit-tracking & occasion columns to existing trip_detail_forms tables
+        try {
+            await pool.query(`ALTER TABLE trip_detail_forms ADD COLUMN IF NOT EXISTS trip_occasion VARCHAR(80) DEFAULT NULL`);
+            await pool.query(`ALTER TABLE trip_detail_forms ADD COLUMN IF NOT EXISTS edit_count INT DEFAULT 0`);
+            await pool.query(`ALTER TABLE trip_detail_forms ADD COLUMN IF NOT EXISTS last_edited_at DATETIME DEFAULT NULL`);
+            await pool.query(`ALTER TABLE trip_detail_forms ADD COLUMN IF NOT EXISTS last_edit_summary TEXT DEFAULT NULL`);
+        } catch (_) {
+            try { await pool.query(`ALTER TABLE trip_detail_forms ADD COLUMN trip_occasion VARCHAR(80) DEFAULT NULL`); } catch (_) {}
+            try { await pool.query(`ALTER TABLE trip_detail_forms ADD COLUMN edit_count INT DEFAULT 0`); } catch (_) {}
+            try { await pool.query(`ALTER TABLE trip_detail_forms ADD COLUMN last_edited_at DATETIME DEFAULT NULL`); } catch (_) {}
+            try { await pool.query(`ALTER TABLE trip_detail_forms ADD COLUMN last_edit_summary TEXT DEFAULT NULL`); } catch (_) {}
+        }
         console.log('[Migration] trip_detail_forms table verified/created');
 
         // Alter customer_co_travelers for Aadhaar, gender, age if not present
@@ -978,7 +994,29 @@ export async function runStartupMigrations(pool) {
             `);
             // Clean up expired OTPs older than 1 hour
             await pool.query(`DELETE FROM otp_tokens WHERE expires_at < NOW() - INTERVAL 1 HOUR`).catch(() => {});
-            console.log('[Migration] Inventory, expenses, reports, hotel availability & offer banners schema verified');
+            await pool.query(`
+                CREATE TABLE IF NOT EXISTS ai_request_logs (
+                    id VARCHAR(64) PRIMARY KEY,
+                    task_type VARCHAR(64) NOT NULL DEFAULT 'completion',
+                    requested_model VARCHAR(160) DEFAULT NULL,
+                    used_model VARCHAR(160) DEFAULT NULL,
+                    provider VARCHAR(40) NOT NULL DEFAULT 'openrouter',
+                    status ENUM('success','repaired_json','fallback','rate_limited','error') NOT NULL DEFAULT 'success',
+                    http_status INT DEFAULT NULL,
+                    latency_ms INT DEFAULT NULL,
+                    prompt_chars INT DEFAULT 0,
+                    response_chars INT DEFAULT 0,
+                    used_fallback TINYINT(1) DEFAULT 0,
+                    error_message TEXT DEFAULT NULL,
+                    request_preview VARCHAR(500) DEFAULT NULL,
+                    response_preview VARCHAR(500) DEFAULT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_ai_logs_created (created_at),
+                    INDEX idx_ai_logs_model (used_model),
+                    INDEX idx_ai_logs_status (status)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            `);
+            console.log('[Migration] Inventory, expenses, reports, hotel availability, ai_request_logs & offer banners schema verified');
         } catch (errMisc) {
             console.warn('[Migration Misc Notice]', errMisc.message);
         }

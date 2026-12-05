@@ -2,10 +2,17 @@ import React, { useState, useEffect } from 'react';
 import { useSettings } from '../../context/SettingsContext';
 import { useAuth } from '../../context/AuthContext';
 import { toast } from 'sonner';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { INDIAN_GST_STATES, getIndianFinancialYear, DEFAULT_SAC_CODE, INDIAN_TOUR_TRAVEL_SAC_CODES, getSacDetails } from '../../utils/gstUtils';
 import { api } from '../../src/lib/api';
 import BrandSelect from '../../components/ui/BrandSelect';
+import {
+  OPENROUTER_FREE_MODELS as CURATED_FREE_MODELS,
+  DEFAULT_FREE_MODEL,
+  BENCHMARK_DEFAULT_MODELS,
+  sanitizeFreeModelId,
+  isExplicitFreeModelId,
+} from '../../backend/config/openrouterFreeModels.js';
 
 // ─── Sidebar tabs ────────────────────────────────────────────────────────────
 const TABS = [
@@ -1012,38 +1019,55 @@ const IntegrationsSection: React.FC = () => {
   const setGG = (field: string, val: any) => { setForm(p => ({ ...p, google: { ...p.google, [field]: val } })); setIsDirty(true); };
   const setOR = (field: string, val: any) => { setForm(p => ({ ...p, openrouter: { ...p.openrouter, [field]: val } })); setIsDirty(true); };
 
-  const [orModels, setOrModels] = useState<Array<{ id: string, name: string, isFree?: boolean }>>([]);
+  const [orModels, setOrModels] = useState<Array<{ id: string, name: string, isFree?: boolean, badge?: string }>>([]);
   const [loadingModels, setLoadingModels] = useState(false);
+  const [benchmarkRunning, setBenchmarkRunning] = useState(false);
+  const [benchmarkResults, setBenchmarkResults] = useState<{
+    recommendedModel: string;
+    results: Array<{ model: string; ok: boolean; jsonValid: boolean; latencyMs: number; error?: string }>;
+  } | null>(null);
 
   useEffect(() => {
-    // Only fetch if OpenRouter is enabled or user opens it, but to keep it simple we fetch on mount
     setLoadingModels(true);
-    fetch('https://openrouter.ai/api/v1/models')
-      .then(res => res.json())
+    api.aiGetFreeModels(false)
       .then(data => {
-        if (data && data.data) {
-          const list = data.data.map((m: any) => {
-            const isFree = m.id?.endsWith(':free') || m.id === 'openrouter/free' || m.pricing?.prompt === '0';
-            return {
-              id: m.id,
-              name: isFree ? `✨ [FREE] ${m.name || m.id}` : (m.name || m.id),
-              isFree
-            };
-          });
-          const sorted = list.sort((a: any, b: any) => {
-            if (a.isFree && !b.isFree) return -1;
-            if (!a.isFree && b.isFree) return 1;
-            return a.name.localeCompare(b.name);
-          });
-          setOrModels([
-            { id: 'openrouter/free', name: '🌟 [RECOMMENDED FREE] OpenRouter Auto-Free Router (openrouter/free)', isFree: true },
-            ...sorted.filter((m: any) => m.id !== 'openrouter/free')
-          ]);
-        }
+        const list = (data?.models || CURATED_FREE_MODELS)
+          .filter((m: any) => isExplicitFreeModelId(m.id))
+          .map((m: any) => ({
+            id: m.id,
+            name: `✨ [FREE] ${m.name}${m.badge ? ` — ${m.badge}` : ''}`,
+            isFree: true,
+            badge: m.badge,
+          }));
+        setOrModels(list);
       })
-      .catch(err => console.error('Failed to fetch OpenRouter models:', err))
+      .catch(() => {
+        setOrModels(
+          CURATED_FREE_MODELS.map(m => ({
+            id: m.id,
+            name: `✨ [FREE] ${m.name} — ${m.badge}`,
+            isFree: true,
+            badge: m.badge,
+          }))
+        );
+      })
       .finally(() => setLoadingModels(false));
   }, []);
+
+  const handleBenchmarkFreeModels = async () => {
+    setBenchmarkRunning(true);
+    const toastId = toast.loading('Benchmarking free OpenRouter models (Gemma 4 26B, Gemma 4 31B, Nemotron, OpenRouter Free)...');
+    try {
+      const res = await api.aiBenchmarkModels(BENCHMARK_DEFAULT_MODELS);
+      setBenchmarkResults({ recommendedModel: res.recommendedModel, results: res.results });
+      const passedCount = res.results.filter(r => r.ok).length;
+      toast.success(`Benchmark finished: ${passedCount}/${res.results.length} free models passed. Recommended: ${res.recommendedModel}`, { id: toastId });
+    } catch (err: any) {
+      toast.error(err?.message || 'Benchmark failed. Make sure OpenRouter API key is saved.', { id: toastId });
+    } finally {
+      setBenchmarkRunning(false);
+    }
+  };
 
 
   const handleTestSmtp = async (smtpType: 'general' | 'billing') => {
@@ -1350,49 +1374,82 @@ const IntegrationsSection: React.FC = () => {
         </div>
       </IntegrationCard>
 
-      {/* ── OpenRouter ── */}
+      {/* ── OpenRouter (Free Models Only) ── */}
       <IntegrationCard
-        title="OpenRouter AI"
-        description="Enable AI features like automated itinerary generation, smart email drafting, and query parsing using OpenRouter"
+        title="OpenRouter AI (Free-Only Mode)"
+        description="Enable AI features like DMC proposal understanding, validation, and copy generation using 100% Free OpenRouter models only (paid models blocked)."
         icon="smart_toy" color="bg-purple-500"
         enabled={form.openrouter.enabled}
         onToggle={v => setOR('enabled', v)}
         docsUrl="https://openrouter.ai/"
-        workflow="Workflow: Agent clicks 'Generate Itinerary' → Prompt sent to OpenRouter → AI drafts itinerary based on customer preferences"
+        workflow="Workflow: Upload DMC quote -> Free OpenRouter Model (Gemma 4 26B / 31B / Nemotron) -> Master Itinerary -> Consistency Check -> PDF"
       >
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <Field label="OpenRouter API Key" hint="Create an API key from OpenRouter settings">
+          <Field label="OpenRouter API Key" hint="Stored securely on backend server; only :free models are invoked">
             <SecretInput value={form.openrouter.apiKey} onChange={v => setOR('apiKey', v)} placeholder="sk-or-v1-..." />
           </Field>
-          <Field label="Default Model">
-            <BrandSelect value={form.openrouter.defaultModel} onChange={e => setOR('defaultModel', e.target.value)}
+          <Field label="Default Free Model" hint="Paid models are blocked automatically">
+            <BrandSelect
+              value={sanitizeFreeModelId(form.openrouter.defaultModel, DEFAULT_FREE_MODEL)}
+              onChange={e => setOR('defaultModel', sanitizeFreeModelId(e.target.value, DEFAULT_FREE_MODEL))}
               className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white outline-none">
               {loadingModels ? (
-                <option value={form.openrouter.defaultModel}>Loading models...</option>
-              ) : orModels.length > 0 ? (
-                <>
-                  <option value="" disabled>Select a model...</option>
-                  {orModels.map(m => (
-                    <option key={m.id} value={m.id}>{m.name} ({m.id})</option>
-                  ))}
-                </>
-              ) : (
-                <>
-                  <option value="openrouter/free">🌟 [RECOMMENDED FREE] OpenRouter Auto-Free Router</option>
-                  <option value="nvidia/nemotron-3-ultra-550b-a55b:free">✨ [FREE] NVIDIA Nemotron 3 Ultra 550B (1M Context)</option>
-                  <option value="google/gemma-4-26b-a4b-it:free">✨ [FREE] Google Gemma 4 26B MoE (Fast & Smart)</option>
-                  <option value="google/gemma-4-31b-it:free">✨ [FREE] Google Gemma 4 31B (Creative Copy)</option>
-                  <option value="nvidia/nemotron-3.5-super-vl:free">✨ [FREE] NVIDIA Nemotron 3.5 Super VL (Multimodal Vision)</option>
-                  <option value="nvidia/nemotron-3.5-lightning:free">✨ [FREE] NVIDIA Nemotron 3.5 Lightning (Sub-Second Speed)</option>
-                  <option value="recursive/flint-v1.0:free">✨ [FREE] Recursive Flint (Strict JSON & Agent)</option>
-                  <option value="thinkingmachines/inkling:free">✨ [FREE] Thinking Machines Inkling 975B (Deep Logic)</option>
-                  <option value="dots-studio/dots-3-note-preview:free">✨ [FREE] Dots 3 Note (Voucher & Rate Card Summaries)</option>
-                </>
-
-              )}
+                <option value={DEFAULT_FREE_MODEL}>Loading free models...</option>
+              ) : (orModels.length > 0 ? orModels : CURATED_FREE_MODELS.map(m => ({ id: m.id, name: `✨ [FREE] ${m.name} — ${m.badge}` }))).map(m => (
+                <option key={m.id} value={m.id}>{m.name} ({m.id})</option>
+              ))}
             </BrandSelect>
           </Field>
         </div>
+
+        <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-slate-500 dark:text-slate-400">
+            Active policy: <span className="font-bold text-emerald-600 dark:text-emerald-400">Free OpenRouter Models Only</span> (Gemma 4 26B A4B, Gemma 4 31B, Nemotron 3.5, OpenRouter Auto-Free)
+          </div>
+          <button
+            type="button"
+            onClick={handleBenchmarkFreeModels}
+            disabled={benchmarkRunning}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-purple-50 hover:bg-purple-100 dark:bg-purple-900/30 dark:hover:bg-purple-900/50 text-purple-700 dark:text-purple-300 text-xs font-bold transition-colors disabled:opacity-60"
+          >
+            <span className="material-symbols-outlined text-[16px]">{benchmarkRunning ? 'hourglass_top' : 'speed'}</span>
+            {benchmarkRunning ? 'Benchmarking...' : 'Benchmark Free Models'}
+          </button>
+        </div>
+
+        {benchmarkResults && (
+          <div className="mt-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-bold text-slate-700 dark:text-slate-200">Structured-JSON Benchmark Results</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setOR('defaultModel', benchmarkResults.recommendedModel);
+                  toast.success(`Selected ${benchmarkResults.recommendedModel} (remember to click Save All Integrations)`);
+                }}
+                className="text-purple-600 dark:text-purple-400 font-bold hover:underline"
+              >
+                Use Fastest Recommended ({benchmarkResults.recommendedModel})
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {benchmarkResults.results.map(r => (
+                <div key={r.model} className="flex items-center justify-between px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200/70 dark:border-slate-700 text-xs">
+                  <div className="min-w-0 pr-2">
+                    <div className="font-semibold text-slate-800 dark:text-slate-100 truncate">{r.model}</div>
+                    {r.error && <div className="text-[10px] text-rose-500 truncate">{r.error}</div>}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono text-[11px] text-slate-500">{r.latencyMs}ms</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${r.ok ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'}`}>
+                      {r.ok ? 'JSON OK' : 'Fail'}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </IntegrationCard>
 
       {isDirty && (
@@ -1411,10 +1468,20 @@ const IntegrationsSection: React.FC = () => {
 
 // ─── Main Settings Page ──────────────────────────────────────────────────────
 export const Settings: React.FC = () => {
-  const [activeTab, setActiveTab] = useState('company');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTabParam = searchParams.get('tab');
+  const validInitialTab = initialTabParam && TABS.some(t => t.id === initialTabParam) ? initialTabParam : 'company';
+  const [activeTab, setActiveTab] = useState(validInitialTab);
   const { currentUser, hasPermission } = useAuth();
   const navigate = useNavigate();
   const { isLoading } = useSettings();
+
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    if (tabParam && TABS.some(t => t.id === tabParam)) {
+      setActiveTab(tabParam);
+    }
+  }, [searchParams]);
 
   // Permissions guard
   const canAccessSettings = !currentUser || currentUser.userType === 'Admin' || hasPermission('settings', 'view') || hasPermission('settings', 'manage');

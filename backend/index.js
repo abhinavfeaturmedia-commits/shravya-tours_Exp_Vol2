@@ -33,6 +33,18 @@ import { createTripFormRoutes } from './routes/tripForms.js';
 import { createHierarchyRoutes } from './routes/hierarchy.js';
 import { getStaffDownline, isStaffInDownline } from './utils/hierarchyResolver.js';
 import { runStartupMigrations } from './migrations/startup.js';
+import {
+    DEFAULT_FREE_MODEL,
+    AUTO_ROUTER_FREE_MODEL,
+    OPENROUTER_FREE_MODELS,
+    VISION_FREE_MODEL_ORDER,
+    TEXT_FREE_MODEL_ORDER,
+    BENCHMARK_DEFAULT_MODELS,
+    isExplicitFreeModelId,
+    isAllowedFreeModelInput,
+    sanitizeFreeModelId,
+    isVisionCapableFreeModel,
+} from './config/openrouterFreeModels.js';
 
 import {
     configureCors,
@@ -169,7 +181,21 @@ app.use('/uploads/customer-docs', async (req, res, next) => {
     }
 });
 
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), {
+    setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.mjs')) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        } else if (filePath.endsWith('.wasm')) {
+            res.setHeader('Content-Type', 'application/wasm');
+        }
+        // Cache hashed JS/CSS bundles for 1 day; keep index.html uncached so deployments take effect immediately
+        if (/\.(m?js|css)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+        } else if (/\.(png|jpe?g|gif|webp|svg|woff2?|ttf|eot|ico)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=604800');
+        }
+    }
+}));
 
 // ─── Rate Limiting Guards ───
 app.use('/api/', generalApiLimiter);
@@ -1058,14 +1084,14 @@ function safeParseSetting(val) {
     return trimmed;
 }
 
-// AI Chatbot Helpers for OpenRouter
+// AI Helpers for OpenRouter (Strict Free-Only Policy)
 async function getOpenRouterConfig() {
     try {
         const [rows] = await pool.query("SELECT setting_key, setting_value FROM settings WHERE setting_key LIKE 'integrations.openrouter.%'");
         const config = {
             enabled: false,
             apiKey: '',
-            defaultModel: 'openrouter/free'
+            defaultModel: DEFAULT_FREE_MODEL
         };
         rows.forEach(row => {
             if (row.setting_key === 'integrations.openrouter.enabled') {
@@ -1073,13 +1099,187 @@ async function getOpenRouterConfig() {
             } else if (row.setting_key === 'integrations.openrouter.apiKey') {
                 config.apiKey = String(safeParseSetting(row.setting_value) || '').trim();
             } else if (row.setting_key === 'integrations.openrouter.defaultModel') {
-                config.defaultModel = String(safeParseSetting(row.setting_value) || '').trim() || 'openrouter/free';
+                const rawModel = String(safeParseSetting(row.setting_value) || '').trim();
+                config.defaultModel = sanitizeFreeModelId(rawModel, DEFAULT_FREE_MODEL);
             }
         });
         return config;
     } catch (e) {
         console.warn("[OpenRouter Config] Failed to load from DB:", e.message);
-        return { enabled: false, apiKey: '', defaultModel: 'openrouter/free' };
+        return { enabled: false, apiKey: '', defaultModel: DEFAULT_FREE_MODEL };
+    }
+}
+
+function tryExtractAndRepairJson(rawText) {
+    if (!rawText || typeof rawText !== 'string') {
+        return { ok: false, cleanText: '', wasRepaired: false };
+    }
+    let clean = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    const hadThinkingOrFence = clean !== rawText.trim() || /```/.test(clean);
+    clean = clean.replace(/```json\s*/gi, '').replace(/```/g, '').trim();
+
+    const firstBrace = clean.indexOf('{');
+    const firstBracket = clean.indexOf('[');
+    let start = -1;
+    let end = -1;
+    if (firstBrace !== -1 && firstBracket !== -1) {
+        if (firstBrace < firstBracket) {
+            start = firstBrace;
+            end = clean.lastIndexOf('}');
+        } else {
+            start = firstBracket;
+            end = clean.lastIndexOf(']');
+        }
+    } else if (firstBrace !== -1) {
+        start = firstBrace;
+        end = clean.lastIndexOf('}');
+    } else if (firstBracket !== -1) {
+        start = firstBracket;
+        end = clean.lastIndexOf(']');
+    }
+
+    if (start !== -1 && end !== -1 && end > start) {
+        clean = clean.substring(start, end + 1);
+    }
+
+    try {
+        JSON.parse(clean);
+        return { ok: true, cleanText: clean, wasRepaired: hadThinkingOrFence };
+    } catch (_) {
+        const trailingFixed = clean.replace(/,\s*([}\]])/g, '$1');
+        try {
+            JSON.parse(trailingFixed);
+            return { ok: true, cleanText: trailingFixed, wasRepaired: true };
+        } catch (__) {
+            const match = trailingFixed.match(/\{[\s\S]*\}|\[[\s\S]*\]/);
+            if (match) {
+                try {
+                    const sub = match[0].replace(/,\s*([}\]])/g, '$1');
+                    JSON.parse(sub);
+                    return { ok: true, cleanText: sub, wasRepaired: true };
+                } catch (___) {}
+            }
+            return { ok: false, cleanText: trailingFixed, wasRepaired: false };
+        }
+    }
+}
+
+function sleepWithSignal(ms, signal) {
+    if (!ms || ms <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            const abortErr = new Error('Client disconnected.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+            return;
+        }
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            const abortErr = new Error('Client disconnected.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+async function logAiRequest({
+    taskType = 'completion',
+    requestedModel = '',
+    usedModel = '',
+    provider = 'openrouter',
+    status = 'success',
+    httpStatus = null,
+    latencyMs = null,
+    promptChars = 0,
+    responseChars = 0,
+    usedFallback = false,
+    errorMessage = null,
+    requestPreview = '',
+    responsePreview = '',
+}) {
+    try {
+        await pool.query(
+            `INSERT INTO ai_request_logs
+            (id, task_type, requested_model, used_model, provider, status, http_status, latency_ms, prompt_chars, response_chars, used_fallback, error_message, request_preview, response_preview)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                crypto.randomUUID(),
+                String(taskType || 'completion').slice(0, 64),
+                requestedModel ? String(requestedModel).slice(0, 160) : null,
+                usedModel ? String(usedModel).slice(0, 160) : null,
+                String(provider || 'openrouter').slice(0, 40),
+                status,
+                httpStatus,
+                latencyMs,
+                Number(promptChars) || 0,
+                Number(responseChars) || 0,
+                usedFallback ? 1 : 0,
+                errorMessage ? String(errorMessage).slice(0, 1000) : null,
+                requestPreview ? String(requestPreview).replace(/\s+/g, ' ').slice(0, 480) : null,
+                responsePreview ? String(responsePreview).replace(/\s+/g, ' ').slice(0, 480) : null,
+            ]
+        );
+    } catch (_) {
+        // Non-blocking audit log: never fail AI requests if logging table is temporarily busy
+    }
+}
+
+let cachedLiveFreeModels = { fetchedAt: 0, models: [] };
+async function getLiveFreeOpenRouterModels(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedLiveFreeModels.models.length > 0 && (now - cachedLiveFreeModels.fetchedAt) < 10 * 60 * 1000) {
+        return cachedLiveFreeModels.models;
+    }
+    const curatedMap = new Map(OPENROUTER_FREE_MODELS.map(m => [m.id, m]));
+    try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        const resp = await fetch('https://openrouter.ai/api/v1/models', { signal: controller.signal });
+        clearTimeout(timer);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const payload = await resp.json();
+        const liveList = (payload?.data || [])
+            .filter(m => {
+                const id = String(m?.id || '').trim();
+                const isZeroCost = String(m?.pricing?.prompt ?? '') === '0' && String(m?.pricing?.completion ?? '') === '0';
+                return isExplicitFreeModelId(id) && (isZeroCost || id === AUTO_ROUTER_FREE_MODEL);
+            })
+            .map(m => {
+                const curated = curatedMap.get(m.id);
+                const modalities = Array.isArray(m?.architecture?.input_modalities) ? m.architecture.input_modalities : ['text'];
+                return {
+                    id: m.id,
+                    name: curated?.name || m.name || m.id,
+                    provider: curated?.provider || (m.id.split('/')[0] || 'OpenRouter'),
+                    badge: curated?.badge || 'Live Free',
+                    speed: curated?.speed || 'Standard',
+                    description: curated?.description || String(m.description || '').slice(0, 180),
+                    supportsVision: curated ? curated.supportsVision : modalities.includes('image'),
+                    contextLength: Number(m.context_length) || curated?.contextLength || 128000,
+                    recommended: Boolean(curated?.recommended),
+                    recommendedFor: curated?.recommendedFor || ['general'],
+                    liveAvailable: true,
+                };
+            });
+
+        // Order curated models first, then remaining live free models
+        const curatedOrder = new Map(OPENROUTER_FREE_MODELS.map((m, idx) => [m.id, idx]));
+        liveList.sort((a, b) => {
+            const oa = curatedOrder.has(a.id) ? curatedOrder.get(a.id) : 999;
+            const ob = curatedOrder.has(b.id) ? curatedOrder.get(b.id) : 999;
+            if (oa !== ob) return oa - ob;
+            return a.name.localeCompare(b.name);
+        });
+        cachedLiveFreeModels = { fetchedAt: now, models: liveList };
+        return liveList;
+    } catch (err) {
+        console.warn('[OpenRouter Models] Falling back to curated free list:', err?.message || err);
+        return OPENROUTER_FREE_MODELS.map(m => ({ ...m, liveAvailable: false }));
     }
 }
 
@@ -1117,18 +1317,10 @@ async function callOpenRouterAI(messages, systemPrompt) {
         try { model = JSON.parse(model); } catch (e) { model = model.replace(/^["']|["']$/g, ''); }
     }
 
-    // Tested 2026 high-intelligence free models cascade with instant failover
-    const modelsToTry = [
-        model,
-        'openrouter/free',
-        'nvidia/nemotron-3.5-lightning:free',
-        'nvidia/nemotron-3-ultra-550b-a55b:free',
-        'google/gemma-4-26b-a4b-it:free',
-        'google/gemma-4-31b-it:free',
-        'nvidia/nemotron-3.5-super-vl:free',
-        'recursive/flint-v1.0:free'
-    ];
-    const uniqueModels = Array.from(new Set(modelsToTry.filter(Boolean)));
+    const safeDefaultModel = sanitizeFreeModelId(model, DEFAULT_FREE_MODEL);
+    const uniqueModels = Array.from(
+        new Set([safeDefaultModel, ...TEXT_FREE_MODEL_ORDER, AUTO_ROUTER_FREE_MODEL].filter(isExplicitFreeModelId))
+    );
 
     // Construct body
     const formattedMessages = [
@@ -1137,11 +1329,13 @@ async function callOpenRouterAI(messages, systemPrompt) {
     ];
 
     let lastError = null;
-    for (const m of uniqueModels) {
+    for (let idx = 0; idx < uniqueModels.length; idx++) {
+        const m = uniqueModels[idx];
+        const startedAt = Date.now();
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000); // 6s fast failover timeout
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
         try {
-            console.log(`[AI Chatbot] Querying OpenRouter model: ${m}`);
+            console.log(`[AI Chatbot] Querying Free OpenRouter model: ${m}`);
             const headers = {
                 "Content-Type": "application/json",
                 "HTTP-Referer": "https://shrawello.com",
@@ -1166,7 +1360,9 @@ async function callOpenRouterAI(messages, systemPrompt) {
 
             if (!response.ok) {
                 const text = await response.text();
-                throw new Error(`Status ${response.status}: ${text}`);
+                const err = new Error(`Status ${response.status}: ${text}`);
+                err.status = response.status;
+                throw err;
             }
 
             const data = await response.json();
@@ -1174,44 +1370,45 @@ async function callOpenRouterAI(messages, systemPrompt) {
                 const rawContent = data.choices[0].message?.content || data.choices[0].text || '';
                 const cleaned = cleanAIOutput(rawContent);
                 if (cleaned) {
+                    logAiRequest({
+                        taskType: 'chatbot',
+                        requestedModel: safeDefaultModel,
+                        usedModel: m,
+                        provider: 'openrouter',
+                        status: idx > 0 ? 'fallback' : 'success',
+                        httpStatus: 200,
+                        latencyMs: Date.now() - startedAt,
+                        promptChars: formattedMessages.reduce((s, x) => s + String(x?.content || '').length, 0),
+                        responseChars: cleaned.length,
+                        usedFallback: idx > 0,
+                        requestPreview: String(messages[messages.length - 1]?.content || '').slice(0, 300),
+                        responsePreview: cleaned.slice(0, 300),
+                    });
                     return cleaned;
                 }
             }
             throw new Error("Empty choices array from OpenRouter");
         } catch (err) {
             clearTimeout(timeoutId);
-            const errReason = err.name === 'AbortError' ? 'Timeout (>7.5s)' : err.message;
-            console.warn(`[AI Chatbot] Failed with model ${m} (${errReason}). Trying next model...`);
+            const errReason = err.name === 'AbortError' ? 'Timeout (>8s)' : err.message;
+            console.warn(`[AI Chatbot] Failed with free model ${m} (${errReason}). Trying next free model...`);
             lastError = err;
-        }
-    }
-
-    // Fallback: If OpenRouter fails, check if we have a direct Gemini API key in env
-    if (process.env.VITE_GEMINI_API_KEY || process.env.GEMINI_API_KEY) {
-        try {
-            console.log("[AI Chatbot] OpenRouter failed, falling back to direct Gemini API");
-            const geminiKey = process.env.VITE_GEMINI_API_KEY || process.env.GEMINI_API_KEY;
-            const fullPrompt = `${systemPrompt}\n\nConversation History:\n${messages.map(msg => `${msg.role}: ${msg.content}`).join('\n')}`;
-            
-            const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${geminiKey}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    contents: [{ parts: [{ text: fullPrompt }] }]
-                })
+            logAiRequest({
+                taskType: 'chatbot',
+                requestedModel: safeDefaultModel,
+                usedModel: m,
+                provider: 'openrouter',
+                status: err?.status === 429 ? 'rate_limited' : 'error',
+                httpStatus: err?.status || null,
+                latencyMs: Date.now() - startedAt,
+                errorMessage: errReason,
+                requestPreview: String(messages[messages.length - 1]?.content || '').slice(0, 200),
             });
-            if (response.ok) {
-                const data = await response.json();
-                if (data.candidates && data.candidates[0]?.content?.parts?.[0]?.text) {
-                    return cleanAIOutput(data.candidates[0].content.parts[0].text);
-                }
-            }
-        } catch (geminiErr) {
-            console.error("[AI Chatbot] Gemini fallback failed:", geminiErr.message);
         }
     }
 
-    throw lastError || new Error("All AI models in the queue failed.");
+    // Paid / direct Gemini API fallback is intentionally disabled (Free OpenRouter models only)
+    throw lastError || new Error("All free OpenRouter AI models in the queue are currently busy. Please try again in a moment.");
 }
 
 // Normalize single or multi-page image/document attachments for AI providers
@@ -1239,11 +1436,12 @@ function normalizeAiMediaAttachments(imageBase64 = '', mimeType = 'image/jpeg', 
 }
 
 // Unified server-side AI completion helper for Itinerary Builder, Marketing, Invoices & CRM
-// Keeps OpenRouter / Gemini API keys strictly on the backend.
+// Strictly enforces Free OpenRouter models only (:free / openrouter/free) — no paid models or paid Gemini fallback.
 async function callAiCompletion({
     prompt,
     systemPrompt = '',
     model = '',
+    taskType = 'completion',
     jsonMode = false,
     temperature,
     maxTokens = 3500,
@@ -1265,57 +1463,80 @@ async function callAiCompletion({
 
     const config = await getOpenRouterConfig();
     const apiKey = String(config.apiKey || process.env.OPENROUTER_API_KEY || '').trim();
-    const defaultModel = String(config.defaultModel || 'openrouter/free').trim() || 'openrouter/free';
+    const defaultModel = sanitizeFreeModelId(config.defaultModel, DEFAULT_FREE_MODEL);
     const perAttemptTimeout = Math.min(Math.max(Number(timeoutMs) || 25000, 5000), 65000);
     const clampedMaxTokens = Math.min(Math.max(Number(maxTokens) || 3500, 256), 16384);
     const totalWindowMs = Math.min(Math.max(Number(totalDeadlineMs) || 95000, 10000), 120000);
     const deadlineAt = Date.now() + totalWindowMs;
-    const geminiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '';
-    // Reserve >= 20s before totalDeadlineMs whenever direct Gemini is configured so slow OpenRouter retries never starve fallback
-    const reservedGeminiBudgetMs = geminiKey ? Math.min(22000, Math.max(8000, Math.round(totalWindowMs * 0.3))) : 0;
-    const openRouterCutoffAt = deadlineAt - reservedGeminiBudgetMs;
 
     const attachments = normalizeAiMediaAttachments(imageBase64, mimeType, images);
     const imageAttachments = attachments.filter(a => a.detectedMime.startsWith('image/'));
     const hasImages = imageAttachments.length > 0;
     const hasPdfOnly = attachments.length > 0 && !hasImages;
 
+    if (hasPdfOnly) {
+        const pdfErr = new Error('Raw PDF binary payloads cannot be sent directly to free OpenRouter models. Please extract text/page images first.');
+        pdfErr.status = 400;
+        pdfErr.isPolicyViolation = true;
+        throw pdfErr;
+    }
+
     const requested = String(model || '').trim();
-    const isDirectGeminiRequested = requested === 'gemini-direct' && Boolean(geminiKey);
-    const isRequestedVisionCapable = !requested || /vl|vision|gemini|gemma-4|gpt-4|claude|openrouter\/free/i.test(requested);
-    const visionFallbackNote = (requested && requested !== 'gemini-direct' && hasImages && !isRequestedVisionCapable)
-        ? `Model "${requested}" does not support scanned/image Vision OCR, so extraction routed automatically to a Vision model.`
+    if (!isAllowedFreeModelInput(requested)) {
+        const policyErr = new Error(`Paid or disallowed AI model "${requested}" was blocked. SHRAWELLO permits only free OpenRouter models (:free or openrouter/free).`);
+        policyErr.status = 400;
+        policyErr.isPolicyViolation = true;
+        throw policyErr;
+    }
+
+    if (!apiKey) {
+        throw new Error('OpenRouter API key is not configured. Please add your OpenRouter API key in Admin > Settings > Integrations.');
+    }
+
+    const explicitRequestedFree = requested && requested.toLowerCase() !== 'auto' ? sanitizeFreeModelId(requested, '') : '';
+    const isRequestedVisionCapable = !explicitRequestedFree || isVisionCapableFreeModel(explicitRequestedFree);
+    const visionFallbackNote = (explicitRequestedFree && hasImages && !isRequestedVisionCapable)
+        ? `Free model "${explicitRequestedFree}" is text-only, so vision OCR automatically routed to a free Multimodal Vision model.`
         : '';
 
-    let lastError = null;
-    let triedOpenRouter = false;
-    if (!isDirectGeminiRequested && apiKey && (config.enabled || Boolean(process.env.OPENROUTER_API_KEY) || Boolean(model)) && !hasPdfOnly) {
-        const visionDefaults = [
-            'google/gemini-2.0-flash-exp:free',
-            'nvidia/nemotron-3.5-super-vl:free',
-            'google/gemma-4-31b-it:free',
-            'openrouter/free',
-        ];
-        const textDefaults = [
-            defaultModel,
-            'openrouter/free',
-            'nvidia/nemotron-3.5-lightning:free',
-            'google/gemma-4-26b-a4b-it:free',
-            'google/gemma-4-31b-it:free',
-            'meta-llama/llama-3.3-70b-instruct:free',
-        ];
-        const candidateModels = Array.from(new Set([
-            ...(requested && requested !== 'gemini-direct' && (!hasImages || isRequestedVisionCapable) ? [requested] : []),
-            ...(hasImages ? visionDefaults : textDefaults),
-        ].filter(Boolean)));
+    const candidateModels = Array.from(new Set([
+        ...(explicitRequestedFree && (!hasImages || isRequestedVisionCapable) ? [explicitRequestedFree] : []),
+        ...(hasImages ? VISION_FREE_MODEL_ORDER : [defaultModel, ...TEXT_FREE_MODEL_ORDER]),
+    ].filter(isExplicitFreeModelId)));
 
-        const apiMessages = [];
+    const apiMessages = [];
+    if (systemPrompt) {
+        apiMessages.push({ role: 'system', content: systemPrompt });
+    }
+    apiMessages.push({
+        role: 'user',
+        content: hasImages
+            ? [
+                { type: 'text', text: prompt },
+                ...imageAttachments.map(img => ({
+                    type: 'image_url',
+                    image_url: { url: `data:${img.detectedMime};base64,${img.cleanBase64}` }
+                }))
+            ]
+            : prompt,
+    });
+
+    const promptCharCount = String(systemPrompt || '').length + String(prompt || '').length;
+    const reqPreview = String(prompt || '').slice(0, 480);
+
+    const runOpenRouterAttempt = async (modelId, useJsonFormat, attemptTimeoutMs, useImages = hasImages) => {
+        throwIfCancelled();
+        const controller = new AbortController();
+        const timerId = setTimeout(() => controller.abort(), attemptTimeoutMs);
+        const onExternalAbort = () => controller.abort();
+        if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
+        const attemptMessages = [];
         if (systemPrompt) {
-            apiMessages.push({ role: 'system', content: systemPrompt });
+            attemptMessages.push({ role: 'system', content: systemPrompt });
         }
-        apiMessages.push({
+        attemptMessages.push({
             role: 'user',
-            content: hasImages
+            content: useImages
                 ? [
                     { type: 'text', text: prompt },
                     ...imageAttachments.map(img => ({
@@ -1325,157 +1546,260 @@ async function callAiCompletion({
                 ]
                 : prompt,
         });
+        try {
+            const bodyPayload = {
+                model: modelId,
+                messages: attemptMessages,
+                temperature: temperature ?? (jsonMode ? 0.2 : 0.7),
+                max_tokens: clampedMaxTokens,
+                ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+            };
+            const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+                method: 'POST',
+                signal: controller.signal,
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${apiKey}`,
+                    'HTTP-Referer': 'https://shrawello.com',
+                    'X-Title': 'Shrawello Travel Hub AI',
+                },
+                body: JSON.stringify(bodyPayload),
+            });
+            clearTimeout(timerId);
 
-        const runOpenRouterAttempt = async (modelId, useJsonFormat, attemptTimeoutMs) => {
-            throwIfCancelled();
-            const controller = new AbortController();
-            const timerId = setTimeout(() => controller.abort(), attemptTimeoutMs);
-            const onExternalAbort = () => controller.abort();
-            if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
-            try {
-                const bodyPayload = {
-                    model: modelId,
-                    messages: apiMessages,
-                    temperature: temperature ?? (jsonMode ? 0.2 : 0.7),
-                    max_tokens: clampedMaxTokens,
-                    ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
-                };
-                const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-                    method: 'POST',
-                    signal: controller.signal,
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${apiKey}`,
-                        'HTTP-Referer': 'https://shrawello.com',
-                        'X-Title': 'Shrawello Travel Hub AI',
-                    },
-                    body: JSON.stringify(bodyPayload),
-                });
-                clearTimeout(timerId);
-
-                if (!response.ok) {
-                    const errText = await response.text().catch(() => '');
-                    const err = new Error(`OpenRouter (${response.status}): ${errText.slice(0, 200)}`);
-                    err.status = response.status;
-                    err.rawBody = errText;
-                    throw err;
-                }
-
-                const data = await response.json();
-                const rawContent = data?.choices?.[0]?.message?.content || data?.choices?.[0]?.text || '';
-                const text = jsonMode
-                    ? String(rawContent).replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
-                    : cleanAIOutput(rawContent);
-
-                if (text) {
-                    return {
-                        text,
-                        model: modelId,
-                        provider: 'openrouter',
-                        ...(visionFallbackNote ? { fallbackNote: visionFallbackNote } : {}),
-                    };
-                }
-                throw new Error('Empty response from OpenRouter');
-            } finally {
-                clearTimeout(timerId);
-                if (signal) signal.removeEventListener('abort', onExternalAbort);
+            if (!response.ok) {
+                const errText = await response.text().catch(() => '');
+                const retryAfterHdr = response.headers.get('retry-after');
+                const retryAfterSec = retryAfterHdr ? parseFloat(retryAfterHdr) : 0;
+                const err = new Error(`OpenRouter (${response.status}): ${errText.slice(0, 200)}`);
+                err.status = response.status;
+                err.rawBody = errText;
+                err.retryAfterMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? Math.min(2500, Math.round(retryAfterSec * 1000)) : 0;
+                throw err;
             }
-        };
 
-        for (const m of candidateModels) {
+            const data = await response.json();
+            const rawContent = data?.choices?.[0]?.message?.content || data?.choices?.[0]?.text || '';
+            if (!rawContent || !String(rawContent).trim()) {
+                throw new Error(`Empty response from free model ${modelId}`);
+            }
+
+            if (jsonMode) {
+                const jsonValidation = tryExtractAndRepairJson(String(rawContent));
+                if (!jsonValidation.ok || !jsonValidation.cleanText) {
+                    const schemaErr = new Error(`Free model ${modelId} did not return valid JSON schema.`);
+                    schemaErr.isSchemaFailure = true;
+                    throw schemaErr;
+                }
+                return {
+                    text: jsonValidation.cleanText,
+                    wasRepaired: jsonValidation.wasRepaired,
+                    model: modelId,
+                    provider: 'openrouter',
+                };
+            }
+
+            return {
+                text: cleanAIOutput(rawContent),
+                wasRepaired: false,
+                model: modelId,
+                provider: 'openrouter',
+            };
+        } finally {
+            clearTimeout(timerId);
+            if (signal) signal.removeEventListener('abort', onExternalAbort);
+        }
+    };
+
+    const getUpstreamProvider = (modelId) => {
+        const lower = String(modelId || '').toLowerCase();
+        if (lower.startsWith('google/')) return 'google';
+        if (lower.startsWith('nvidia/')) return 'nvidia';
+        if (lower.startsWith('particle-ai/')) return 'particle';
+        if (lower.startsWith('recursive/')) return 'recursive';
+        if (lower.startsWith('baidu/')) return 'baidu';
+        if (lower.startsWith('scaledown/')) return 'scaledown';
+        return lower.split('/')[0] || 'openrouter';
+    };
+
+    const rateLimitedProviders = new Set();
+    const triedSummaries = [];
+    let lastError = null;
+    const visionAttemptCapMs = hasImages ? Math.min(perAttemptTimeout, 22000) : Math.min(perAttemptTimeout, 28000);
+
+    const runCascade = async (modelsList, useImagesFlag, notePrefix = '') => {
+        for (let idx = 0; idx < modelsList.length; idx++) {
+            const m = modelsList[idx];
             throwIfCancelled();
-            const remainingForOpenRouter = openRouterCutoffAt - Date.now();
-            if (remainingForOpenRouter < 3500) {
-                console.info('[AI Proxy] Stopping OpenRouter retries early to preserve direct Gemini fallback budget.');
+            const upstream = getUpstreamProvider(m);
+            // Skip sibling models from a fixed upstream that JUST returned 429 (e.g., skip gemma-4-26b immediately after gemma-4-31b hit Google 429)
+            if (upstream !== 'openrouter' && rateLimitedProviders.has(upstream) && idx < modelsList.length - 1) {
+                continue;
+            }
+            const remainingMs = deadlineAt - Date.now();
+            if (remainingMs < 3500) {
                 break;
             }
-            triedOpenRouter = true;
-            const attemptTimeout = Math.min(perAttemptTimeout, remainingForOpenRouter);
-            try {
-                return await runOpenRouterAttempt(m, Boolean(jsonMode), attemptTimeout);
-            } catch (err) {
-                if (signal?.aborted) throw err;
-                // Some OpenRouter free models reject response_format: { type: 'json_object' } with HTTP 400
-                const shouldRetryWithoutJsonMode = Boolean(jsonMode) && err?.status === 400 && /response_format|json_object|json/i.test(String(err?.rawBody || err?.message));
-                if (shouldRetryWithoutJsonMode && (openRouterCutoffAt - Date.now()) >= 3500) {
-                    try {
-                        return await runOpenRouterAttempt(m, false, Math.min(perAttemptTimeout, openRouterCutoffAt - Date.now()));
-                    } catch (retryErr) {
-                        if (signal?.aborted) throw retryErr;
-                        lastError = retryErr;
-                        console.warn(`[AI Proxy] Model ${m} failed (retry w/o response_format):`, retryErr?.message || retryErr);
-                        continue;
-                    }
-                }
-                lastError = err;
-                console.warn(`[AI Proxy] Model ${m} failed:`, err?.message || err);
-            }
-        }
-    }
+            const attemptStart = Date.now();
+            const isFallback = triedSummaries.length > 0;
+            const attemptTimeout = Math.min(visionAttemptCapMs, remainingMs);
 
-    // Fallback to server-side Google Gemini API key (never exposed to browser)
-    if (geminiKey) {
-        const geminiFallbackNote = triedOpenRouter
-            ? [visionFallbackNote, 'Primary AI models timed out or throttled — completed cleanly via direct Gemini fallback.'].filter(Boolean).join(' ')
-            : visionFallbackNote;
-        for (const gm of ['gemini-2.0-flash', 'gemini-1.5-flash']) {
-            throwIfCancelled();
-            const remainingMs = deadlineAt - Date.now();
-            if (remainingMs < 2500) break;
-            const controller = new AbortController();
-            const timerId = setTimeout(() => controller.abort(), Math.min(perAttemptTimeout, remainingMs));
-            const onExternalAbort = () => controller.abort();
-            if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
             try {
-                const parts = [{ text: systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt }];
-                attachments.forEach(att => {
-                    parts.push({ inline_data: { mime_type: att.detectedMime, data: att.cleanBase64 } });
+                const resObj = await runOpenRouterAttempt(m, Boolean(jsonMode), attemptTimeout, useImagesFlag);
+                const latencyMs = Date.now() - attemptStart;
+                const logStatus = resObj.wasRepaired ? 'repaired_json' : (isFallback ? 'fallback' : 'success');
+                logAiRequest({
+                    taskType,
+                    requestedModel: explicitRequestedFree || (useImagesFlag ? 'auto:vision' : defaultModel),
+                    usedModel: m,
+                    provider: 'openrouter',
+                    status: logStatus,
+                    httpStatus: 200,
+                    latencyMs,
+                    promptChars: promptCharCount,
+                    responseChars: resObj.text.length,
+                    usedFallback: isFallback,
+                    requestPreview: reqPreview,
+                    responsePreview: resObj.text.slice(0, 480),
                 });
-                const response = await fetch(
-                    `https://generativelanguage.googleapis.com/v1beta/models/${gm}:generateContent?key=${encodeURIComponent(geminiKey)}`,
-                    {
-                        method: 'POST',
-                        signal: controller.signal,
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            contents: [{ parts }],
-                            generationConfig: {
-                                temperature: temperature ?? (jsonMode ? 0.2 : 0.7),
-                                maxOutputTokens: clampedMaxTokens,
-                                ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
-                            },
-                        }),
-                    }
-                );
-                clearTimeout(timerId);
-                if (response.ok) {
-                    const data = await response.json();
-                    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-                    const text = jsonMode
-                        ? String(rawText).replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
-                        : cleanAIOutput(rawText);
-                    if (text) {
+                const combinedNote = [visionFallbackNote, notePrefix].filter(Boolean).join(' ');
+                return {
+                    text: resObj.text,
+                    model: m,
+                    provider: 'openrouter',
+                    ...(isFallback ? { usedFallback: true } : {}),
+                    ...(combinedNote ? { fallbackNote: combinedNote } : {}),
+                };
+            } catch (err) {
+                if (signal?.aborted || err?.name === 'AbortError') throw err;
+
+                // 1. Handle HTTP 400 when a free model rejects response_format: { type: 'json_object' }
+                const shouldRetryWithoutJsonMode = Boolean(jsonMode) && err?.status === 400 && /response_format|json_object|json/i.test(String(err?.rawBody || err?.message));
+                if (shouldRetryWithoutJsonMode && (deadlineAt - Date.now()) >= 3500) {
+                    try {
+                        const resObj = await runOpenRouterAttempt(m, false, Math.min(visionAttemptCapMs, deadlineAt - Date.now()), useImagesFlag);
+                        const latencyMs = Date.now() - attemptStart;
+                        logAiRequest({
+                            taskType,
+                            requestedModel: explicitRequestedFree || defaultModel,
+                            usedModel: m,
+                            provider: 'openrouter',
+                            status: resObj.wasRepaired ? 'repaired_json' : (isFallback ? 'fallback' : 'success'),
+                            httpStatus: 200,
+                            latencyMs,
+                            promptChars: promptCharCount,
+                            responseChars: resObj.text.length,
+                            usedFallback: isFallback,
+                            requestPreview: reqPreview,
+                            responsePreview: resObj.text.slice(0, 480),
+                        });
+                        const combinedNote = [visionFallbackNote, notePrefix].filter(Boolean).join(' ');
                         return {
-                            text,
-                            model: gm,
-                            provider: 'gemini',
-                            ...(triedOpenRouter ? { usedFallback: true } : {}),
-                            ...(geminiFallbackNote ? { fallbackNote: geminiFallbackNote } : {}),
+                            text: resObj.text,
+                            model: m,
+                            provider: 'openrouter',
+                            ...(isFallback ? { usedFallback: true } : {}),
+                            ...(combinedNote ? { fallbackNote: combinedNote } : {}),
                         };
+                    } catch (retryErr) {
+                        if (signal?.aborted || retryErr?.name === 'AbortError') throw retryErr;
+                        err = retryErr;
                     }
                 }
-            } catch (geminiErr) {
-                clearTimeout(timerId);
-                if (signal?.aborted) throw geminiErr;
-                lastError = geminiErr;
-                console.warn(`[AI Proxy] Gemini fallback (${gm}) failed:`, geminiErr?.message || geminiErr);
-            } finally {
-                if (signal) signal.removeEventListener('abort', onExternalAbort);
+
+                // 2. Smart HTTP 429 handling: immediately fail over across distinct providers (0ms sleep) instead of blocking on throttled upstream
+                if (err?.status === 429) {
+                    if (upstream !== 'openrouter') rateLimitedProviders.add(upstream);
+                    const hasAlternativeUntried = modelsList.slice(idx + 1).some(nxt => !rateLimitedProviders.has(getUpstreamProvider(nxt)));
+                    if (!hasAlternativeUntried && (deadlineAt - Date.now()) >= 9000) {
+                        const backoffMs = Math.min(1800, err.retryAfterMs || 900);
+                        console.warn(`[AI Proxy] Free model ${m} rate-limited (429) with no untested providers left; retrying after ${backoffMs}ms...`);
+                        await sleepWithSignal(backoffMs, signal);
+                        if ((deadlineAt - Date.now()) >= 4000) {
+                            try {
+                                const resObj = await runOpenRouterAttempt(m, Boolean(jsonMode), Math.min(visionAttemptCapMs, deadlineAt - Date.now()), useImagesFlag);
+                                const latencyMs = Date.now() - attemptStart;
+                                logAiRequest({
+                                    taskType,
+                                    requestedModel: explicitRequestedFree || defaultModel,
+                                    usedModel: m,
+                                    provider: 'openrouter',
+                                    status: resObj.wasRepaired ? 'repaired_json' : (isFallback ? 'fallback' : 'success'),
+                                    httpStatus: 200,
+                                    latencyMs,
+                                    promptChars: promptCharCount,
+                                    responseChars: resObj.text.length,
+                                    usedFallback: isFallback,
+                                    requestPreview: reqPreview,
+                                    responsePreview: resObj.text.slice(0, 480),
+                                });
+                                const combinedNote = [visionFallbackNote, notePrefix].filter(Boolean).join(' ');
+                                return {
+                                    text: resObj.text,
+                                    model: m,
+                                    provider: 'openrouter',
+                                    ...(isFallback ? { usedFallback: true } : {}),
+                                    ...(combinedNote ? { fallbackNote: combinedNote } : {}),
+                                };
+                            } catch (rateRetryErr) {
+                                if (signal?.aborted || rateRetryErr?.name === 'AbortError') throw rateRetryErr;
+                                err = rateRetryErr;
+                            }
+                        }
+                    }
+                }
+
+                lastError = err;
+                triedSummaries.push(`${m} (${err?.status || (err?.isSchemaFailure ? 'invalid-json' : 'err')})`);
+                console.warn(`[AI Proxy] Free model ${m} failed (${err?.status || 'err'}):`, err?.message || err);
+                logAiRequest({
+                    taskType,
+                    requestedModel: explicitRequestedFree || defaultModel,
+                    usedModel: m,
+                    provider: 'openrouter',
+                    status: err?.status === 429 ? 'rate_limited' : 'error',
+                    httpStatus: err?.status || null,
+                    latencyMs: Date.now() - attemptStart,
+                    promptChars: promptCharCount,
+                    errorMessage: err?.message || 'Unknown error',
+                    requestPreview: reqPreview,
+                });
             }
         }
+        return null;
+    };
+
+    const primaryResult = await runCascade(candidateModels, hasImages);
+    if (primaryResult) return primaryResult;
+
+    // 3. Automatic Vision-to-Text Failover: if Vision endpoints hit 429/failed AND readable prompt text exists, run Free Text AI pool
+    const strippedPromptLen = String(prompt || '').replace(/\s+/g, '').length;
+    if (hasImages && strippedPromptLen >= 350 && (deadlineAt - Date.now()) >= 5000) {
+        console.warn('[AI Proxy] Vision free pool unavailable — escalating to Free Text AI models using extracted document text.');
+        const textOnlyCandidates = Array.from(new Set([
+            'nvidia/nemotron-3.5-lightning:free',
+            'openrouter/free',
+            'nvidia/nemotron-3-ultra-550b-a55b:free',
+            'recursive/flint-v1.1:free',
+            'baidu/ernie-5.5-flash-preview:free',
+            'scaledown/toolcall:free',
+            ...TEXT_FREE_MODEL_ORDER,
+        ].filter(m => isExplicitFreeModelId(m) && (!rateLimitedProviders.has(getUpstreamProvider(m)) || m === 'openrouter/free'))));
+
+        const textFallbackResult = await runCascade(
+            textOnlyCandidates,
+            false,
+            'Vision AI endpoints were temporarily rate-limited; completed smoothly via Free Text AI using extracted document text.'
+        );
+        if (textFallbackResult) return textFallbackResult;
     }
 
-    throw lastError || new Error('AI service is not configured. Configure OpenRouter in Admin > Settings or set GEMINI_API_KEY on the server.');
+    const summaryErr = new Error(
+        triedSummaries.length > 0
+            ? `Free OpenRouter models temporarily unavailable (${triedSummaries.slice(0, 4).join(', ')}). ${lastError?.message || 'Please retry shortly.'}`
+            : (lastError?.message || 'All free OpenRouter AI models failed or rate-limited. Please retry in a few seconds or switch free models.')
+    );
+    throw summaryErr;
 }
 
 
@@ -1717,10 +2041,17 @@ async function ensureBookingTransactionsSchema() {
         try {
             await pool.query("ALTER TABLE booking_transactions MODIFY COLUMN id BIGINT AUTO_INCREMENT");
         } catch(e) { /* already BIGINT */ }
-        // Add missing recorded_by column if upgrading existing table
+        // Add missing recorded_by and invoice_id columns if upgrading existing table
         try {
-            await pool.query("ALTER TABLE booking_transactions ADD COLUMN IF NOT EXISTS recorded_by VARCHAR(255) DEFAULT NULL");
-        } catch(e) { /* already exists or DB doesn't support IF NOT EXISTS */ }
+            const [recCols] = await pool.query("SHOW COLUMNS FROM booking_transactions LIKE 'recorded_by'");
+            if (recCols.length === 0) {
+                await pool.query("ALTER TABLE booking_transactions ADD COLUMN recorded_by VARCHAR(255) DEFAULT NULL");
+            }
+            const [invCols] = await pool.query("SHOW COLUMNS FROM booking_transactions LIKE 'invoice_id'");
+            if (invCols.length === 0) {
+                await pool.query("ALTER TABLE booking_transactions ADD COLUMN invoice_id VARCHAR(255) DEFAULT NULL");
+            }
+        } catch(e) { console.warn('[BookingTransactions Migration] Column check warning:', e.message); }
         console.log('[BookingTransactions Migration] Schema ensured.');
     } catch (err) {
         console.error('[BookingTransactions Migration] Failed:', err.message);
@@ -2642,12 +2973,28 @@ async function ensureInvoiceCustomFields() {
             await pool.query("ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS hsn_sac VARCHAR(50) DEFAULT '996601'");
             await pool.query("ALTER TABLE invoice_items ALTER COLUMN hsn_sac SET DEFAULT '996601'");
         } catch(e) { /* already exists */ }
+        // Add paid_at, void_reason, voided_at columns safely on invoices
+        const extraInvCols = [
+            ['paid_at', 'DATETIME DEFAULT NULL'],
+            ['void_reason', 'TEXT DEFAULT NULL'],
+            ['voided_at', 'DATETIME DEFAULT NULL']
+        ];
+        for (const [colName, colDef] of extraInvCols) {
+            try {
+                const [existingCol] = await pool.query(`SHOW COLUMNS FROM invoices LIKE '${colName}'`);
+                if (existingCol.length === 0) {
+                    await pool.query(`ALTER TABLE invoices ADD COLUMN \`${colName}\` ${colDef}`);
+                }
+            } catch (colErr) {
+                console.warn(`[Invoice Schema] Column ${colName} check note:`, colErr.message);
+            }
+        }
         console.log('[InvoiceCustomFields Migration] Table and columns ensured.');
     } catch (err) {
         console.error('[InvoiceCustomFields Migration] Failed:', err.message);
     }
 }
-ensureInvoiceCustomFields();
+const invoiceSchemaReadyPromise = ensureInvoiceCustomFields();
 
 // Ensure tasks table has category column
 // Ensure tasks table has category column
@@ -3522,7 +3869,7 @@ app.get('/api/audit-trail', authMiddleware, async (req, res) => {
             [
                 entity_type,
                 entity_id,
-                entity_type === 'lead' ? 'Leads' : 'Bookings',
+                entity_type === 'lead' ? 'Leads' : entity_type === 'invoice' ? 'invoices' : 'Bookings',
                 `%${entity_id}%`
             ]
         );
@@ -4228,6 +4575,15 @@ function verifyCustomerAuth(req) {
 }
 
 // ── CUSTOMER PORTAL PRINTABLE invoice pdf GENERATION ──
+function escapeHtmlSafe(val) {
+    return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 app.get('/api/customer/bookings/:id/invoice/print', async (req, res) => {
     const cust = verifyCustomerAuth(req);
     if (!cust) return res.status(401).send('<h1>Unauthorized</h1>');
@@ -4241,71 +4597,115 @@ app.get('/api/customer/bookings/:id/invoice/print', async (req, res) => {
         const booking = bookingRows[0];
 
         const [invoiceRows] = await pool.query(
-            'SELECT * FROM invoices WHERE booking_id = ?',
+            "SELECT * FROM invoices WHERE booking_id = ? AND status != 'Void' ORDER BY (invoice_no IS NOT NULL) DESC, created_at DESC LIMIT 1",
             [booking.id]
         );
-        
+
+        // Load company settings from settings table for accurate billed-by details
+        let coSettings = {};
+        try {
+            const [sRows] = await pool.query("SELECT setting_key, setting_value FROM settings WHERE setting_key LIKE 'company.%'");
+            sRows.forEach(r => {
+                const k = r.setting_key.replace('company.', '');
+                try { coSettings[k] = JSON.parse(r.setting_value); } catch { coSettings[k] = r.setting_value; }
+            });
+        } catch (_) {}
+
         let invoice = invoiceRows[0];
         let items = [];
+        let customFields = [];
         if (invoice) {
             const [itemRows] = await pool.query(
-                'SELECT * FROM invoice_items WHERE invoice_id = ?',
+                'SELECT * FROM invoice_items WHERE invoice_id = ? ORDER BY id ASC',
                 [invoice.id]
             );
             items = itemRows;
+            try {
+                const [cfRows] = await pool.query(
+                    'SELECT * FROM invoice_custom_fields WHERE invoice_id = ? ORDER BY sort_order ASC, id ASC',
+                    [invoice.id]
+                );
+                customFields = cfRows;
+            } catch (_) {}
         } else {
-            // fallback mock invoice if none generated yet
+            // Accurate 5% GST-inclusive fallback if formal invoice hasn't been generated yet
+            const grossTotal = Number(booking.total_price || 0);
+            const taxableBase = Number((grossTotal / 1.05).toFixed(2));
+            const taxTotal = Number((grossTotal - taxableBase).toFixed(2));
             invoice = {
-                id: `INV-${booking.booking_number}`,
+                id: `INV-${booking.booking_number || booking.id.slice(0, 6).toUpperCase()}`,
+                invoice_no: null,
+                document_type: 'Proforma',
+                is_gst: 1,
+                gst_type: 'CGST_SGST',
+                place_of_supply: 'Maharashtra',
+                place_of_supply_code: '27',
+                reverse_charge: 'No',
                 issue_date: booking.created_at || new Date(),
-                due_date: new Date(new Date().setDate(new Date().getDate() + 7)),
+                due_date: new Date(Date.now() + 7 * 86400000),
                 client_name: booking.customer_name,
                 email: booking.customer_email,
+                phone: booking.customer_phone,
                 address: booking.residential_address || 'Customer Residence',
-                subtotal: booking.total_price * 0.95,
-                discount: booking.coupon_discount_amount || 0.00,
-                tax_total: booking.total_price * 0.05,
-                total_amount: booking.total_price,
-                status: 'Issued',
-                payment_status: booking.payment_status === 'paid' ? 'Paid' : 'Partial'
+                subtotal: taxableBase,
+                discount: Number(booking.coupon_discount_amount || 0),
+                tax_total: taxTotal,
+                total_amount: grossTotal,
+                amount_paid: 0,
+                advance_received: 0,
+                balance_due: grossTotal,
+                status: 'Proforma',
+                payment_status: booking.payment_status === 'paid' ? 'Paid' : booking.payment_status === 'deposit' ? 'Partially Paid' : 'Unpaid'
             };
             items = [
                 {
                     description: `Tour Package: ${booking.package_name || booking.title}`,
+                    hsn_sac: '998555',
                     quantity: 1,
-                    unit_price: booking.total_price,
+                    total_days_km: booking.duration_days ? `${booking.duration_days} Days` : '1',
+                    unit_price: taxableBase,
                     tax_rate: 5,
-                    tax_amount: booking.total_price * 0.05,
-                    total: booking.total_price
+                    tax_amount: taxTotal,
+                    total: grossTotal
                 }
             ];
         }
+
+        const docTitle = invoice.document_type === 'CreditNote' ? 'CREDIT NOTE' : invoice.document_type === 'Proforma' ? 'PROFORMA INVOICE' : invoice.document_type === 'Quotation' ? 'QUOTATION' : (Number(invoice.is_gst) === 0 ? 'RETAIL INVOICE' : 'TAX INVOICE');
+        const displayNo = invoice.invoice_no || `#${String(invoice.id).slice(0, 12).toUpperCase()}`;
+        const isGst = Number(invoice.is_gst ?? 1) === 1;
+        const isIgst = invoice.gst_type === 'IGST';
+        const taxTotalNum = Number(invoice.tax_total || 0);
+        const totalNum = Number(invoice.total_amount || 0);
+        const paidNum = Number(invoice.amount_paid || 0) + Number(invoice.advance_received || 0);
+        const balanceNum = Math.max(0, Number(invoice.balance_due !== undefined && invoice.balance_due !== null ? invoice.balance_due : (totalNum - paidNum)));
 
         return res.send(`
             <!DOCTYPE html>
             <html>
             <head>
-                <title>Invoice - ${invoice.id}</title>
+                <title>${escapeHtmlSafe(docTitle)} - ${escapeHtmlSafe(displayNo)}</title>
                 <style>
-                    body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; color: #333; margin: 40px; }
-                    .invoice-box { max-width: 800px; margin: auto; border: 1px solid #eee; padding: 30px; border-radius: 12px; box-shadow: 0 4px 8px rgba(0,0,0,0.05); }
-                    .header-table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
-                    .header-logo { font-size: 24px; font-weight: bold; color: #2D6A4F; }
-                    .header-title { font-size: 22px; text-align: right; color: #C9732A; text-transform: uppercase; font-weight: 800; }
-                    .details-table { width: 100%; border-collapse: collapse; margin-bottom: 30px; }
-                    .details-table td { width: 50%; vertical-align: top; font-size: 13px; line-height: 1.6; }
-                    .item-table { width: 100%; border-collapse: collapse; text-align: left; margin-bottom: 30px; }
-                    .item-table th { background: #F4F7F6; padding: 12px; font-size: 12px; font-weight: bold; text-transform: uppercase; border-bottom: 2px solid #EDE8DF; }
-                    .item-table td { padding: 12px; font-size: 13px; border-bottom: 1px solid #eee; }
-                    .totals-table { width: 40%; margin-left: auto; border-collapse: collapse; font-size: 13px; }
-                    .totals-table td { padding: 6px 12px; }
-                    .totals-table tr.grand-total { font-weight: bold; font-size: 15px; color: #2D6A4F; border-top: 2px solid #2D6A4F; }
-                    .footer { text-align: center; margin-top: 40px; font-size: 11px; color: #999; border-top: 1px solid #eee; padding-top: 20px; }
-                    .no-print-btn { display: block; margin: 0 auto 20px auto; padding: 10px 20px; background: #2D6A4F; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; text-align: center; max-width: 150px; }
+                    body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; color: #1e293b; margin: 32px; background: #fff; }
+                    .invoice-box { max-width: 840px; margin: auto; border: 1px solid #e2e8f0; padding: 32px; border-radius: 14px; }
+                    .header-table { width: 100%; border-collapse: collapse; margin-bottom: 20px; border-bottom: 2px solid #f26222; padding-bottom: 14px; }
+                    .header-logo { font-size: 22px; font-weight: 900; color: #091C3B; }
+                    .header-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+                    .header-title { font-size: 20px; text-align: right; color: #F26222; text-transform: uppercase; font-weight: 900; }
+                    .details-table { width: 100%; border-collapse: collapse; margin-bottom: 24px; }
+                    .details-table td { width: 50%; vertical-align: top; font-size: 12.5px; line-height: 1.65; }
+                    .item-table { width: 100%; border-collapse: collapse; text-align: left; margin-bottom: 24px; }
+                    .item-table th { background: #091C3B; color: #fff; padding: 10px; font-size: 11px; font-weight: bold; text-transform: uppercase; }
+                    .item-table td { padding: 10px; font-size: 12.5px; border-bottom: 1px solid #e2e8f0; }
+                    .totals-table { width: 46%; margin-left: auto; border-collapse: collapse; font-size: 12.5px; }
+                    .totals-table td { padding: 5px 10px; }
+                    .totals-table tr.grand-total { font-weight: 900; font-size: 15px; color: #091C3B; border-top: 2px solid #091C3B; }
+                    .footer { text-align: center; margin-top: 32px; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 16px; }
+                    .no-print-btn { display: block; margin: 0 auto 20px auto; padding: 10px 22px; background: #091C3B; color: white; border: none; border-radius: 8px; font-weight: bold; cursor: pointer; }
                     @media print {
                         .no-print-btn { display: none; }
                         body { margin: 0; }
-                        .invoice-box { border: none; box-shadow: none; padding: 0; }
+                        .invoice-box { border: none; padding: 0; }
                     }
                 </style>
             </head>
@@ -4314,38 +4714,45 @@ app.get('/api/customer/bookings/:id/invoice/print', async (req, res) => {
                 <div class="invoice-box">
                     <table class="header-table">
                         <tr>
-                            <td class="header-logo">SHRAWELLO Travel Hub</td>
-                            <td class="header-title">Invoice</td>
+                            <td>
+                                <div class="header-logo">${escapeHtmlSafe(coSettings.companyName || 'SHRAWELLO Travel Hub and Events LLP')}</div>
+                                <div class="header-sub">GSTIN: ${escapeHtmlSafe(coSettings.gstNumber || '27AFXFS7018E1ZH')} · ${escapeHtmlSafe(coSettings.email || 'hello@shrawello.com')} · ${escapeHtmlSafe(coSettings.phone || '+91 80109 55675')}</div>
+                            </td>
+                            <td class="header-title">
+                                ${escapeHtmlSafe(docTitle)}
+                                <div style="font-size: 11px; color: #64748b; font-weight: 600; margin-top: 3px;">ORIGINAL FOR RECIPIENT</div>
+                            </td>
                         </tr>
                     </table>
                     <table class="details-table">
                         <tr>
                             <td>
                                 <strong>Billed By:</strong><br>
-                                Shrawello Travel Hub Pvt Ltd<br>
-                                GSTIN: 27AAAAA1111A1Z1<br>
-                                Mumbai, Maharashtra, India<br>
-                                support@shrawellotours.com
+                                ${escapeHtmlSafe(coSettings.companyName || 'SHRAWELLO Travel Hub and Events LLP')}<br>
+                                ${escapeHtmlSafe(coSettings.registeredAddress || 'Pimpri Chinchwad, Pune, Maharashtra - 411062').replace(/\n/g, '<br>')}<br>
+                                <strong>GSTIN:</strong> ${escapeHtmlSafe(coSettings.gstNumber || '27AFXFS7018E1ZH')}
                             </td>
                             <td style="text-align: right;">
-                                <strong>Invoice No:</strong> #${invoice.id}<br>
-                                <strong>Date:</strong> ${new Date(invoice.issue_date).toLocaleDateString()}<br>
-                                <strong>Due Date:</strong> ${new Date(invoice.due_date).toLocaleDateString()}<br>
-                                <strong>Booking ID:</strong> #${booking.id}
+                                <strong>Document No:</strong> ${escapeHtmlSafe(displayNo)}<br>
+                                <strong>Issue Date:</strong> ${escapeHtmlSafe(formatYMD(invoice.issue_date) || new Date().toISOString().split('T')[0])}<br>
+                                ${invoice.due_date ? `<strong>Due Date:</strong> ${escapeHtmlSafe(formatYMD(invoice.due_date))}<br>` : ''}
+                                <strong>Place of Supply:</strong> ${escapeHtmlSafe(invoice.place_of_supply || 'Maharashtra')} (${escapeHtmlSafe(invoice.place_of_supply_code || '27')})<br>
+                                <strong>Reverse Charge:</strong> ${escapeHtmlSafe(invoice.reverse_charge || 'No')}
                             </td>
                         </tr>
                         <tr>
-                            <td style="padding-top: 15px;">
+                            <td style="padding-top: 14px;">
                                 <strong>Billed To:</strong><br>
-                                ${invoice.client_name}<br>
-                                ${invoice.email}<br>
-                                ${invoice.address}
+                                ${escapeHtmlSafe(invoice.client_name || booking.customer_name)}<br>
+                                ${invoice.client_gst ? `<strong>Client GSTIN:</strong> ${escapeHtmlSafe(invoice.client_gst)}<br>` : ''}
+                                ${invoice.email ? `${escapeHtmlSafe(invoice.email)}<br>` : ''}
+                                ${escapeHtmlSafe(invoice.address || booking.residential_address || '')}
                             </td>
-                            <td style="text-align: right; padding-top: 15px;">
+                            <td style="text-align: right; padding-top: 14px;">
                                 <strong>Travel Details:</strong><br>
-                                Destination: ${booking.destination || booking.title}<br>
-                                Date: ${new Date(booking.booking_date).toLocaleDateString()}<br>
-                                Persons: ${booking.pax_count || 1}
+                                ${escapeHtmlSafe(booking.title || booking.package_name || 'Tour Service')}<br>
+                                ${invoice.travel_dates ? `Dates: ${escapeHtmlSafe(invoice.travel_dates)}<br>` : (booking.booking_date ? `Date: ${escapeHtmlSafe(formatYMD(booking.booking_date))}<br>` : '')}
+                                Payment Status: <strong>${escapeHtmlSafe(invoice.payment_status || 'Unpaid')}</strong>
                             </td>
                         </tr>
                     </table>
@@ -4353,19 +4760,21 @@ app.get('/api/customer/bookings/:id/invoice/print', async (req, res) => {
                         <thead>
                             <tr>
                                 <th>Description</th>
-                                <th style="text-align: center;">Qty</th>
-                                <th style="text-align: right;">Unit Price</th>
-                                <th style="text-align: right;">GST Rate</th>
+                                ${isGst ? '<th style="text-align: center;">SAC</th>' : ''}
+                                <th style="text-align: center;">Qty / Days</th>
+                                <th style="text-align: right;">Rate</th>
+                                ${isGst ? '<th style="text-align: right;">GST</th>' : ''}
                                 <th style="text-align: right;">Amount</th>
                             </tr>
                         </thead>
                         <tbody>
                             ${items.map(item => `
                                 <tr>
-                                    <td>${item.description}</td>
-                                    <td style="text-align: center;">${item.quantity || 1}</td>
+                                    <td>${escapeHtmlSafe(item.description).replace(/\n/g, '<br>')}</td>
+                                    ${isGst ? `<td style="text-align: center;">${escapeHtmlSafe(item.hsn_sac || '996601')}</td>` : ''}
+                                    <td style="text-align: center;">${escapeHtmlSafe(item.quantity || 1)} · ${escapeHtmlSafe(item.total_days_km || '1')}</td>
                                     <td style="text-align: right;">₹${Number(item.unit_price || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
-                                    <td style="text-align: right;">${item.tax_rate || 5}%</td>
+                                    ${isGst ? `<td style="text-align: right;">${Number(item.tax_rate || 0)}% (₹${Number(item.tax_amount || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})})</td>` : ''}
                                     <td style="text-align: right;">₹${Number(item.total || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
                                 </tr>
                             `).join('')}
@@ -4373,25 +4782,35 @@ app.get('/api/customer/bookings/:id/invoice/print', async (req, res) => {
                     </table>
                     <table class="totals-table">
                         <tr>
-                            <td>Subtotal:</td>
+                            <td>Taxable Subtotal:</td>
                             <td style="text-align: right;">₹${Number(invoice.subtotal || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
                         </tr>
-                        <tr>
-                            <td>Discount:</td>
-                            <td style="text-align: right; color: green;">-₹${Number(invoice.discount || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
-                        </tr>
-                        <tr>
-                            <td>GST Tax:</td>
-                            <td style="text-align: right;">₹${Number(invoice.tax_total || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
-                        </tr>
+                        ${Number(invoice.driver_stay_allowance || 0) > 0 ? `<tr><td>Driver Allowance:</td><td style="text-align: right;">₹${Number(invoice.driver_stay_allowance).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td></tr>` : ''}
+                        ${Number(invoice.extra_km_charges || 0) > 0 ? `<tr><td>Toll/Parking/Permit:</td><td style="text-align: right;">₹${Number(invoice.extra_km_charges).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td></tr>` : ''}
+                        ${Number(invoice.extra_hrs_charges || 0) > 0 ? `<tr><td>Extra Km/Hr Charges:</td><td style="text-align: right;">₹${Number(invoice.extra_hrs_charges).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td></tr>` : ''}
+                        ${customFields.map(cf => `<tr><td>${escapeHtmlSafe(cf.label || 'Adjustment')}:</td><td style="text-align: right;">${cf.is_deduction ? '-' : '+'}₹${Number(cf.amount || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td></tr>`).join('')}
+                        ${Number(invoice.discount || 0) > 0 ? `<tr><td>Discount:</td><td style="text-align: right; color: green;">-₹${Number(invoice.discount || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td></tr>` : ''}
+                        ${isGst && taxTotalNum > 0 ? (isIgst
+                            ? `<tr><td>IGST:</td><td style="text-align: right;">₹${taxTotalNum.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td></tr>`
+                            : `<tr><td>CGST:</td><td style="text-align: right;">₹${(taxTotalNum / 2).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td></tr>
+                               <tr><td>SGST:</td><td style="text-align: right;">₹${(taxTotalNum / 2).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td></tr>`
+                        ) : ''}
                         <tr class="grand-total">
                             <td>Total:</td>
-                            <td style="text-align: right;">₹${Number(invoice.total_amount || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+                            <td style="text-align: right;">₹${totalNum.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+                        </tr>
+                        <tr>
+                            <td style="color: #059669;">Paid / Advance:</td>
+                            <td style="text-align: right; color: #059669;">₹${paidNum.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Balance Due:</strong></td>
+                            <td style="text-align: right;"><strong>₹${balanceNum.toLocaleString('en-IN', {minimumFractionDigits: 2})}</strong></td>
                         </tr>
                     </table>
                     <div class="footer">
-                        Thank you for booking your adventure with Shrawello Travel Hub!<br>
-                        This is a computer-generated invoice and does not require a physical signature.
+                        Thank you for choosing ${escapeHtmlSafe(coSettings.companyName || 'SHRAWELLO Travel Hub')}!<br>
+                        This is a computer-generated GST document and does not require a physical signature.
                     </div>
                 </div>
                 <script>
@@ -6289,13 +6708,14 @@ ${testimonialsContext || '- "Shrawello arranged a dedicated Innova Crysta throug
     }
 });
 
-// ─── Authenticated Staff AI Proxy (OpenRouter / Server Gemini) ───
+// ─── Authenticated Staff AI Proxy (Strict Free OpenRouter Models Only) ───
 app.post('/api/ai/complete', authMiddleware, async (req, res) => {
     try {
         const {
             prompt,
             systemPrompt = '',
             model = '',
+            taskType = 'completion',
             jsonMode = false,
             temperature,
             maxTokens,
@@ -6326,6 +6746,7 @@ app.post('/api/ai/complete', authMiddleware, async (req, res) => {
                 prompt: prompt.trim(),
                 systemPrompt: typeof systemPrompt === 'string' ? systemPrompt : '',
                 model: typeof model === 'string' ? model : '',
+                taskType: typeof taskType === 'string' ? taskType : 'completion',
                 jsonMode: Boolean(jsonMode),
                 temperature: typeof temperature === 'number' ? temperature : undefined,
                 maxTokens: typeof maxTokens === 'number' ? maxTokens : 3500,
@@ -6345,10 +6766,167 @@ app.post('/api/ai/complete', authMiddleware, async (req, res) => {
         if (err?.name === 'AbortError' && res.writableEnded === false && res.closed) {
             return;
         }
+        const status = err?.isPolicyViolation || err?.status === 400 ? 400 : 503;
         console.error('[AI Proxy /api/ai/complete] Error:', err?.message || err);
-        return res.status(503).json({
-            error: err?.message || 'AI service unavailable. Please check OpenRouter / Gemini configuration in Settings.',
+        return res.status(status).json({
+            error: err?.message || 'Free OpenRouter AI service unavailable. Please check OpenRouter configuration in Settings.',
         });
+    }
+});
+
+// ─── List Free-Only OpenRouter Models ───
+app.get('/api/ai/free-models', authMiddleware, async (req, res) => {
+    try {
+        const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+        const config = await getOpenRouterConfig();
+        const models = await getLiveFreeOpenRouterModels(forceRefresh);
+        return res.json({
+            policy: 'free-only',
+            defaultModel: config.defaultModel,
+            configured: Boolean(config.apiKey || process.env.OPENROUTER_API_KEY),
+            models,
+            curated: OPENROUTER_FREE_MODELS,
+        });
+    } catch (err) {
+        return res.json({
+            policy: 'free-only',
+            defaultModel: DEFAULT_FREE_MODEL,
+            configured: false,
+            models: OPENROUTER_FREE_MODELS,
+            curated: OPENROUTER_FREE_MODELS,
+            warning: err?.message,
+        });
+    }
+});
+
+// ─── View Recent AI Request/Response Audit Logs ───
+app.get('/api/ai/logs', authMiddleware, async (req, res) => {
+    try {
+        const limit = Math.min(Math.max(Number(req.query.limit) || 40, 1), 100);
+        const [rows] = await pool.query(
+            `SELECT id, task_type, requested_model, used_model, provider, status, http_status, latency_ms, prompt_chars, response_chars, used_fallback, error_message, request_preview, response_preview, created_at
+             FROM ai_request_logs ORDER BY created_at DESC LIMIT ?`,
+            [limit]
+        );
+        const [stats] = await pool.query(
+            `SELECT used_model, COUNT(*) AS total_calls,
+                    SUM(CASE WHEN status IN ('success','repaired_json','fallback') THEN 1 ELSE 0 END) AS ok_calls,
+                    SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limited_calls,
+                    ROUND(AVG(CASE WHEN latency_ms > 0 THEN latency_ms ELSE NULL END)) AS avg_latency_ms
+             FROM ai_request_logs
+             WHERE used_model IS NOT NULL
+             GROUP BY used_model
+             ORDER BY total_calls DESC`
+        );
+        return res.json({ logs: rows, stats });
+    } catch (err) {
+        return res.status(500).json({ error: err?.message || 'Failed to load AI request logs.' });
+    }
+});
+
+// ─── Benchmark Candidate Free OpenRouter Structured-Output Models ───
+app.post('/api/ai/benchmark', authMiddleware, async (req, res) => {
+    try {
+        const requestedList = Array.isArray(req.body?.models) && req.body.models.length > 0
+            ? req.body.models.map(m => String(m || '').trim()).filter(Boolean)
+            : BENCHMARK_DEFAULT_MODELS;
+
+        const invalidModels = requestedList.filter(m => !isExplicitFreeModelId(m));
+        if (invalidModels.length > 0) {
+            return res.status(400).json({
+                error: `Only free OpenRouter models (:free or openrouter/free) may be benchmarked. Blocked: ${invalidModels.join(', ')}`,
+            });
+        }
+
+        const uniqueTargets = Array.from(new Set(requestedList)).slice(0, 6);
+        const benchmarkPrompt = `Return ONLY valid raw JSON matching this schema:
+{
+  "title": "string",
+  "days": [
+    { "day": 1, "role": "arrival", "startCity": "Varanasi Airport", "endCity": "Varanasi", "overnightCity": "Varanasi", "hotel": "Selected 3-Star Hotel" }
+  ]
+}
+Input: "2N Varanasi trip arriving Varanasi airport Day 1."`;
+
+        const results = [];
+        for (const candidateModel of uniqueTargets) {
+            const startedAt = Date.now();
+            try {
+                // Force single-model benchmark without cascading to siblings so benchmark measures THIS exact model
+                const config = await getOpenRouterConfig();
+                const apiKey = String(config.apiKey || process.env.OPENROUTER_API_KEY || '').trim();
+                if (!apiKey) {
+                    return res.status(400).json({ error: 'OpenRouter API key is not configured.' });
+                }
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 14000);
+                const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+                    method: 'POST',
+                    signal: controller.signal,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${apiKey}`,
+                        'HTTP-Referer': 'https://shrawello.com',
+                        'X-Title': 'Shrawello Travel Hub AI Benchmark',
+                    },
+                    body: JSON.stringify({
+                        model: candidateModel,
+                        messages: [{ role: 'user', content: benchmarkPrompt }],
+                        temperature: 0.1,
+                        max_tokens: 400,
+                    }),
+                });
+                clearTimeout(timer);
+                const latencyMs = Date.now() - startedAt;
+                if (!resp.ok) {
+                    const errTxt = await resp.text().catch(() => '');
+                    logAiRequest({
+                        taskType: 'benchmark',
+                        requestedModel: candidateModel,
+                        usedModel: candidateModel,
+                        status: resp.status === 429 ? 'rate_limited' : 'error',
+                        httpStatus: resp.status,
+                        latencyMs,
+                        errorMessage: errTxt.slice(0, 200),
+                    });
+                    results.push({ model: candidateModel, ok: false, jsonValid: false, latencyMs, httpStatus: resp.status, error: errTxt.slice(0, 140) });
+                    continue;
+                }
+                const data = await resp.json();
+                const rawContent = data?.choices?.[0]?.message?.content || data?.choices?.[0]?.text || '';
+                const parsedCheck = tryExtractAndRepairJson(String(rawContent));
+                let schemaMatch = false;
+                if (parsedCheck.ok) {
+                    try {
+                        const obj = JSON.parse(parsedCheck.cleanText);
+                        schemaMatch = Boolean(obj && Array.isArray(obj.days) && obj.days.length >= 1 && obj.days[0].startCity);
+                    } catch (_) {}
+                }
+                logAiRequest({
+                    taskType: 'benchmark',
+                    requestedModel: candidateModel,
+                    usedModel: candidateModel,
+                    status: parsedCheck.ok ? (parsedCheck.wasRepaired ? 'repaired_json' : 'success') : 'error',
+                    httpStatus: 200,
+                    latencyMs,
+                    responseChars: String(rawContent).length,
+                    responsePreview: String(rawContent).slice(0, 300),
+                });
+                results.push({ model: candidateModel, ok: parsedCheck.ok && schemaMatch, jsonValid: parsedCheck.ok, schemaMatch, latencyMs });
+            } catch (benchErr) {
+                const latencyMs = Date.now() - startedAt;
+                results.push({ model: candidateModel, ok: false, jsonValid: false, latencyMs, error: benchErr?.message || 'Timeout/Error' });
+            }
+        }
+
+        const passing = results.filter(r => r.ok).sort((a, b) => a.latencyMs - b.latencyMs);
+        return res.json({
+            benchmarkedAt: new Date().toISOString(),
+            recommendedModel: passing[0]?.model || DEFAULT_FREE_MODEL,
+            results,
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err?.message || 'Benchmark failed.' });
     }
 });
 
@@ -6526,7 +7104,7 @@ app.post('/api/public/leads', async (req, res) => {
             leadPriority,
             Number(potential_value) || 0,
             leadSource,
-            preferences || null,
+            typeof preferences === 'string' ? preferences : (preferences ? JSON.stringify(preferences) : null),
             avatar_color || 'bg-green-100 text-green-600',
             assigned_to || null,
             whatsapp || phone || null,
@@ -8203,25 +8781,385 @@ function injectPackageStatusFilter(req, res, next) {
 }
 
 // ─── Custom Endpoints ───
+async function requireInvoicesPermission(req, res, action = 'view') {
+    if (!req.user) {
+        res.status(401).json({ error: 'Authentication required' });
+        return false;
+    }
+    if (req.user.role === 'admin' || req.user.role === 'Admin') return true;
+    const { permissions, isAdmin } = await getStaffPermissionsAndScope(req.user);
+    if (isAdmin || permissions?.invoices?.[action]) return true;
+    res.status(403).json({ error: `Unauthorized: You do not have permission to ${action} invoices.` });
+    return false;
+}
+
+function computeInvoicePaymentState(inv, newAmountPaid, totalOverride = null) {
+    const total = Number(totalOverride !== null ? totalOverride : (inv?.total_amount || 0));
+    const advance = Number(inv?.advance_received || 0);
+    const paid = Math.max(0, Number(newAmountPaid || 0));
+    const collected = paid + advance;
+
+    let paymentStatus = 'Unpaid';
+    if (total <= 0) {
+        paymentStatus = collected > 0 ? 'Paid' : 'Unpaid';
+    } else if (collected >= total - 0.5) {
+        paymentStatus = 'Paid';
+    } else if (collected > 0) {
+        paymentStatus = 'Partially Paid';
+    }
+
+    const balanceDue = Math.max(0, Number((total - collected).toFixed(2)));
+    let nextStatus = inv?.status || 'Draft';
+    if (nextStatus !== 'Void' && nextStatus !== 'Draft') {
+        nextStatus = paymentStatus === 'Paid' ? 'Paid' : 'Sent';
+    }
+    const paidAt = paymentStatus === 'Paid' ? (inv?.paid_at || new Date()) : null;
+
+    return {
+        amount_paid: paid,
+        balance_due: balanceDue,
+        payment_status: paymentStatus,
+        status: nextStatus,
+        paid_at: paidAt
+    };
+}
+
+async function syncInvoiceFromBookingTransactions(bookingId, connOrPool = pool) {
+    if (!bookingId) return;
+    const [invRows] = await connOrPool.query(
+        "SELECT * FROM invoices WHERE booking_id = ? AND COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice' AND status NOT IN ('Void', 'Draft') ORDER BY (invoice_no IS NOT NULL) DESC, created_at DESC",
+        [bookingId]
+    );
+    if (invRows.length === 0) return;
+
+    const [verifiedTxs] = await connOrPool.query(
+        "SELECT amount, type FROM booking_transactions WHERE booking_id = ? AND status = 'Verified'",
+        [bookingId]
+    );
+    const netPaid = Math.max(0, verifiedTxs.reduce((sum, t) => (
+        sum + (t.type === 'Payment' ? Number(t.amount || 0) : t.type === 'Refund' ? -Number(t.amount || 0) : 0)
+    ), 0));
+
+    for (const inv of invRows) {
+        const advance = Number(inv.advance_received || 0);
+        const appliedPaid = Math.max(0, netPaid - advance);
+        const state = computeInvoicePaymentState(inv, appliedPaid);
+        await connOrPool.query(
+            'UPDATE invoices SET amount_paid = ?, balance_due = ?, payment_status = ?, status = ?, paid_at = ? WHERE id = ?',
+            [state.amount_paid, state.balance_due, state.payment_status, state.status, state.paid_at, inv.id]
+        );
+    }
+}
+
+async function syncInvoiceStatesOnStartup() {
+    try {
+        await invoiceSchemaReadyPromise;
+        const [rows] = await pool.query(
+            "SELECT id, document_type, status, payment_status, total_amount, amount_paid, advance_received, balance_due, paid_at, updated_at, issue_date FROM invoices WHERE status != 'Void'"
+        );
+        let synced = 0;
+        for (const inv of rows) {
+            const docType = inv.document_type || 'Invoice';
+            if (docType === 'CreditNote') continue;
+            const total = Number(inv.total_amount || 0);
+            const adv = Number(inv.advance_received || 0);
+            const paid = Number(inv.amount_paid || 0);
+            const isSettled = inv.status === 'Paid' || inv.payment_status === 'Paid';
+
+            if (isSettled) {
+                const targetPaid = (paid + adv) >= total - 0.5 ? paid : Math.max(0, total - adv);
+                const targetPaidAt = inv.paid_at || inv.updated_at || inv.issue_date || new Date();
+                if (inv.status !== 'Paid' || inv.payment_status !== 'Paid' || Number(inv.balance_due || 0) !== 0 || Math.abs(targetPaid - paid) > 0.01 || !inv.paid_at) {
+                    const nextStatus = inv.status === 'Draft' ? 'Draft' : 'Paid';
+                    await pool.query(
+                        'UPDATE invoices SET status = ?, payment_status = ?, amount_paid = ?, balance_due = 0, paid_at = ? WHERE id = ?',
+                        [nextStatus, 'Paid', targetPaid, targetPaidAt, inv.id]
+                    );
+                    synced++;
+                }
+            }
+        }
+        if (synced > 0) console.log(`[Invoice Sync] Reconciled status & payment_status for ${synced} invoice(s).`);
+    } catch (err) {
+        console.warn('[Invoice Sync] Startup sync skipped:', err.message);
+    }
+}
+syncInvoiceStatesOnStartup();
+
 app.get('/api/invoices/stats', authMiddleware, async (req, res) => {
+    if (!(await requireInvoicesPermission(req, res, 'view'))) return;
     try {
         const [rows] = await pool.query(`
-            SELECT 
-                SUM(total_amount) as totalRevenue,
-                SUM(CASE WHEN payment_status != 'Paid' THEN (total_amount - COALESCE(amount_paid, 0)) ELSE 0 END) as pendingAmount,
-                COUNT(CASE WHEN payment_status = 'Paid' AND MONTH(issue_date) = MONTH(CURRENT_DATE()) AND YEAR(issue_date) = YEAR(CURRENT_DATE()) THEN 1 END) as paidThisMonthCount,
-                SUM(CASE WHEN payment_status = 'Paid' AND MONTH(issue_date) = MONTH(CURRENT_DATE()) AND YEAR(issue_date) = YEAR(CURRENT_DATE()) THEN total_amount ELSE 0 END) as paidThisMonthAmount,
-                SUM(CASE WHEN due_date < CURRENT_DATE() AND payment_status != 'Paid' THEN (total_amount - COALESCE(amount_paid, 0)) ELSE 0 END) as overdueAmount,
-                COUNT(CASE WHEN payment_status IN ('Unpaid', 'Partially Paid') THEN 1 END) as pendingCount,
-                COUNT(CASE WHEN due_date < CURRENT_DATE() AND payment_status != 'Paid' THEN 1 END) as overdueCount,
-                COUNT(*) as totalCount
+            SELECT
+                COALESCE(SUM(CASE WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice' AND status NOT IN ('Draft', 'Void') THEN total_amount ELSE 0 END), 0) as grossTaxInvoiced,
+                COALESCE(SUM(CASE WHEN document_type = 'CreditNote' AND status NOT IN ('Draft', 'Void') THEN total_amount ELSE 0 END), 0) as creditNotesAmount,
+                COALESCE(SUM(CASE WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice' AND status NOT IN ('Draft', 'Void') THEN total_amount ELSE 0 END), 0)
+                  - COALESCE(SUM(CASE WHEN document_type = 'CreditNote' AND status NOT IN ('Draft', 'Void') THEN total_amount ELSE 0 END), 0) as totalRevenue,
+                COALESCE(SUM(CASE
+                    WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice'
+                     AND status NOT IN ('Draft', 'Void', 'Paid')
+                     AND payment_status != 'Paid'
+                    THEN GREATEST(0, total_amount - COALESCE(amount_paid, 0) - COALESCE(advance_received, 0))
+                    ELSE 0
+                END), 0) as pendingAmount,
+                COUNT(CASE
+                    WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice'
+                     AND status NOT IN ('Draft', 'Void', 'Paid')
+                     AND payment_status != 'Paid'
+                    THEN 1
+                END) as pendingCount,
+                COALESCE(SUM(CASE
+                    WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice'
+                     AND status NOT IN ('Draft', 'Void', 'Paid')
+                     AND payment_status != 'Paid'
+                     AND due_date IS NOT NULL
+                     AND due_date < CURRENT_DATE()
+                    THEN GREATEST(0, total_amount - COALESCE(amount_paid, 0) - COALESCE(advance_received, 0))
+                    ELSE 0
+                END), 0) as overdueAmount,
+                COUNT(CASE
+                    WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice'
+                     AND status NOT IN ('Draft', 'Void', 'Paid')
+                     AND payment_status != 'Paid'
+                     AND due_date IS NOT NULL
+                     AND due_date < CURRENT_DATE()
+                    THEN 1
+                END) as overdueCount,
+                COUNT(CASE
+                    WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice'
+                     AND status != 'Void'
+                     AND (payment_status = 'Paid' OR status = 'Paid')
+                     AND MONTH(COALESCE(paid_at, updated_at, issue_date)) = MONTH(CURRENT_DATE())
+                     AND YEAR(COALESCE(paid_at, updated_at, issue_date)) = YEAR(CURRENT_DATE())
+                    THEN 1
+                END) as paidThisMonthCount,
+                COALESCE(SUM(CASE
+                    WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice'
+                     AND status != 'Void'
+                     AND (payment_status = 'Paid' OR status = 'Paid')
+                     AND MONTH(COALESCE(paid_at, updated_at, issue_date)) = MONTH(CURRENT_DATE())
+                     AND YEAR(COALESCE(paid_at, updated_at, issue_date)) = YEAR(CURRENT_DATE())
+                    THEN CASE
+                        WHEN (COALESCE(amount_paid, 0) + COALESCE(advance_received, 0)) > 0
+                        THEN LEAST(total_amount, COALESCE(amount_paid, 0) + COALESCE(advance_received, 0))
+                        ELSE total_amount
+                    END
+                    ELSE 0
+                END), 0) as paidThisMonthAmount,
+                COUNT(CASE WHEN COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice' AND status NOT IN ('Draft', 'Void') THEN 1 END) as totalCount,
+                COUNT(CASE WHEN document_type = 'CreditNote' AND status NOT IN ('Draft', 'Void') THEN 1 END) as creditNoteCount,
+                COUNT(CASE WHEN document_type = 'Quotation' AND status != 'Void' THEN 1 END) as quotationsCount,
+                COUNT(CASE WHEN document_type = 'Proforma' AND status != 'Void' THEN 1 END) as proformasCount,
+                COUNT(CASE WHEN status = 'Draft' THEN 1 END) as draftsCount,
+                COUNT(*) as allDocumentsCount
             FROM invoices
-            WHERE status != 'Draft'
         `);
         res.json({ success: true, data: rows[0] || {} });
     } catch (err) {
         console.error('[Invoice Stats Error]:', err.message);
         res.status(500).json({ error: 'Failed to fetch invoice stats' });
+    }
+});
+
+// Single-call Invoice Quick-View Details (items, custom fields, payments, audit logs)
+app.get('/api/invoices/:id/details', authMiddleware, async (req, res) => {
+    if (!(await requireInvoicesPermission(req, res, 'view'))) return;
+    const { id } = req.params;
+    try {
+        const [[invoice]] = await pool.query(`
+            SELECT *,
+                DATE_FORMAT(issue_date, '%Y-%m-%d') as issue_date,
+                DATE_FORMAT(due_date, '%Y-%m-%d') as due_date,
+                DATE_FORMAT(travel_date_from, '%Y-%m-%d') as travel_date_from,
+                DATE_FORMAT(travel_date_to, '%Y-%m-%d') as travel_date_to
+            FROM invoices WHERE id = ?
+        `, [id]);
+        if (!invoice) return res.status(404).json({ error: 'Invoice not found' });
+
+        const [items] = await pool.query(
+            `SELECT *, DATE_FORMAT(date_from, '%Y-%m-%d') as date_from, DATE_FORMAT(date_to, '%Y-%m-%d') as date_to
+             FROM invoice_items WHERE invoice_id = ? ORDER BY id ASC`,
+            [id]
+        );
+        let customFields = [];
+        try {
+            const [cfRows] = await pool.query(
+                'SELECT * FROM invoice_custom_fields WHERE invoice_id = ? ORDER BY sort_order ASC, id ASC',
+                [id]
+            );
+            customFields = cfRows;
+        } catch (_) {}
+
+        let transactions = [];
+        try {
+            const [txRows] = await pool.query(
+                `SELECT id, booking_id, invoice_id, DATE_FORMAT(date, '%Y-%m-%d') as date, amount, type, method, reference, notes, status, recorded_by, created_at
+                 FROM booking_transactions
+                 WHERE invoice_id = ? OR reference = ? ${invoice.booking_id ? 'OR booking_id = ?' : ''}
+                 ORDER BY created_at DESC`,
+                invoice.booking_id ? [id, id, invoice.booking_id] : [id, id]
+            );
+            transactions = txRows;
+        } catch (_) {}
+
+        let auditLogs = [];
+        try {
+            const [aRows] = await pool.query(
+                `SELECT id, action, module, details, severity, performed_by, staff_name, timestamp
+                 FROM audit_logs
+                 WHERE (entity_type = 'invoice' AND entity_id = ?)
+                    OR (module = 'invoices' AND details LIKE ?)
+                 ORDER BY id DESC LIMIT 40`,
+                [id, `%${id}%`]
+            );
+            auditLogs = aRows;
+        } catch (_) {}
+
+        res.json({
+            success: true,
+            data: { invoice, items, customFields, transactions, auditLogs }
+        });
+    } catch (err) {
+        console.error('[Invoice Details Error]', err);
+        res.status(500).json({ error: 'Failed to load invoice details', details: err.message });
+    }
+});
+
+// Atomic Record Payment endpoint for an Invoice (syncs invoice + booking_transactions + linked booking)
+app.post('/api/invoices/:id/record-payment', authMiddleware, async (req, res) => {
+    if (!(await requireInvoicesPermission(req, res, 'manage'))) return;
+    const { id } = req.params;
+    const { amount, method = 'Bank Transfer', note = '', date } = req.body || {};
+    const payAmount = Number(amount || 0);
+
+    if (!isFinite(payAmount) || payAmount <= 0) {
+        return res.status(400).json({ error: 'Payment amount must be greater than zero.' });
+    }
+
+    const conn = await pool.getConnection();
+    try {
+        await conn.beginTransaction();
+        const [[inv]] = await conn.query('SELECT * FROM invoices WHERE id = ? FOR UPDATE', [id]);
+        if (!inv) {
+            await conn.rollback();
+            return res.status(404).json({ error: 'Invoice not found' });
+        }
+        if (inv.status === 'Void') {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Cannot record payment on a Void document.' });
+        }
+        if (inv.document_type === 'CreditNote') {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Credit Notes cannot receive customer payments.' });
+        }
+
+        const total = Number(inv.total_amount || 0);
+        const alreadyCollected = Number(inv.amount_paid || 0) + Number(inv.advance_received || 0);
+        const remaining = Math.max(0, total - alreadyCollected);
+        if (total > 0 && payAmount > remaining + 0.5) {
+            await conn.rollback();
+            return res.status(400).json({ error: `Payment (₹${payAmount}) exceeds remaining balance (₹${remaining.toFixed(2)}).` });
+        }
+
+        const newPaid = Number((Number(inv.amount_paid || 0) + payAmount).toFixed(2));
+        const payDate = formatYMD(date) || new Date().toISOString().split('T')[0];
+        const nextState = computeInvoicePaymentState({ ...inv, paid_at: payDate }, newPaid);
+
+        await conn.query(
+            'UPDATE invoices SET amount_paid = ?, balance_due = ?, payment_status = ?, status = ?, paid_at = ? WHERE id = ?',
+            [nextState.amount_paid, nextState.balance_due, nextState.payment_status, nextState.status, nextState.paid_at, id]
+        );
+
+        const staffInfo = await getStaffInfo(req);
+        const recordedBy = staffInfo.name || req.user?.email || 'Admin';
+        const txNote = note?.trim() || `Payment for ${inv.invoice_no || '#' + id.slice(0, 8).toUpperCase()}`;
+
+        // Insert without string UUID id (booking_transactions.id is BIGINT AUTO_INCREMENT)
+        await conn.query(
+            `INSERT INTO booking_transactions (booking_id, invoice_id, date, amount, type, method, reference, notes, status, recorded_by)
+             VALUES (?, ?, ?, ?, 'Payment', ?, ?, ?, 'Verified', ?)`,
+            [inv.booking_id || null, id, payDate, payAmount, method, id, txNote, recordedBy]
+        );
+
+        if (inv.booking_id) {
+            const [verifiedTxs] = await conn.query(
+                "SELECT amount, type FROM booking_transactions WHERE booking_id = ? AND status = 'Verified'",
+                [inv.booking_id]
+            );
+            const netBookingPaid = verifiedTxs.reduce((sum, t) => (
+                sum + (t.type === 'Payment' ? Number(t.amount || 0) : t.type === 'Refund' ? -Number(t.amount || 0) : 0)
+            ), 0);
+            const [[bk]] = await conn.query('SELECT total_price FROM bookings WHERE id = ?', [inv.booking_id]);
+            if (bk) {
+                const bkTotal = Number(bk.total_price || 0);
+                let bkPayStatus = 'pending';
+                if (bkTotal > 0 && netBookingPaid >= bkTotal - 0.5) bkPayStatus = 'paid';
+                else if (netBookingPaid > 0) bkPayStatus = 'deposit';
+                await conn.query('UPDATE bookings SET payment_status = ? WHERE id = ?', [bkPayStatus, inv.booking_id]);
+            }
+        }
+
+        await conn.commit();
+
+        auditLog(
+            'PAYMENT_RECORDED',
+            'invoices',
+            `${recordedBy} recorded ₹${payAmount.toLocaleString('en-IN')} (${method}) on ${inv.invoice_no || id}. Status: ${nextState.payment_status}`,
+            staffInfo.email || recordedBy,
+            { staffId: staffInfo.id, staffName: staffInfo.name, entityType: 'invoice', entityId: id }
+        );
+
+        res.json({
+            success: true,
+            data: {
+                id,
+                ...nextState
+            }
+        });
+    } catch (err) {
+        await conn.rollback();
+        console.error('[Record Invoice Payment Error]', err);
+        res.status(500).json({ error: 'Failed to record invoice payment', details: err.message });
+    } finally {
+        conn.release();
+    }
+});
+
+// Safe Void endpoint (preserves GST serial number in GSTR-1 Table 13 instead of deleting)
+app.post('/api/invoices/:id/void', authMiddleware, async (req, res) => {
+    if (!(await requireInvoicesPermission(req, res, 'manage'))) return;
+    const { id } = req.params;
+    const { reason = 'Cancelled / Voided by user' } = req.body || {};
+    try {
+        const [[inv]] = await pool.query('SELECT * FROM invoices WHERE id = ?', [id]);
+        if (!inv) return res.status(404).json({ error: 'Document not found' });
+        if (inv.status === 'Void') {
+            return res.json({ success: true, data: inv });
+        }
+        if (inv.payment_status === 'Paid' && (inv.document_type || 'Invoice') === 'Invoice' && inv.invoice_no) {
+            return res.status(400).json({
+                error: 'Paid Tax Invoices cannot be voided directly. Issue a Credit Note instead for GST compliance.'
+            });
+        }
+
+        await pool.query(
+            "UPDATE invoices SET status = 'Void', is_locked = 1, void_reason = ?, voided_at = NOW() WHERE id = ?",
+            [String(reason || 'Voided').trim(), id]
+        );
+
+        const staffInfo = await getStaffInfo(req);
+        auditLog(
+            'DOCUMENT_VOIDED',
+            'invoices',
+            `${staffInfo.name} voided ${inv.invoice_no || id}. Reason: ${reason}`,
+            staffInfo.email || req.user?.email,
+            { staffId: staffInfo.id, staffName: staffInfo.name, entityType: 'invoice', entityId: id, severity: 'Warning' }
+        );
+
+        res.json({ success: true, status: 'Void', id });
+    } catch (err) {
+        console.error('[Void Invoice Error]', err);
+        res.status(500).json({ error: 'Failed to void document', details: err.message });
     }
 });
 
@@ -8357,12 +9295,18 @@ app.post('/api/invoices/issue', authMiddleware, async (req, res) => {
         const invoiceId = body.id || crypto.randomUUID();
         const docType = body.document_type || 'Invoice';
         const issueDate = formatYMD(body.issue_date) || new Date().toISOString().split('T')[0];
-        const customPrefix = body.custom_prefix || 'ST';
+        const customPrefix = body.custom_prefix || body.prefix || 'ST';
         const fy = getIndianFinancialYear(issueDate);
         const prefix = getDocPrefix(docType, customPrefix);
 
-        // Check if invoice already has an official invoice_no assigned
-        const [existing] = await conn.query('SELECT id, invoice_no, sequence_number, status, is_locked FROM invoices WHERE id = ?', [invoiceId]);
+        // Check if invoice already has an official invoice_no assigned or is locked
+        const [existing] = await conn.query('SELECT id, invoice_no, sequence_number, status, payment_status, is_locked FROM invoices WHERE id = ?', [invoiceId]);
+        if (existing.length > 0 && isInvoiceRecordLocked(existing[0])) {
+            await conn.rollback();
+            return res.status(403).json({
+                error: `Document ${existing[0].invoice_no || invoiceId} is already locked and cannot be edited.`
+            });
+        }
         
         let finalInvoiceNo = existing.length > 0 ? existing[0].invoice_no : null;
         let finalSeq = existing.length > 0 ? existing[0].sequence_number : null;
@@ -8456,6 +9400,13 @@ app.post('/api/invoices/issue', authMiddleware, async (req, res) => {
             finalInvoiceNo = candidateNo;
         }
 
+        const nextState = computeInvoicePaymentState({
+            total_amount: Number(body.total_amount || 0),
+            advance_received: Number(body.advance_received || 0),
+            status: body.status === 'Void' ? 'Void' : 'Sent',
+            paid_at: null
+        }, Number(body.amount_paid || 0));
+
         // Prepare full invoice payload
         const invoicePayload = {
             id: invoiceId,
@@ -8480,14 +9431,15 @@ app.post('/api/invoices/issue', authMiddleware, async (req, res) => {
             discount: Number(body.discount || 0),
             tax_total: Number(body.tax_total || 0),
             total_amount: Number(body.total_amount || 0),
-            status: body.status === 'Void' ? 'Void' : 'Sent',
-            payment_status: body.payment_status || 'Unpaid',
-            amount_paid: Number(body.amount_paid || 0),
+            status: nextState.status,
+            payment_status: nextState.payment_status,
+            amount_paid: nextState.amount_paid,
             driver_stay_allowance: Number(body.driver_stay_allowance || 0),
             extra_km_charges: Number(body.extra_km_charges || 0),
             extra_hrs_charges: Number(body.extra_hrs_charges || 0),
             advance_received: Number(body.advance_received || 0),
-            balance_due: Number(body.balance_due !== undefined ? body.balance_due : (Number(body.total_amount || 0) - Number(body.amount_paid || 0))),
+            balance_due: nextState.balance_due,
+            paid_at: nextState.paid_at,
             issue_date: formatYMD(issueDate) || new Date().toISOString().split('T')[0],
             due_date: (() => {
                 const rawDue = body.due_date ? formatYMD(body.due_date) : null;
@@ -8568,7 +9520,10 @@ app.post('/api/invoices/issue', authMiddleware, async (req, res) => {
 
         await conn.commit();
 
-        auditLog('Issue', 'invoices', `Issued invoice ${finalInvoiceNo} (${invoiceId})`, req.user?.email);
+        auditLog('Issue', 'invoices', `Issued invoice ${finalInvoiceNo} (${invoiceId})`, req.user?.email, {
+            entityType: 'invoice',
+            entityId: invoiceId
+        });
 
         res.json({
             success: true,
@@ -8708,7 +9663,10 @@ app.post('/api/invoices/credit-note', authMiddleware, async (req, res) => {
 
         await conn.commit();
 
-        auditLog('Create', 'invoices', `Created Credit Note ${creditNoteNo} against ${originalInvoiceNo}`, req.user?.email);
+        auditLog('Create', 'invoices', `Created Credit Note ${creditNoteNo} against ${originalInvoiceNo}`, req.user?.email, {
+            entityType: 'invoice',
+            entityId: creditNoteId
+        });
 
         res.json({
             success: true,
@@ -9025,9 +9983,9 @@ app.get('/api/invoices/export-query', authMiddleware, async (req, res) => {
             const [summaryRows] = await pool.query(`
                 SELECT 
                     COUNT(*) as total_count,
-                    COALESCE(SUM(subtotal), 0) as total_taxable,
-                    COALESCE(SUM(tax_total), 0) as total_tax,
-                    COALESCE(SUM(total_amount), 0) as total_amount,
+                    COALESCE(SUM(CASE WHEN document_type = 'CreditNote' THEN -subtotal ELSE subtotal END), 0) as total_taxable,
+                    COALESCE(SUM(CASE WHEN document_type = 'CreditNote' THEN -tax_total ELSE tax_total END), 0) as total_tax,
+                    COALESCE(SUM(CASE WHEN document_type = 'CreditNote' THEN -total_amount ELSE total_amount END), 0) as total_amount,
                     COALESCE(SUM(CASE WHEN client_gst IS NOT NULL AND CHAR_LENGTH(TRIM(client_gst)) >= 15 THEN 1 ELSE 0 END), 0) as b2b_count,
                     COALESCE(SUM(CASE WHEN client_gst IS NULL OR CHAR_LENGTH(TRIM(client_gst)) < 15 THEN 1 ELSE 0 END), 0) as b2c_count
                 FROM invoices
@@ -9120,9 +10078,10 @@ app.get('/api/invoices/export-query', authMiddleware, async (req, res) => {
         let b2cCount = 0;
 
         invoices.forEach(inv => {
-            const taxable = Number(inv.subtotal || 0);
-            const tax = Number(inv.tax_total || 0);
-            const total = Number(inv.total_amount || 0);
+            const sign = inv.document_type === 'CreditNote' ? -1 : 1;
+            const taxable = Number(inv.subtotal || 0) * sign;
+            const tax = Number(inv.tax_total || 0) * sign;
+            const total = Number(inv.total_amount || 0) * sign;
             totalTaxable += taxable;
             totalTax += tax;
             totalAmount += total;
@@ -9366,7 +10325,7 @@ app.get('/api/crud/staff_members', authMiddleware, async (req, res) => {
     // Check permission
     if (req.user?.role !== 'admin' && req.user?.role !== 'Admin') {
         // Allow if querying for their own email or ID (self-access bypass)
-        const isSelfQuery = (req.query.eq_email && req.query.eq_email.toLowerCase() === req.user.email?.toLowerCase()) ||
+        const isSelfQuery = (req.query.eq_email && String(req.query.eq_email).trim().toLowerCase() === req.user.email?.trim().toLowerCase()) ||
                             (req.query.eq_id && String(req.query.eq_id) === String(req.user.staffId));
 
         if (!isSelfQuery) {
@@ -9378,6 +10337,12 @@ app.get('/api/crud/staff_members', authMiddleware, async (req, res) => {
                                  Boolean(permissions.leads?.view) ||
                                  Boolean(permissions.tasks?.view) ||
                                  Boolean(permissions.dashboard?.view) ||
+                                 Boolean(permissions.analytics?.view) ||
+                                 Boolean(permissions.reports?.view) ||
+                                 Boolean(permissions.operations?.view) ||
+                                 Boolean(permissions.incentives?.view) ||
+                                 Boolean(permissions.team_performance?.view) ||
+                                 Boolean(permissions.proposals?.view) ||
                                  Boolean(permissions.attendance?.view);
             if (!hasStaffView) {
                 return res.status(403).json({ error: 'Unauthorized: Staff view access required.' });
@@ -9418,8 +10383,9 @@ app.get('/api/crud/staff_members', authMiddleware, async (req, res) => {
                 const col = key.replace('eq_', '');
                 if (isValidColumn(col)) {
                     if (col === 'email') {
-                        whereClauses.push(`(s.\`email\` = ? OR s.\`alternate_emails\` LIKE ?)`);
-                        params.push(val, `%"${val}"%`);
+                        const normVal = String(val).trim().toLowerCase();
+                        whereClauses.push(`(LOWER(TRIM(s.\`email\`)) = ? OR LOWER(COALESCE(s.\`alternate_emails\`, '')) LIKE ?)`);
+                        params.push(normVal, `%"${normVal}"%`);
                     } else {
                         whereClauses.push(`s.\`${col}\` = ?`);
                         params.push(val);
@@ -9459,6 +10425,8 @@ app.get('/api/crud/:table', optionalAuthMiddleware, injectPackageStatusFilter, v
                 return res.status(400).json({ error: 'Invalid column name in select parameter' });
             }
             columns = cols.map(c => `\`${c}\``).join(', ');
+        } else if (table === 'invoices') {
+            columns = `*, DATE_FORMAT(issue_date, '%Y-%m-%d') as issue_date, DATE_FORMAT(due_date, '%Y-%m-%d') as due_date, DATE_FORMAT(travel_date_from, '%Y-%m-%d') as travel_date_from, DATE_FORMAT(travel_date_to, '%Y-%m-%d') as travel_date_to`;
         }
         let query = `SELECT ${columns} FROM \`${table}\``;
         const params = [];
@@ -9619,7 +10587,7 @@ app.get('/api/crud/:table', optionalAuthMiddleware, injectPackageStatusFilter, v
                 bookings: ['customer_name', 'customer_email', 'customer_phone', 'booking_number', 'title', 'residential_address', 'id'],
                 leads: ['name', 'email', 'phone', 'destination', 'lead_number', 'residential_address', 'id'],
                 customers: ['name', 'email', 'phone', 'location', 'address', 'billing_address', 'gstin', 'id'],
-                invoices: ['invoice_no', 'client_name', 'email', 'phone', 'client_gst', 'id'],
+                invoices: ['invoice_no', 'original_invoice_no', 'client_name', 'email', 'phone', 'client_gst', 'booking_id', 'notes', 'id'],
                 packages: ['title', 'destination', 'id'],
                 custom_packages: ['title', 'destination', 'id'],
                 vendors: ['name', 'company_name', 'email', 'phone', 'service_type', 'city', 'id'],
@@ -9635,8 +10603,45 @@ app.get('/api/crud/:table', optionalAuthMiddleware, injectPackageStatusFilter, v
             }
         }
 
-        if (whereClauses.length > 0) {
-            query += ' WHERE ' + whereClauses.join(' AND ');
+        // Invoice-specific advanced filters (overdue, pending, paid effective, date range, tax/B2B mode)
+        if (table === 'invoices') {
+            if (req.query.overdue_only === 'true') {
+                whereClauses.push(`COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice' AND status NOT IN ('Draft', 'Void', 'Paid') AND payment_status != 'Paid' AND due_date IS NOT NULL AND due_date < CURRENT_DATE()`);
+            } else if (req.query.pending_only === 'true') {
+                whereClauses.push(`COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice' AND status NOT IN ('Draft', 'Void', 'Paid') AND payment_status != 'Paid'`);
+            } else if (req.query.paid_effective === 'true') {
+                whereClauses.push(`(status = 'Paid' OR payment_status = 'Paid') AND status != 'Void'`);
+            } else if (req.query.paid_this_month === 'true') {
+                whereClauses.push(`COALESCE(NULLIF(document_type, ''), 'Invoice') = 'Invoice' AND status != 'Void' AND (status = 'Paid' OR payment_status = 'Paid') AND MONTH(COALESCE(paid_at, updated_at, issue_date)) = MONTH(CURRENT_DATE()) AND YEAR(COALESCE(paid_at, updated_at, issue_date)) = YEAR(CURRENT_DATE())`);
+            }
+            if (req.query.eq_payment_status) {
+                whereClauses.push(`payment_status = ?`);
+                params.push(req.query.eq_payment_status);
+            }
+            if (req.query.start_date) {
+                whereClauses.push(`COALESCE(DATE(issue_date), DATE(created_at)) >= ?`);
+                params.push(req.query.start_date);
+            }
+            if (req.query.end_date) {
+                whereClauses.push(`COALESCE(DATE(issue_date), DATE(created_at)) <= ?`);
+                params.push(req.query.end_date);
+            }
+            if (req.query.gst_filter === 'B2B') {
+                whereClauses.push(`is_gst = 1 AND client_gst IS NOT NULL AND CHAR_LENGTH(TRIM(client_gst)) >= 15`);
+            } else if (req.query.gst_filter === 'B2C') {
+                whereClauses.push(`is_gst = 1 AND (client_gst IS NULL OR CHAR_LENGTH(TRIM(client_gst)) < 15)`);
+            } else if (req.query.gst_filter === 'NON_GST') {
+                whereClauses.push(`is_gst = 0`);
+            }
+        }
+
+        const whereSql = whereClauses.length > 0 ? ' WHERE ' + whereClauses.join(' AND ') : '';
+        query += whereSql;
+
+        let total = null;
+        if (table === 'invoices' || req.query.include_total === 'true') {
+            const [[countRow]] = await pool.query(`SELECT COUNT(*) as total FROM \`${table}\`${whereSql}`, params);
+            total = Number(countRow?.total || 0);
         }
 
         if (order) {
@@ -9667,7 +10672,7 @@ app.get('/api/crud/:table', optionalAuthMiddleware, injectPackageStatusFilter, v
                     : r
             ))
             : rows;
-        res.json({ data: safeRows });
+        res.json(total !== null ? { data: safeRows, total } : { data: safeRows });
     } catch (error) {
         console.error(`GET /${table} error:`, error);
         res.status(500).json({ error: `Failed to fetch from ${table}` });
@@ -9845,12 +10850,53 @@ async function filterDbBodyByTable(table, body) {
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ── Invoice Lock Guard Helpers ──────────────────────────────────────────────
+const INVOICE_LOCKED_PAYMENT_ONLY_FIELDS = new Set([
+    'amount_paid',
+    'payment_status',
+    'balance_due',
+    'status',
+    'updated_at'
+]);
+
+function isInvoiceRecordLocked(inv) {
+    if (!inv) return false;
+    return Number(inv.is_locked) === 1 || Boolean(inv.invoice_no) || inv.status === 'Void' || inv.payment_status === 'Paid';
+}
+
+async function getLockedInvoiceById(invoiceId) {
+    if (!invoiceId) return null;
+    const [[inv]] = await pool.query(
+        'SELECT id, invoice_no, is_locked, status, payment_status FROM invoices WHERE id = ?',
+        [invoiceId]
+    );
+    return isInvoiceRecordLocked(inv) ? inv : null;
+}
+
+async function getLockedParentInvoiceForChild(table, recordId, fallbackInvoiceId) {
+    let targetInvoiceId = fallbackInvoiceId || null;
+    if (!targetInvoiceId && recordId && (table === 'invoice_items' || table === 'invoice_custom_fields')) {
+        const [[child]] = await pool.query(`SELECT invoice_id FROM \`${table}\` WHERE id = ?`, [recordId]);
+        targetInvoiceId = child?.invoice_id || null;
+    }
+    return targetInvoiceId ? getLockedInvoiceById(targetInvoiceId) : null;
+}
+// ─────────────────────────────────────────────────────────────────────────────
+
 // POST - Insert new row
 app.post('/api/crud/:table', authMiddleware, validateTable, writeGuard, permissionGuard, async (req, res) => {
     const { table } = req.params;
     let body = sanitizeDbBody(req.body);
     body = await filterDbBodyByTable(table, body);
     try {
+        if (table === 'invoice_items' || table === 'invoice_custom_fields') {
+            const lockedParent = await getLockedInvoiceById(body.invoice_id);
+            if (lockedParent) {
+                return res.status(403).json({
+                    error: `Invoice ${lockedParent.invoice_no || lockedParent.id} is locked and cannot be edited.`
+                });
+            }
+        }
         // Auto-generate UUID if missing for non-auto-increment tables
         const autoIncrementTables = ['users', 'staff_members', 'audit_logs', 'lead_logs', 'booking_transactions', 'account_transactions'];
         if (!body.id && !autoIncrementTables.includes(table)) {
@@ -10073,9 +11119,9 @@ app.post('/api/crud/:table', authMiddleware, validateTable, writeGuard, permissi
             {
                 staffId: staffInfo.id,
                 staffName: staffInfo.name,
-                entityType: table === 'leads' ? 'lead' : table === 'bookings' ? 'booking' : null,
+                entityType: table === 'leads' ? 'lead' : table === 'bookings' ? 'booking' : table === 'invoices' ? 'invoice' : null,
                 entityId: fetchedId,
-                details: `Created new ${table.slice(0, -1)}: ${body.name || body.customer_name || body.title || ''}`
+                details: `Created new ${table.slice(0, -1)}: ${body.name || body.customer_name || body.title || body.client_name || ''}`
             }
         );
 
@@ -10300,8 +11346,54 @@ app.put('/api/crud/:table/:id', authMiddleware, validateTable, writeGuard, permi
     let body = sanitizeDbBody(req.body);
     body = await filterDbBodyByTable(table, body);
     try {
-        // Invoices Guard: Prevent setting or changing to a duplicate invoice_no via generic CRUD
+        // Invoices Guard: Enforce lock on issued/paid/void invoices, prevent duplicate invoice_no, and prevent bypassing official numbering
         if (table === 'invoices') {
+            const [[currentInv]] = await pool.query('SELECT * FROM invoices WHERE id = ?', [id]);
+            if (currentInv) {
+                if (isInvoiceRecordLocked(currentInv)) {
+                    const updatedCols = Object.keys(body).filter(k => k !== 'id' && k !== 'created_at');
+                    const hasDisallowedField = updatedCols.some(k => !INVOICE_LOCKED_PAYMENT_ONLY_FIELDS.has(k));
+                    const revertsIssuedToDraft = Boolean(currentInv.invoice_no) && body.status === 'Draft';
+                    const unlocksVoid = currentInv.status === 'Void' && body.status && body.status !== 'Void';
+                    const voidsPaidTaxInvoice = currentInv.payment_status === 'Paid' && Boolean(currentInv.invoice_no) && (currentInv.document_type || 'Invoice') === 'Invoice' && body.status === 'Void';
+                    if (hasDisallowedField || revertsIssuedToDraft || unlocksVoid || voidsPaidTaxInvoice) {
+                        return res.status(403).json({
+                            error: `Invoice ${currentInv.invoice_no || id} is locked and cannot be edited. Create a Credit Note or Duplicate to a new draft instead.`
+                        });
+                    }
+                } else {
+                    // Draft/unnumbered invoice: cannot move directly to Sent or Paid without assigning official sequence
+                    const isMovingOutOfDraft = body.status && body.status !== 'Draft' && body.status !== 'Void';
+                    if (!currentInv.invoice_no && isMovingOutOfDraft) {
+                        return res.status(400).json({
+                            error: 'Draft documents must be finalized using "Issue & Lock" so an official GST serial number is assigned.'
+                        });
+                    }
+                }
+
+                // Keep status, payment_status, amount_paid, balance_due, and paid_at consistent
+                if (body.status === 'Paid' && body.payment_status === undefined && body.amount_paid === undefined) {
+                    const settled = computeInvoicePaymentState(currentInv, Math.max(0, Number(currentInv.total_amount || 0) - Number(currentInv.advance_received || 0)));
+                    body.payment_status = settled.payment_status;
+                    body.amount_paid = settled.amount_paid;
+                    body.balance_due = settled.balance_due;
+                    body.paid_at = settled.paid_at;
+                } else if (body.amount_paid !== undefined || body.payment_status !== undefined) {
+                    const targetPaid = body.amount_paid !== undefined
+                        ? Number(body.amount_paid || 0)
+                        : (body.payment_status === 'Paid'
+                            ? Math.max(0, Number(currentInv.total_amount || 0) - Number(currentInv.advance_received || 0))
+                            : (body.payment_status === 'Unpaid' ? 0 : Number(currentInv.amount_paid || 0)));
+                    const synced = computeInvoicePaymentState(currentInv, targetPaid, body.total_amount !== undefined ? body.total_amount : null);
+                    body.amount_paid = synced.amount_paid;
+                    body.balance_due = synced.balance_due;
+                    body.payment_status = body.payment_status || synced.payment_status;
+                    if (currentInv.status !== 'Draft' && currentInv.status !== 'Void') {
+                        body.status = body.status || synced.status;
+                    }
+                    body.paid_at = synced.paid_at;
+                }
+            }
             if (body.invoice_no) {
                 const [dup] = await pool.query('SELECT id FROM invoices WHERE invoice_no = ? AND id != ?', [body.invoice_no, id]);
                 if (dup.length > 0) {
@@ -10326,6 +11418,14 @@ app.put('/api/crud/:table/:id', authMiddleware, validateTable, writeGuard, permi
                 }
             }
             delete body.created_at;
+        }
+        if (table === 'invoice_items' || table === 'invoice_custom_fields') {
+            const lockedParent = await getLockedParentInvoiceForChild(table, id, body.invoice_id);
+            if (lockedParent) {
+                return res.status(403).json({
+                    error: `Invoice ${lockedParent.invoice_no || lockedParent.id} is locked and its items cannot be modified.`
+                });
+            }
         }
 
         // Lead, Booking & Proposal Playbook / Email Triggers on Update (fetch old record before update)
@@ -10669,7 +11769,12 @@ app.put('/api/crud/:table/:id', authMiddleware, validateTable, writeGuard, permi
                 } catch (_) {}
             }
         } else {
-            auditLog('Update', table, `Updated record ${id}: ${Object.keys(req.body).join(', ')}`, req.user?.email);
+            auditLog('Update', table, `Updated record ${id}: ${Object.keys(req.body).join(', ')}`, req.user?.email, {
+                staffId: staffInfo.id,
+                staffName: staffInfo.name,
+                entityType: table === 'invoices' ? 'invoice' : null,
+                entityId: table === 'invoices' ? id : null
+            });
         }
 
         res.json({ status: 'success' });
@@ -10696,8 +11801,41 @@ app.delete('/api/crud/:table/:id', authMiddleware, validateTable, permissionGuar
     console.log(`[Delete] ${req.user?.email} is deleting record ${id} from ${table}`);
 
     try {
+        if (table === 'invoices') {
+            const lockedInv = await getLockedInvoiceById(id);
+            if (lockedInv) {
+                return res.status(403).json({
+                    error: `Issued or locked document ${lockedInv.invoice_no || id} cannot be permanently deleted under GST rules. Use Void or issue a Credit Note instead.`
+                });
+            }
+        }
+        if (table === 'invoice_items' || table === 'invoice_custom_fields') {
+            const lockedParent = await getLockedParentInvoiceForChild(table, id, null);
+            if (lockedParent) {
+                return res.status(403).json({
+                    error: `Invoice ${lockedParent.invoice_no || lockedParent.id} is locked and its items cannot be deleted.`
+                });
+            }
+        }
         // Handle cascading deletes inside atomic database transactions to prevent orphaned data
-        if (table === 'bookings') {
+        if (table === 'invoices') {
+            const conn = await pool.getConnection();
+            try {
+                await conn.beginTransaction();
+                await conn.query('DELETE FROM invoice_items WHERE invoice_id = ?', [id]);
+                await conn.query('DELETE FROM invoice_custom_fields WHERE invoice_id = ?', [id]);
+                const [result] = await conn.query('DELETE FROM invoices WHERE id = ?', [id]);
+                await conn.commit();
+                if (result.affectedRows === 0) {
+                    return res.status(404).json({ error: 'Record not found' });
+                }
+            } catch (txErr) {
+                await conn.rollback();
+                throw txErr;
+            } finally {
+                conn.release();
+            }
+        } else if (table === 'bookings') {
             const conn = await pool.getConnection();
             try {
                 await conn.beginTransaction();
@@ -10779,7 +11917,7 @@ app.delete('/api/crud/:table/:id', authMiddleware, validateTable, permissionGuar
             {
                 staffId: staffInfo.id,
                 staffName: staffInfo.name,
-                entityType: table === 'leads' ? 'lead' : table === 'bookings' ? 'booking' : null,
+                entityType: table === 'leads' ? 'lead' : table === 'bookings' ? 'booking' : table === 'invoices' ? 'invoice' : null,
                 entityId: id,
                 severity: 'Critical'
             }
@@ -12187,6 +13325,10 @@ app.get('/api/bookings-with-package', authMiddleware, async (req, res) => {
             SELECT b.*,
                    p.name         AS partner_name,
                    p.company_name AS partner_company_name,
+                   (SELECT sm.name FROM staff_members sm WHERE sm.id = b.assigned_to LIMIT 1)     AS assigned_to_name,
+                   (SELECT sm.initials FROM staff_members sm WHERE sm.id = b.assigned_to LIMIT 1) AS assigned_to_initials,
+                   (SELECT sm.color FROM staff_members sm WHERE sm.id = b.assigned_to LIMIT 1)    AS assigned_to_color,
+                   (SELECT sm.role FROM staff_members sm WHERE sm.id = b.assigned_to LIMIT 1)     AS assigned_to_role,
                    COALESCE(
                        b.customer_id,
                        (SELECT c1.id FROM customers c1
@@ -13230,6 +14372,7 @@ app.post('/api/finance/update-transaction-status', authMiddleware, async (req, r
                 else if (netPaid < 0) newPaymentStatus = 'refunded';
 
                 await pool.query('UPDATE bookings SET payment_status = ? WHERE id = ?', [newPaymentStatus, bookingId]);
+                await syncInvoiceFromBookingTransactions(bookingId);
                 await auditLog('Finance', 'bookings', `Payment status synced to ${newPaymentStatus} after transaction approval for booking ${bookingId}`, userEmail);
             }
 
@@ -13304,7 +14447,7 @@ app.get('/api/staff/me', authMiddleware, async (req, res) => {
                 FROM \`staff_members\` s
                 LEFT JOIN \`attendance_logs\` a
                     ON s.id = a.staff_id AND a.date = CURRENT_DATE()
-                WHERE LOWER(s.email) = ?
+                WHERE LOWER(TRIM(s.email)) = ?
             `, [normEmail]);
         }
 
@@ -13322,7 +14465,8 @@ app.get('/api/staff/me', authMiddleware, async (req, res) => {
                     FROM \`staff_members\` s
                     LEFT JOIN \`attendance_logs\` a
                         ON s.id = a.staff_id AND a.date = CURRENT_DATE()
-                    WHERE s.alternate_emails LIKE ? OR JSON_CONTAINS(COALESCE(s.alternate_emails, '[]'), ?)
+                    WHERE LOWER(COALESCE(s.alternate_emails, '')) LIKE ?
+                       OR (JSON_VALID(s.alternate_emails) AND JSON_CONTAINS(s.alternate_emails, ?))
                 `, [`%${normEmail}%`, JSON.stringify(normEmail)]);
             } catch (_) {}
         }
@@ -13353,6 +14497,88 @@ app.get('/api/staff/me', authMiddleware, async (req, res) => {
     } catch (error) {
         console.error('GET /api/staff/me error:', error);
         res.status(500).json({ error: 'Failed to fetch staff profile' });
+    }
+});
+
+// ─── GET /api/staff/directory ─── (Lightweight authenticated directory for name/avatar resolution)
+app.get('/api/staff/directory', authMiddleware, async (req, res) => {
+    try {
+        const [rows] = await pool.query(`
+            SELECT id, name, initials, color, role, department, status, user_type
+            FROM \`staff_members\`
+            ORDER BY created_at DESC
+        `);
+
+        const knownIds = new Set(rows.map(r => String(r.id)));
+        const archived = [];
+
+        if (req.query.includeArchived === 'true') {
+            try {
+            const [deleteLogs] = await pool.query(`
+                SELECT details
+                FROM \`audit_logs\`
+                WHERE module = 'staff_members'
+                  AND action = 'Delete'
+                  AND details LIKE 'Staff member ID %'
+                ORDER BY timestamp DESC
+                LIMIT 50
+            `);
+
+            let updateNames = [];
+            if (deleteLogs.length > 0) {
+                const [updRows] = await pool.query(`
+                    SELECT details
+                    FROM \`audit_logs\`
+                    WHERE module IN ('staff_members', 'Staff')
+                      AND action IN ('Update', 'Create')
+                      AND (details LIKE 'Updated staff member: %' OR details LIKE 'Added new staff member: %')
+                    ORDER BY timestamp DESC
+                    LIMIT 100
+                `);
+                updateNames = updRows
+                    .map(r => String(r.details || '').replace(/^(Updated staff member:|Added new staff member:)\s*/i, '').trim())
+                    .filter(Boolean);
+            }
+
+            for (const log of deleteLogs) {
+                const m = String(log.details || '').match(/^Staff member ID\s+(\d+)\s*\(([^)]+)\)/i);
+                if (!m) continue;
+                const legacyId = m[1];
+                if (knownIds.has(legacyId)) continue;
+                knownIds.add(legacyId);
+
+                const email = m[2].trim().toLowerCase();
+                const emailLocal = (email.split('@')[0] || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+                const matchedName = updateNames.find(candidate => {
+                    const tokens = candidate.toLowerCase().split(/\s+/).filter(t => t.length >= 3);
+                    return tokens.length >= 2 && tokens.every(t => emailLocal.includes(t));
+                });
+
+                const displayName = matchedName ? `${matchedName} (Archived)` : `Former Staff (${email.split('@')[0]})`;
+                const initials = matchedName
+                    ? matchedName.split(/\s+/).map(w => w[0]).join('').toUpperCase().slice(0, 2)
+                    : emailLocal.slice(0, 2).toUpperCase() || 'FS';
+
+                archived.push({
+                    id: Number(legacyId),
+                    name: displayName,
+                    initials,
+                    color: 'slate',
+                    role: 'Former Staff',
+                    department: 'Archived',
+                    status: 'Inactive',
+                    user_type: 'Staff'
+                });
+            }
+            } catch (auditErr) {
+                console.warn('Directory archived lookup skipped:', auditErr.message);
+            }
+        }
+
+        res.json({ data: [...rows, ...archived] });
+    } catch (error) {
+        console.error('GET /api/staff/directory error:', error);
+        res.status(500).json({ error: 'Failed to load staff directory' });
     }
 });
 
@@ -15250,8 +16476,13 @@ app.post('/api/upload', authMiddleware, upload.single('file'), async (req, res) 
 app.use(express.static(path.join(__dirname, 'public'), {
     maxAge: '1d',
     setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.mjs')) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        } else if (filePath.endsWith('.wasm')) {
+            res.setHeader('Content-Type', 'application/wasm');
+        }
         // Cache JS/CSS bundles for 1 day (Vite adds content hashes so stale is impossible)
-        if (filePath.endsWith('.js') || filePath.endsWith('.css')) {
+        if (/\.(m?js|css)$/i.test(filePath)) {
             res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
         }
         // Cache images/fonts for 7 days
@@ -15403,7 +16634,7 @@ app.post('/api/create-order', async (req, res) => {
                 }
             }
         } else if (invoiceId) {
-            const [[invoice]] = await pool.query('SELECT id, total_amount, paid_amount FROM invoices WHERE id = ?', [invoiceId]);
+            const [[invoice]] = await pool.query('SELECT id, total_amount, COALESCE(amount_paid, 0) + COALESCE(advance_received, 0) as paid_amount FROM invoices WHERE id = ?', [invoiceId]);
             if (invoice) {
                 const total = Number(invoice.total_amount) || 0;
                 const paid = Number(invoice.paid_amount) || 0;
@@ -15587,6 +16818,7 @@ app.post('/api/customer/razorpay/verify-payment', customerAuthMiddleware, async 
         else if (netPaid < 0) newPaymentStatus = 'refunded';
 
         await pool.query('UPDATE bookings SET payment_status = ? WHERE id = ?', [newPaymentStatus, bookingId]);
+        await syncInvoiceFromBookingTransactions(bookingId);
         await awardLoyaltyAndReferralPointsForBooking(bookingId, amountInRupees);
         
         await auditLog('RazorpayVerification', 'Finance', `Payment verified and recorded. Amount: ₹${amountInRupees}. Booking ${bookingId} status synced to ${newPaymentStatus}.`, req.customer.email);

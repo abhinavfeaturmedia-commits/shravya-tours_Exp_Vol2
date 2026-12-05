@@ -31,17 +31,17 @@ export function createAuthRoutes(app, pool) {
         try {
             const trimmedEmail = email?.trim();
             const normEmail = trimmedEmail?.toLowerCase();
-            let [staff] = await pool.query('SELECT * FROM staff_members WHERE LOWER(email) = ?', [normEmail]);
+            let [staff] = await pool.query('SELECT * FROM staff_members WHERE LOWER(TRIM(email)) = ?', [normEmail]);
             if (staff.length === 0 && normEmail) {
                 try {
                     const [altStaff] = await pool.query(
-                        "SELECT * FROM staff_members WHERE alternate_emails LIKE ? OR JSON_CONTAINS(COALESCE(alternate_emails, '[]'), ?)",
+                        "SELECT * FROM staff_members WHERE LOWER(COALESCE(alternate_emails, '')) LIKE ? OR (JSON_VALID(alternate_emails) AND JSON_CONTAINS(alternate_emails, ?))",
                         [`%${normEmail}%`, JSON.stringify(normEmail)]
                     );
                     if (altStaff.length > 0) staff = altStaff;
                 } catch (_) {}
             }
-            const [users] = await pool.query('SELECT * FROM users WHERE LOWER(email) = ?', [normEmail]);
+            const [users] = await pool.query('SELECT * FROM users WHERE LOWER(TRIM(email)) = ?', [normEmail]);
 
             if (users.length > 0) {
                 const valid = await bcrypt.compare(password, users[0].password_hash);
@@ -123,14 +123,14 @@ export function createAuthRoutes(app, pool) {
             }
             if (staff.length === 0 && req.user?.email) {
                 const normEmail = req.user.email.trim().toLowerCase();
-                const [byEmail] = await pool.query('SELECT * FROM staff_members WHERE LOWER(email) = ?', [normEmail]);
+                const [byEmail] = await pool.query('SELECT * FROM staff_members WHERE LOWER(TRIM(email)) = ?', [normEmail]);
                 if (byEmail.length > 0) staff = byEmail;
             }
             if (staff.length === 0 && req.user?.email) {
                 const normEmail = req.user.email.trim().toLowerCase();
                 try {
                     const [altStaff] = await pool.query(
-                        "SELECT * FROM staff_members WHERE alternate_emails LIKE ? OR JSON_CONTAINS(COALESCE(alternate_emails, '[]'), ?)",
+                        "SELECT * FROM staff_members WHERE LOWER(COALESCE(alternate_emails, '')) LIKE ? OR (JSON_VALID(alternate_emails) AND JSON_CONTAINS(alternate_emails, ?))",
                         [`%${normEmail}%`, JSON.stringify(normEmail)]
                     );
                     if (altStaff.length > 0) staff = altStaff;

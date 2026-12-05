@@ -1,11 +1,11 @@
-import React, { useState } from 'react';
-import { useItinerary } from '../ItineraryContext';
+import React, { useMemo, useRef, useState } from 'react';
+import { createSafeId, useItinerary } from '../ItineraryContext';
 import { useData } from '../../../context/DataContext';
 import { useAuth } from '../../../context/AuthContext';
 import { useSettings } from '../../../context/SettingsContext';
 import { useNavigate } from 'react-router-dom';
 import { Package } from '../../../types';
-import { Save, ArrowLeft, MapPin, Calendar, Users, Printer, Share2, Check, DollarSign, ArrowRight, Loader2, Hotel, Car, FileText, Receipt, Tag, Clock, Download } from 'lucide-react';
+import { Save, ArrowLeft, MapPin, Calendar, Users, Printer, Share2, Check, DollarSign, ArrowRight, Loader2, Hotel, Car, FileText, Receipt, Tag, Clock, Download, ShieldAlert, CheckCircle2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { copyToClipboard } from '../../../utils/clipboard';
 import { formatTripDuration } from '../../../utils/packageUtils';
@@ -14,6 +14,19 @@ import autoTable from 'jspdf-autotable';
 
 import { generateLuxuryItineraryPDF, ItineraryPdfTemplateId } from '../../../utils/itineraryPdfGenerator';
 import { PdfTemplateSelectorModal } from '../modals/PdfTemplateSelectorModal';
+import { ValidationPanel } from '../ValidationPanel';
+import {
+    buildMasterItineraryFromBuilderState,
+    formatHotelTimelineTitle,
+    MasterItineraryRecord,
+    normalizeCleanHotelLabel,
+} from '../../../src/lib/masterItinerarySchema';
+import {
+    applyIssueDecisionToMaster,
+    runAiConsistencyAudit,
+    validateMasterItinerary,
+    ValidationReport,
+} from '../../../src/lib/itineraryValidator';
 interface Props {
     onBack?: () => void;
     onSaved?: (savedPackageId?: string) => void;
@@ -21,7 +34,8 @@ interface Props {
 
 export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
     const {
-        tripDetails, updateTripDetails, items, grandTotal, taxAmount,
+        tripDetails, updateTripDetails, items, addItem, updateItem, removeItem,
+        updateDayMeta, updateExtraBuilderData, grandTotal, taxAmount,
         packageMarkupPercent, packageMarkupFlat, packageMarkupAmount,
         setPackageMarkup, formatCurrency, fxRates, markSaved, discountAmount, discountNote,
         editPackageId, setEditPackageId, currency, taxConfig, dayMeta, subtotal, faqs, extraBuilderData
@@ -34,6 +48,9 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
     const [isSaving, setIsSaving] = useState(false);
     const [showPdfTemplateModal, setShowPdfTemplateModal] = useState(false);
     const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+    const [isRunningAiAudit, setIsRunningAiAudit] = useState(false);
+    const [showCriticalExportPrompt, setShowCriticalExportPrompt] = useState(false);
+    const validationSectionRef = useRef<HTMLDivElement | null>(null);
     const [preferredTemplateId, setPreferredTemplateId] = useState<ItineraryPdfTemplateId>(() => {
         try {
             const saved = localStorage.getItem('shrawello_pdf_template_pref');
@@ -97,6 +114,155 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
     const destinationName = masterLocations?.find(
         l => String(l.id) === String(primaryLocationId) || (l.name && l.name.toLowerCase() === String(primaryLocationId).toLowerCase())
     )?.name || primaryLocationId || 'Paradise';
+
+    const liveMaster: MasterItineraryRecord = useMemo(
+        () => buildMasterItineraryFromBuilderState({
+            tripDetails,
+            items,
+            dayMeta,
+            faqs,
+            masterLocations,
+            grandTotal,
+            pricePerPax,
+            guestCount,
+            currency,
+            existingMaster: extraBuilderData?.masterItinerary || null,
+        }),
+        [tripDetails, items, dayMeta, faqs, masterLocations, grandTotal, pricePerPax, guestCount, currency, extraBuilderData?.masterItinerary]
+    );
+
+    const liveValidationReport: ValidationReport = useMemo(
+        () => validateMasterItinerary(liveMaster, extraBuilderData?.validationReport || null),
+        [liveMaster, extraBuilderData?.validationReport]
+    );
+
+    const handleBuilderValidationDecision = (
+        issueId: string,
+        decision: 'accepted' | 'rejected' | 'manual_edit',
+        manualValue?: string
+    ) => {
+        const targetIssue = liveValidationReport.issues.find(i => i.id === issueId);
+        const { master: nextMaster, report: nextReport } = applyIssueDecisionToMaster(
+            liveMaster,
+            liveValidationReport,
+            issueId,
+            decision,
+            manualValue
+        );
+
+        if (decision === 'accepted' && targetIssue?.suggestedFix) {
+            const { actionType, payload } = targetIssue.suggestedFix;
+            if (actionType === 'update_root_field') {
+                if (payload.field === 'syncFromDestinations') {
+                    updateTripDetails({ nights: Number(payload.nights), days: Number(payload.days) });
+                } else {
+                    updateTripDetails({ [payload.field]: payload.value } as any);
+                }
+            } else if (actionType === 'update_day_meta') {
+                updateDayMeta(Number(payload.dayNumber), payload.patch || {});
+            } else if (actionType === 'replace_hotel_leg') {
+                const clean = normalizeCleanHotelLabel(payload.hotelName, payload.city);
+                liveMaster.daysPlan.forEach(d => {
+                    const targetCityLow = String(payload.city || '').toLowerCase();
+                    if (d.overnightCity && d.overnightCity.toLowerCase() === targetCityLow) {
+                        updateDayMeta(d.dayNumber, { hotelName: clean.hotelName });
+                        items
+                            .filter(it => it.day === d.dayNumber && it.type === 'hotel')
+                            .forEach(it => {
+                                updateItem(it.id, {
+                                    title: formatHotelTimelineTitle(clean.hotelName, payload.city, 'checkin'),
+                                    hotelDetails: { ...(it.hotelDetails || {}), hotelName: clean.hotelName },
+                                });
+                            });
+                    }
+                });
+            } else if (actionType === 'remove_item') {
+                const match = items.find(
+                    it => it.day === payload.dayNumber && (it.id === payload.itemId || it.title === payload.itemTitle)
+                );
+                if (match) removeItem(match.id);
+            } else if (actionType === 'update_item') {
+                const match = items.find(
+                    it => it.day === payload.dayNumber && (it.id === payload.itemId || it.title === payload.itemTitle)
+                );
+                if (match) updateItem(match.id, payload.patch || {});
+            } else if (actionType === 'scrub_cliche') {
+                const match = items.find(
+                    it => it.day === payload.dayNumber && (it.id === payload.itemId || it.title === payload.itemTitle)
+                );
+                if (match) updateItem(match.id, { description: payload.newDescription });
+            } else if (actionType === 'add_transfer_item') {
+                addItem({
+                    id: createSafeId('fix-tr'),
+                    type: 'transport',
+                    day: Number(payload.dayNumber),
+                    title: `Private Highway Transfer: ${payload.fromCity} to ${payload.toCity}`,
+                    description: `Chauffeur-driven transfer from ${payload.fromCity} to ${payload.toCity}.`,
+                    netCost: 0,
+                    baseMarkupPercent: 0,
+                    extraMarkupFlat: 0,
+                    quantity: 1,
+                    time: '09:30',
+                    duration: '3-4 Hours',
+                });
+            } else if (actionType === 'remove_from_exclusions') {
+                updateTripDetails({ notIncluded: (tripDetails.notIncluded || []).filter(x => x !== payload.text) });
+            } else if (actionType === 'remove_from_inclusions') {
+                updateTripDetails({ included: (tripDetails.included || []).filter(x => x !== payload.text) });
+            }
+        } else if (decision === 'manual_edit' && manualValue?.trim() && targetIssue?.category === 'hotel_allocation') {
+            const targetCity = String(targetIssue.suggestedFix?.payload?.city || '').trim();
+            const clean = normalizeCleanHotelLabel(manualValue, targetCity);
+            liveMaster.daysPlan.forEach(d => {
+                if (d.overnightCity && (!targetCity || d.overnightCity.toLowerCase() === targetCity.toLowerCase())) {
+                    updateDayMeta(d.dayNumber, { hotelName: clean.hotelName });
+                    items
+                        .filter(it => it.day === d.dayNumber && it.type === 'hotel')
+                        .forEach(it => {
+                            updateItem(it.id, {
+                                title: formatHotelTimelineTitle(clean.hotelName, targetCity || d.overnightCity, 'checkin'),
+                                hotelDetails: { ...(it.hotelDetails || {}), hotelName: clean.hotelName },
+                            });
+                        });
+                }
+            });
+        }
+
+        updateExtraBuilderData({
+            masterItinerary: nextMaster,
+            validationReport: nextReport,
+        });
+    };
+
+    const handleRunBuilderAiAudit = async () => {
+        setIsRunningAiAudit(true);
+        try {
+            const extra = await runAiConsistencyAudit(liveMaster);
+            if (extra.length > 0) {
+                const seen = new Set(liveValidationReport.issues.map(i => i.id));
+                updateExtraBuilderData({
+                    validationReport: {
+                        ...liveValidationReport,
+                        issues: [...liveValidationReport.issues, ...extra.filter(i => !seen.has(i.id))],
+                    },
+                });
+                toast.success(`Free AI Audit found ${extra.length} additional operational note(s).`);
+            } else {
+                toast.success('Free AI Audit found no hidden operational risks!');
+            }
+        } finally {
+            setIsRunningAiAudit(false);
+        }
+    };
+
+    const handleRequestPdfDownload = () => {
+        if (liveValidationReport.summary.pendingCriticalCount > 0) {
+            setShowCriticalExportPrompt(true);
+            toast.warning(`${liveValidationReport.summary.pendingCriticalCount} critical consistency issue(s) need attention before PDF export.`);
+            return;
+        }
+        setShowPdfTemplateModal(true);
+    };
 
     const parseTimeToMinutes = (timeStr?: string): number => {
         if (!timeStr) return 9999;
@@ -213,6 +379,8 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                 terms_and_conditions: syncedTripDetails.termsAndConditions || null,
                 builderData: {
                     ...(extraBuilderData || {}),
+                    masterItinerary: liveMaster,
+                    validationReport: liveValidationReport,
                     tripDetails: syncedTripDetails,
                     items,
                     dayMeta,
@@ -325,6 +493,7 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                 getRoomTypeName,
                 itineraryList: generatePackageItinerary(),
                 dayMeta,
+                masterItinerary: liveMaster,
                 taxConfig,
                 taxAmount,
                 faqs,
@@ -385,6 +554,74 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                     <div className="ml-auto">
                         <p className="text-xs font-black text-amber-600 uppercase tracking-widest">Step 5 of 5</p>
                     </div>
+                </div>
+
+                {/* Pre-PDF Consistency Validator Card */}
+                <div ref={validationSectionRef} className="max-w-3xl mx-auto mb-6 print:hidden space-y-3">
+                    {showCriticalExportPrompt && liveValidationReport.summary.pendingCriticalCount > 0 && (
+                        <div role="alert" className="p-4 rounded-2xl border-2 border-rose-300 bg-rose-50 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+                            <div className="flex items-start gap-2.5 min-w-0">
+                                <ShieldAlert size={18} className="text-rose-700 shrink-0 mt-0.5" aria-hidden="true" />
+                                <div>
+                                    <p className="text-xs font-black text-rose-900">
+                                        {liveValidationReport.summary.pendingCriticalCount} Critical Consistency Issue(s) Pending
+                                    </p>
+                                    <p className="text-[11px] text-rose-800 mt-0.5">
+                                        Resolve them below before sending to the customer, or confirm override to export anyway.
+                                    </p>
+                                </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => validationSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                                    className="px-3 py-1.5 rounded-lg bg-white border border-rose-300 text-rose-800 text-xs font-bold cursor-pointer"
+                                >
+                                    Review Issues
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setShowCriticalExportPrompt(false);
+                                        setShowPdfTemplateModal(true);
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold cursor-pointer"
+                                >
+                                    Export PDF Anyway
+                                </button>
+                            </div>
+                        </div>
+                    )}
+
+                    <details open={liveValidationReport.summary.pendingCriticalCount > 0} className="rounded-2xl bg-white border border-stone-200 shadow-sm overflow-hidden">
+                        <summary className="px-4 py-3 flex items-center justify-between gap-3 cursor-pointer bg-stone-50/80 hover:bg-stone-100/70 select-none">
+                            <span className="flex items-center gap-2 text-xs font-black text-stone-900">
+                                {liveValidationReport.summary.isReadyForExport ? (
+                                    <CheckCircle2 size={16} className="text-emerald-600" aria-hidden="true" />
+                                ) : (
+                                    <ShieldAlert size={16} className="text-rose-600" aria-hidden="true" />
+                                )}
+                                Proposal Consistency &amp; Readiness Check (Score: {liveValidationReport.score}/100)
+                            </span>
+                            <span className="text-[11px] font-bold text-stone-600">
+                                {liveValidationReport.summary.pendingCriticalCount > 0
+                                    ? `${liveValidationReport.summary.pendingCriticalCount} Critical · ${liveValidationReport.summary.pendingWarningCount} Warnings`
+                                    : liveValidationReport.summary.pendingWarningCount > 0
+                                      ? `Ready · ${liveValidationReport.summary.pendingWarningCount} Warnings`
+                                      : 'Verified Ready for Export'}
+                            </span>
+                        </summary>
+                        <div className="p-3 border-t border-stone-200">
+                            <ValidationPanel
+                                compact
+                                report={liveValidationReport}
+                                auditTrail={liveMaster.auditTrail}
+                                onDecision={handleBuilderValidationDecision}
+                                onRunAiAudit={handleRunBuilderAiAudit}
+                                isRunningAiAudit={isRunningAiAudit}
+                            />
+                        </div>
+                    </details>
                 </div>
 
                 {/* Document */}
@@ -830,8 +1067,8 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                                 <ArrowLeft size={14} /> Edit
                             </button>
                         )}
-                        {/* Download PDF — Opens 3-Template Style Picker */}
-                        <button type="button" onClick={() => setShowPdfTemplateModal(true)} className="w-full py-2.5 bg-white border border-stone-200 text-stone-700 font-bold rounded-xl hover:bg-stone-50 transition-all flex items-center justify-center gap-2 text-xs">
+                        {/* Download PDF — Opens Consistency Gate or 3-Template Style Picker */}
+                        <button type="button" onClick={handleRequestPdfDownload} className="w-full py-2.5 bg-white border border-stone-200 text-stone-700 font-bold rounded-xl hover:bg-stone-50 transition-all flex items-center justify-center gap-2 text-xs">
                             <Download size={14} /> Download PDF
                         </button>
                     </div>
@@ -893,7 +1130,7 @@ export const StepReview: React.FC<Props> = ({ onBack, onSaved }) => {
                 <div className="flex items-center gap-2">
                     <button
                         type="button"
-                        onClick={() => setShowPdfTemplateModal(true)}
+                        onClick={handleRequestPdfDownload}
                         className="px-3.5 py-2 bg-stone-900 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-sm active:scale-95"
                     >
                         <Download size={14} /> PDF

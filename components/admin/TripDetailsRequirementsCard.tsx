@@ -127,8 +127,9 @@ export const TripDetailsRequirementsCard: React.FC<TripDetailsRequirementsCardPr
         );
     }
 
-    const isSubmitted = form.status === 'Submitted';
+    const isSubmitted = form.status === 'Submitted' || form.status === 'Reviewed';
     const passengers: any[] = form.passengers || [];
+    const editCount = Number(form.edit_count || 0);
 
     return (
         <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
@@ -147,7 +148,7 @@ export const TripDetailsRequirementsCard: React.FC<TripDetailsRequirementsCardPr
                         {isSubmitted ? <CheckCircle2 size={18} /> : <FileText size={18} />}
                     </div>
                     <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                             <h3 className="text-sm font-black text-slate-900 dark:text-white">
                                 Client Trip Input Checklist
                             </h3>
@@ -158,16 +159,29 @@ export const TripDetailsRequirementsCard: React.FC<TripDetailsRequirementsCardPr
                             }`}>
                                 {isSubmitted ? '✓ Form Submitted' : 'Form Link Sent'}
                             </span>
+                            {editCount > 0 && (
+                                <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300">
+                                    Edited {editCount}x
+                                </span>
+                            )}
+                            {form.trip_occasion && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                                    {form.trip_occasion}
+                                </span>
+                            )}
                         </div>
                         <p className="text-[11px] text-slate-400">
                             {isSubmitted && form.submitted_at
                                 ? `Submitted on ${new Date(form.submitted_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}`
                                 : `Created on ${new Date(form.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}`}
+                            {form.last_edited_at && (
+                                <> • Updated {new Date(form.last_edited_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</>
+                            )}
                         </p>
                     </div>
                 </div>
 
-                <div className="flex items-center gap-2 self-start sm:self-center">
+                <div className="flex items-center gap-2 self-start sm:self-center flex-wrap">
                     <button
                         type="button"
                         onClick={loadForm}
@@ -177,14 +191,14 @@ export const TripDetailsRequirementsCard: React.FC<TripDetailsRequirementsCardPr
                         <RefreshCw size={13} />
                     </button>
                     <a
-                        href={`/trip-details/${form.token}`}
+                        href={`/trip-details/${form.token}${isSubmitted ? '?edit=1' : ''}`}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold hover:bg-slate-200 transition-colors"
-                        title="View Public Form"
+                        title={isSubmitted ? "Open Form in Edit Mode" : "View Public Form"}
                     >
                         <ExternalLink size={12} />
-                        <span>View Form</span>
+                        <span>{isSubmitted ? 'Open / Edit Form' : 'View Form'}</span>
                     </a>
                     <TripFormShareButton
                         leadId={entityType === 'lead' ? entityId : undefined}
@@ -199,6 +213,17 @@ export const TripDetailsRequirementsCard: React.FC<TripDetailsRequirementsCardPr
 
             {/* Content Body */}
             <div className="p-4 sm:p-6 space-y-6">
+                {form.last_edit_summary && (
+                    <div className="p-3 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/80 dark:border-blue-800/60 text-xs text-blue-800 dark:text-blue-200 flex items-start gap-2">
+                        <AlertCircle size={15} className="shrink-0 text-blue-600 dark:text-blue-400 mt-0.5" />
+                        <div>
+                            <span className="font-black uppercase tracking-wider text-[10px] block text-blue-600 dark:text-blue-400">
+                                Latest Customer Update (Edit #{editCount})
+                            </span>
+                            <span className="font-semibold">{form.last_edit_summary}</span>
+                        </div>
+                    </div>
+                )}
                 
                 {/* Key Requirements Grid */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
@@ -257,7 +282,9 @@ export const TripDetailsRequirementsCard: React.FC<TripDetailsRequirementsCardPr
                     <div>
                         <span className="text-[10px] font-bold text-slate-400 uppercase block">Mode & Flight/Train Details:</span>
                         <p className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
-                            {form.flight_train_details || form.transportation_mode || 'Let Shrawello recommend'}
+                            {form.transportation_mode && form.flight_train_details
+                                ? `${form.transportation_mode} — ${form.flight_train_details}`
+                                : form.flight_train_details || form.transportation_mode || 'Let Shrawello recommend'}
                         </p>
                     </div>
                     {form.special_requirements && (
@@ -334,7 +361,9 @@ export const TripDetailsRequirementsCard: React.FC<TripDetailsRequirementsCardPr
                                                 {p.gender || '—'}
                                             </td>
                                             <td className="px-3 py-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
-                                                {p.aadhar_no || p.aadharCardNo || '—'}
+                                                {p.aadhar_later
+                                                    ? <span className="font-sans text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">Will share later</span>
+                                                    : (p.aadhar_no || p.aadharCardNo || '—')}
                                             </td>
                                             <td className="px-3 py-2.5 text-slate-600 dark:text-slate-300">
                                                 {p.mobile || p.phone || '—'}

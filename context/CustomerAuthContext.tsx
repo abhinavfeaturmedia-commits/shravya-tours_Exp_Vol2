@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { decodeJwtPayload, isJwtExpired } from '../src/lib/jwtUtils';
+import { formatFallbackDisplayName } from '../utils/nameUtils';
 
 export const CUSTOMER_JWT_KEY = 'shrawello_customer_jwt';
 const CUSTOMER_PROFILE_CACHE_KEY = 'shrawello_customer_profile_cache';
@@ -122,7 +123,7 @@ export const CustomerAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         if (payload.email) {
           setCustomer({
             id: Number(payload.id || 0),
-            name: payload.email.split('@')[0],
+            name: formatFallbackDisplayName(payload.email, 'Traveler'),
             email: payload.email,
             phone: '',
           });

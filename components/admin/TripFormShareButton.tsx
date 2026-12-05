@@ -104,7 +104,7 @@ export const TripFormShareButton: React.FC<TripFormShareButtonProps> = ({
         setShowMenu(false);
     };
 
-    const isSubmitted = status === 'Submitted';
+    const isSubmitted = status === 'Submitted' || status === 'Reviewed';
 
     // ─── Modal Dialog Component (rendered when modalData is set) ───
     const renderShareModal = () => {
@@ -143,8 +143,13 @@ export const TripFormShareButton: React.FC<TripFormShareButtonProps> = ({
 
                     <div>
                         <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">
-                            Shareable Public Link
+                            {isSubmitted ? 'Shareable View & Edit Link (Same Link)' : 'Shareable Public Link'}
                         </label>
+                        {isSubmitted && (
+                            <p className="text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-800/50 rounded-lg px-2.5 py-1.5 mb-2 font-medium">
+                                Already submitted — the customer can review or edit their answers anytime using this same link.
+                            </p>
+                        )}
                         <div className="flex items-center gap-2">
                             <input
                                 type="text"
@@ -241,7 +246,7 @@ export const TripFormShareButton: React.FC<TripFormShareButtonProps> = ({
                             className="w-full text-left px-2.5 py-2 rounded-lg text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center gap-2 transition-colors"
                         >
                             {copied ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} className="text-amber-500" />}
-                            <span>{copied ? 'Link Copied!' : 'Copy Shareable Link'}</span>
+                            <span>{copied ? 'Link Copied!' : isSubmitted ? 'Copy Edit / Form Link' : 'Copy Shareable Link'}</span>
                         </button>
                         <button
                             type="button"
@@ -249,7 +254,7 @@ export const TripFormShareButton: React.FC<TripFormShareButtonProps> = ({
                             className="w-full text-left px-2.5 py-2 rounded-lg text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center gap-2 transition-colors"
                         >
                             <MessageCircle size={14} className="text-emerald-500" />
-                            <span>Send via WhatsApp</span>
+                            <span>{isSubmitted ? 'Send Edit Link (WhatsApp)' : 'Send via WhatsApp'}</span>
                         </button>
                         <button
                             type="button"
@@ -301,8 +306,11 @@ export const TripFormShareButton: React.FC<TripFormShareButtonProps> = ({
 
                 {showMenu && (
                     <div className="absolute right-0 bottom-full mb-1 w-48 bg-white dark:bg-slate-800 rounded-xl shadow-xl border border-slate-200 dark:border-slate-700 p-1.5 z-50 animate-in fade-in zoom-in-95 text-left">
-                        <div className="px-2.5 py-1 text-[10px] font-black uppercase text-slate-400 border-b border-slate-100 dark:border-slate-700/60 mb-1">
-                            Trip Requirements Link
+                <div className="px-2.5 py-1 text-[10px] font-black uppercase text-slate-400 border-b border-slate-100 dark:border-slate-700/60 mb-1 flex items-center justify-between">
+                            <span>Trip Form Link</span>
+                            <span className={isSubmitted ? 'text-emerald-600' : 'text-amber-600'}>
+                                {isSubmitted ? 'Editable' : 'Pending'}
+                            </span>
                         </div>
                         <button
                             type="button"
@@ -310,7 +318,7 @@ export const TripFormShareButton: React.FC<TripFormShareButtonProps> = ({
                             className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 flex items-center gap-2"
                         >
                             {copied ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} />}
-                            {copied ? 'Copied Link!' : 'Copy Form Link'}
+                            {copied ? 'Copied Link!' : isSubmitted ? 'Copy Edit / Form Link' : 'Copy Form Link'}
                         </button>
                         <button
                             type="button"
@@ -318,7 +326,7 @@ export const TripFormShareButton: React.FC<TripFormShareButtonProps> = ({
                             className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center gap-2"
                         >
                             <MessageCircle size={13} />
-                            Send via WhatsApp
+                            {isSubmitted ? 'Send Edit Link (WhatsApp)' : 'Send via WhatsApp'}
                         </button>
                         <button
                             type="button"

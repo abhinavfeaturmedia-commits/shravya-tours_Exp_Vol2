@@ -1,6 +1,6 @@
 /**
  * Proposal File & PDF Extraction Utility
- * Supports PDFs (bundled pdfjs-dist with CDN fallback + table-column preservation + selective Vision OCR),
+ * Supports PDFs (legacy polyfilled pdfjs-dist with Vite .js worker + CDN fallback + table-column preservation + selective Vision OCR),
  * WhatsApp/quote screenshots (PNG/JPG/WebP), Word documents (.docx), and Excel/CSV rate sheets (.xlsx/.xls/.csv).
  */
 
@@ -11,21 +11,42 @@ declare global {
 }
 
 const PDFJS_CDN_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-const PDFJS_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-const PDFJS_CMAP_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/cmaps/';
+const PDFJS_CDN_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const PDFJS_CDN_CMAP_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/cmaps/';
+
+type PdfEngineSource = 'local' | 'cdn';
 
 let pdfjsLoadingPromise: Promise<any> | null = null;
+let pdfjsEngineSource: PdfEngineSource = 'local';
+
+function configureLocalPdfWorker(pdfjs: any, workerUrl: string): void {
+  if (pdfjs?.GlobalWorkerOptions && workerUrl) {
+    pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+  }
+}
 
 /**
- * Loads PDF.js locally via bundled pdfjs-dist first, falling back to CDN if needed.
+ * Loads PDF.js locally via legacy polyfilled pdfjs-dist + Vite .js worker first,
+ * falling back to CDN UMD build if local import fails.
+ * Why .js worker (?worker&url) instead of new URL('...mjs'): some hosts/CDNs (including Hostinger)
+ * serve `.mjs` with Content-Type: text/plain, causing browsers to block module workers & fake-worker imports.
  */
-export async function loadPdfJs(): Promise<any> {
+export async function loadPdfJs(forceCdn = false): Promise<any> {
   if (typeof window === 'undefined') {
     throw new Error('PDF extraction is only supported in browser environments.');
   }
 
-  if (window.pdfjsLib) {
+  if (!forceCdn && window.pdfjsLib) {
     return window.pdfjsLib;
+  }
+
+  if (forceCdn) {
+    pdfjsLoadingPromise = loadPdfJsFromCdn().then((cdnLib) => {
+      pdfjsEngineSource = 'cdn';
+      window.pdfjsLib = cdnLib;
+      return cdnLib;
+    });
+    return pdfjsLoadingPromise;
   }
 
   if (pdfjsLoadingPromise) {
@@ -34,37 +55,52 @@ export async function loadPdfJs(): Promise<any> {
 
   pdfjsLoadingPromise = (async () => {
     try {
-      const pdfjs = await import('pdfjs-dist');
-      if (pdfjs?.GlobalWorkerOptions) {
-        pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-          'pdfjs-dist/build/pdf.worker.min.mjs',
-          import.meta.url
-        ).toString();
-      }
+      const [{ default: workerUrl }, pdfjs] = await Promise.all([
+        import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?worker&url'),
+        import('pdfjs-dist/legacy/build/pdf.mjs'),
+      ]);
+      configureLocalPdfWorker(pdfjs, workerUrl);
+      pdfjsEngineSource = 'local';
       window.pdfjsLib = pdfjs;
       return pdfjs;
     } catch (localErr) {
       console.warn('[PDF Extractor] Local pdfjs-dist load failed, trying CDN fallback:', localErr);
-      return loadPdfJsFromCdn();
+      const cdnLib = await loadPdfJsFromCdn();
+      pdfjsEngineSource = 'cdn';
+      window.pdfjsLib = cdnLib;
+      return cdnLib;
     }
-  })();
+  })().catch((err) => {
+    pdfjsLoadingPromise = null;
+    throw err;
+  });
 
   return pdfjsLoadingPromise;
 }
 
 function loadPdfJsFromCdn(): Promise<any> {
   return new Promise((resolve, reject) => {
-    const existingScript = document.querySelector(`script[src="${PDFJS_CDN_URL}"]`);
+    const existingScript = document.querySelector(`script[src="${PDFJS_CDN_URL}"]`) as HTMLScriptElement | null;
     if (existingScript) {
-      existingScript.addEventListener('load', () => {
+      if (window.pdfjsLib && pdfjsEngineSource === 'cdn') {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_CDN_WORKER_URL;
+        resolve(window.pdfjsLib);
+        return;
+      }
+      const onLoad = () => {
         if (window.pdfjsLib) {
-          window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_CDN_WORKER_URL;
           resolve(window.pdfjsLib);
         } else {
           reject(new Error('PDF.js script loaded but window.pdfjsLib is undefined.'));
         }
-      });
-      existingScript.addEventListener('error', () => reject(new Error('Failed to load PDF.js from CDN.')));
+      };
+      if (existingScript.dataset.loaded === 'true') {
+        onLoad();
+        return;
+      }
+      existingScript.addEventListener('load', onLoad, { once: true });
+      existingScript.addEventListener('error', () => reject(new Error('Failed to load PDF.js from CDN.')), { once: true });
       return;
     }
 
@@ -72,16 +108,103 @@ function loadPdfJsFromCdn(): Promise<any> {
     script.src = PDFJS_CDN_URL;
     script.async = true;
     script.onload = () => {
+      script.dataset.loaded = 'true';
       if (window.pdfjsLib) {
-        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_CDN_WORKER_URL;
         resolve(window.pdfjsLib);
       } else {
         reject(new Error('PDF.js script loaded but window.pdfjsLib is not available.'));
       }
     };
-    script.onerror = () => reject(new Error('Failed to load PDF.js. Please check your connection.'));
+    script.onerror = () => reject(new Error('Failed to load PDF.js. Please check your internet connection.'));
     document.head.appendChild(script);
   });
+}
+
+function isPasswordProtectedPdfError(err: any): boolean {
+  const name = String(err?.name || '');
+  const msg = String(err?.message || '');
+  return name === 'PasswordException' || /password/i.test(msg);
+}
+
+function buildPdfDocumentOptions(pdfjs: any, rawBytes: Uint8Array, source: PdfEngineSource): Record<string, any> {
+  // Always clone bytes (.slice()) because PDF.js transfers the ArrayBuffer to its worker, detaching the original
+  const data = rawBytes.slice();
+  if (source === 'cdn') {
+    return {
+      data,
+      cMapUrl: PDFJS_CDN_CMAP_URL,
+      cMapPacked: true,
+    };
+  }
+  const ver = String(pdfjs?.version || '6.5.438').replace(/[^0-9a-zA-Z._-]/g, '') || '6.5.438';
+  const cdnBase = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${ver}`;
+  return {
+    data,
+    cMapUrl: `${cdnBase}/cmaps/`,
+    cMapPacked: true,
+    standardFontDataUrl: `${cdnBase}/standard_fonts/`,
+    wasmUrl: `${cdnBase}/wasm/`,
+  };
+}
+
+async function runWithPdfDocument<T>(
+  rawBytes: Uint8Array,
+  signal: AbortSignal | undefined,
+  task: (pdfDoc: any, pdfjs: any) => Promise<T>
+): Promise<T> {
+  throwIfAborted(signal);
+  let pdfjs = await loadPdfJs(false);
+  let source: PdfEngineSource = pdfjsEngineSource;
+
+  const executeAttempt = async (engine: any, engineSource: PdfEngineSource): Promise<T> => {
+    throwIfAborted(signal);
+    const loadingTask = engine.getDocument(buildPdfDocumentOptions(engine, rawBytes, engineSource));
+    let pdfDoc: any = null;
+    try {
+      pdfDoc = await loadingTask.promise;
+      throwIfAborted(signal);
+      return await task(pdfDoc, engine);
+    } finally {
+      try {
+        await loadingTask?.destroy?.();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  };
+
+  try {
+    return await executeAttempt(pdfjs, source);
+  } catch (firstErr: any) {
+    if (firstErr?.name === 'AbortError' || signal?.aborted) {
+      throw firstErr;
+    }
+    if (isPasswordProtectedPdfError(firstErr)) {
+      throw new Error('This PDF is password-protected. Please remove the password or paste the quote text.');
+    }
+
+    if (source === 'local') {
+      console.warn('[PDF Extractor] Local PDF.js attempt failed, retrying with CDN PDF.js:', firstErr);
+      try {
+        pdfjs = await loadPdfJs(true);
+        source = 'cdn';
+        return await executeAttempt(pdfjs, source);
+      } catch (cdnErr: any) {
+        if (cdnErr?.name === 'AbortError' || signal?.aborted) {
+          throw cdnErr;
+        }
+        if (isPasswordProtectedPdfError(cdnErr)) {
+          throw new Error('This PDF is password-protected. Please remove the password or paste the quote text.');
+        }
+        const detail = cdnErr?.message || firstErr?.message || 'PDF could not be decoded';
+        throw new Error(`Could not read this PDF (${detail}). Try re-saving it or uploading page screenshots.`);
+      }
+    }
+
+    const detail = firstErr?.message || 'PDF could not be decoded';
+    throw new Error(`Could not read this PDF (${detail}). Try re-saving it or uploading page screenshots.`);
+  }
 }
 
 export interface ExtractedPdfPage {
@@ -226,62 +349,59 @@ async function countEmbeddedImagesOnPage(page: any, pdfjs: any): Promise<number>
  */
 export async function extractTextFromPdf(file: File, signal?: AbortSignal): Promise<ExtractedPdfData> {
   throwIfAborted(signal);
-  const pdfjs = await loadPdfJs();
-  const arrayBuffer = await file.arrayBuffer();
+  const rawBytes = new Uint8Array(await file.arrayBuffer());
   throwIfAborted(signal);
-
-  const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(arrayBuffer),
-    cMapUrl: PDFJS_CMAP_URL,
-    cMapPacked: true,
-  });
-
-  const pdfDoc = await loadingTask.promise;
-  const pageCount = pdfDoc.numPages;
-  const pages: ExtractedPdfPage[] = [];
-
-  for (let i = 1; i <= pageCount; i++) {
-    throwIfAborted(signal);
-    const page = await pdfDoc.getPage(i);
-    const textContent = await page.getTextContent();
-    const pageText = reconstructPageLines(textContent.items || []);
-    const charCount = pageText.replace(/\s+/g, '').length;
-    const imageCount = await countEmbeddedImagesOnPage(page, pdfjs);
-    const reconstructedLines = pageText ? pageText.split('\n').filter(Boolean) : [];
-    const pipeLineCount = reconstructedLines.filter(line => line.includes(' | ')).length;
-    // Trigger visual Vision OCR on multi-column/table PDFs (>20% pipe-delimited rows) even when text charCount >= 600
-    const hasDenseColumns =
-      reconstructedLines.length >= 5 &&
-      pipeLineCount >= 3 &&
-      (pipeLineCount / reconstructedLines.length) > 0.2;
-    const needsVisionOcr =
-      charCount < 100 ||
-      hasDenseColumns ||
-      (imageCount >= 1 && charCount < 600);
-
-    pages.push({
-      pageNumber: i,
-      text: pageText,
-      charCount,
-      imageCount,
-      needsVisionOcr,
-      hasDenseColumns,
-    });
+  if (rawBytes.byteLength === 0) {
+    throw new Error(`The file "${file.name}" is empty (0 bytes).`);
   }
 
-  const nonEmptyPages = pages.filter(p => p.charCount > 0);
-  const fullText = nonEmptyPages
-    .map(p => `--- PAGE ${p.pageNumber} ---\n${p.text}`)
-    .join('\n\n');
-  const realCharCount = pages.reduce((sum, p) => sum + p.charCount, 0);
+  return runWithPdfDocument(rawBytes, signal, async (pdfDoc, pdfjs) => {
+    const pageCount = pdfDoc.numPages;
+    const pages: ExtractedPdfPage[] = [];
 
-  return {
-    text: fullText,
-    realCharCount,
-    pageCount,
-    pages,
-    fileName: file.name,
-  };
+    for (let i = 1; i <= pageCount; i++) {
+      throwIfAborted(signal);
+      const page = await pdfDoc.getPage(i);
+      const textContent = await page.getTextContent();
+      const pageText = reconstructPageLines(textContent.items || []);
+      const charCount = pageText.replace(/\s+/g, '').length;
+      const imageCount = await countEmbeddedImagesOnPage(page, pdfjs);
+      const reconstructedLines = pageText ? pageText.split('\n').filter(Boolean) : [];
+      const pipeLineCount = reconstructedLines.filter(line => line.includes(' | ')).length;
+      // Trigger visual Vision OCR on multi-column/table PDFs (>20% pipe-delimited rows) even when text charCount >= 600
+      const hasDenseColumns =
+        reconstructedLines.length >= 5 &&
+        pipeLineCount >= 3 &&
+        (pipeLineCount / reconstructedLines.length) > 0.2;
+      const needsVisionOcr =
+        charCount < 100 ||
+        hasDenseColumns ||
+        (imageCount >= 1 && charCount < 600);
+
+      pages.push({
+        pageNumber: i,
+        text: pageText,
+        charCount,
+        imageCount,
+        needsVisionOcr,
+        hasDenseColumns,
+      });
+    }
+
+    const nonEmptyPages = pages.filter(p => p.charCount > 0);
+    const fullText = nonEmptyPages
+      .map(p => `--- PAGE ${p.pageNumber} ---\n${p.text}`)
+      .join('\n\n');
+    const realCharCount = pages.reduce((sum, p) => sum + p.charCount, 0);
+
+    return {
+      text: fullText,
+      realCharCount,
+      pageCount,
+      pages,
+      fileName: file.name,
+    };
+  });
 }
 
 /**
@@ -307,57 +427,155 @@ export async function renderPdfPagesToImages(
 ): Promise<Array<{ pageNumber: number; label?: string; dataUrl: string }>> {
   try {
     throwIfAborted(signal);
-    const pdfjs = await loadPdfJs();
-    const arrayBuffer = await file.arrayBuffer();
+    const rawBytes = new Uint8Array(await file.arrayBuffer());
     throwIfAborted(signal);
+    if (rawBytes.byteLength === 0) return [];
 
-    const loadingTask = pdfjs.getDocument({
-      data: new Uint8Array(arrayBuffer),
-      cMapUrl: PDFJS_CMAP_URL,
-      cMapPacked: true,
-    });
+    return await runWithPdfDocument(rawBytes, signal, async (pdfDoc) => {
+      const targetPages = (pageNumbers && pageNumbers.length > 0
+        ? pageNumbers.filter(n => n >= 1 && n <= pdfDoc.numPages)
+        : Array.from({ length: pdfDoc.numPages }, (_, idx) => idx + 1)
+      ).slice(0, maxPages);
 
-    const pdfDoc = await loadingTask.promise;
-    const targetPages = (pageNumbers && pageNumbers.length > 0
-      ? pageNumbers.filter(n => n >= 1 && n <= pdfDoc.numPages)
-      : Array.from({ length: pdfDoc.numPages }, (_, idx) => idx + 1)
-    ).slice(0, maxPages);
+      const rendered: Array<{ pageNumber: number; label?: string; dataUrl: string }> = [];
 
-    const rendered: Array<{ pageNumber: number; label?: string; dataUrl: string }> = [];
+      for (const pageNum of targetPages) {
+        throwIfAborted(signal);
+        const page = await pdfDoc.getPage(pageNum);
+        const baseViewport = page.getViewport({ scale: 1 });
+        // Cap both width and height so ultra-tall scroll PDFs never exceed browser canvas limits
+        const widthScale = 1400 / Math.max(baseViewport.width, 1);
+        const heightScale = 2400 / Math.max(baseViewport.height, 1);
+        const targetScale = Math.min(1.6, Math.max(0.4, Math.min(widthScale, heightScale)));
+        const viewport = page.getViewport({ scale: targetScale });
 
-    for (const pageNum of targetPages) {
-      throwIfAborted(signal);
-      const page = await pdfDoc.getPage(pageNum);
-      const baseViewport = page.getViewport({ scale: 1 });
-      const targetScale = Math.min(1.6, Math.max(1.0, 1400 / Math.max(baseViewport.width, 1)));
-      const viewport = page.getViewport({ scale: targetScale });
-
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(viewport.width);
-      canvas.height = Math.round(viewport.height);
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvasContext: ctx, viewport }).promise;
-        rendered.push({
-          pageNumber: pageNum,
-          label: `${file.name} · Page ${pageNum}`,
-          dataUrl: canvas.toDataURL('image/jpeg', 0.78),
-        });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const ctx = canvas.getContext('2d');
+        try {
+          if (ctx) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+            if (dataUrl && dataUrl.startsWith('data:image/') && dataUrl.length > 32) {
+              rendered.push({
+                pageNumber: pageNum,
+                label: `${file.name} · Page ${pageNum}`,
+                dataUrl,
+              });
+            }
+          }
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
       }
-    }
 
-    return rendered;
+      return rendered;
+    });
   } catch (err: any) {
-    if (err?.name === 'AbortError') throw err;
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
     console.warn('[PDF Extractor] Could not render PDF pages to images:', err);
     return [];
   }
 }
 
+async function extractZipMediaImages(
+  zip: any,
+  mediaPattern: RegExp,
+  fileName: string,
+  maxImages = MAX_OCR_PAGES
+): Promise<Array<{ pageNumber: number; label?: string; dataUrl: string }>> {
+  const images: Array<{ pageNumber: number; label?: string; dataUrl: string }> = [];
+  const mediaEntries = Object.keys(zip.files)
+    .filter(name => mediaPattern.test(name))
+    .slice(0, maxImages);
+
+  for (let i = 0; i < mediaEntries.length; i++) {
+    const entry = mediaEntries[i];
+    const base64 = await zip.file(entry)?.async('base64');
+    if (base64) {
+      const ext = entry.split('.').pop()?.toLowerCase() || 'jpeg';
+      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      images.push({
+        pageNumber: i + 1,
+        label: `${fileName} · Embedded Image ${i + 1}`,
+        dataUrl: `data:${mime};base64,${base64}`,
+      });
+    }
+  }
+  return images;
+}
+
+function extractWordXmlLines(xmlStr: string): string[] {
+  const xml = new DOMParser().parseFromString(xmlStr, 'application/xml');
+  const lines: string[] = [];
+
+  const getTextOfNode = (node: Element, keepNewlines = true): string => {
+    const texts: string[] = [];
+    const walker = xml.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+    let current = walker.currentNode as Element | null;
+    while (current) {
+      if (current.localName === 't' || current.localName === 'delText') {
+        texts.push(current.textContent || '');
+      } else if (current.localName === 'tab') {
+        texts.push(' ');
+      } else if (current.localName === 'br' || current.localName === 'cr') {
+        texts.push('\n');
+      }
+      current = walker.nextNode() as Element | null;
+    }
+    const joined = texts.join('');
+    if (!keepNewlines) {
+      return joined.replace(/\s+/g, ' ').trim();
+    }
+    return joined
+      .split('\n')
+      .map(part => part.replace(/[ \t]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+  };
+
+  const visitElement = (el: Element): void => {
+    if (el.localName === 'p') {
+      const text = getTextOfNode(el, true);
+      if (text) {
+        text.split('\n').forEach(line => {
+          if (line.trim()) lines.push(line.trim());
+        });
+      }
+      return;
+    }
+    if (el.localName === 'tbl') {
+      const rows = Array.from(el.children).filter(c => c.localName === 'tr');
+      const fallbackRows = rows.length > 0 ? rows : Array.from(el.getElementsByTagNameNS('*', 'tr'));
+      fallbackRows.forEach(tr => {
+        const directCells = Array.from(tr.children).filter(c => c.localName === 'tc');
+        const cellNodes = directCells.length > 0 ? directCells : Array.from(tr.getElementsByTagNameNS('*', 'tc'));
+        const cells = cellNodes
+          .map(tc => getTextOfNode(tc, false))
+          .filter(Boolean);
+        if (cells.length > 0) lines.push(cells.join(' | '));
+      });
+      return;
+    }
+    Array.from(el.children).forEach(visitElement);
+  };
+
+  const root = xml.getElementsByTagNameNS('*', 'body')[0] || xml.documentElement;
+  if (root) {
+    visitElement(root);
+  }
+  return lines;
+}
+
 async function extractFromImageFile(file: File, signal?: AbortSignal): Promise<ExtractedProposalInput> {
   throwIfAborted(signal);
+  if (file.size === 0) {
+    throw new Error(`The image "${file.name}" is empty (0 bytes).`);
+  }
   let processedFile = file;
   if (file.size > 900 * 1024) {
     try {
@@ -373,6 +591,9 @@ async function extractFromImageFile(file: File, signal?: AbortSignal): Promise<E
   }
   throwIfAborted(signal);
   const dataUrl = await fileToBase64(processedFile);
+  if (!dataUrl || !dataUrl.startsWith('data:image/') || dataUrl.length < 32) {
+    throw new Error(`Could not read image "${file.name}". Please check the file or try another screenshot.`);
+  }
   return {
     fileKind: 'image',
     fileName: file.name,
@@ -385,6 +606,9 @@ async function extractFromImageFile(file: File, signal?: AbortSignal): Promise<E
 }
 
 async function extractFromDocxFile(file: File): Promise<ExtractedProposalInput> {
+  if (file.size === 0) {
+    throw new Error(`The Word file "${file.name}" is empty (0 bytes).`);
+  }
   const JSZip = (await import('jszip')).default;
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const docXml = await zip.file('word/document.xml')?.async('string');
@@ -392,63 +616,29 @@ async function extractFromDocxFile(file: File): Promise<ExtractedProposalInput> 
     throw new Error('Could not find document content inside this Word (.docx) file.');
   }
 
-  const xml = new DOMParser().parseFromString(docXml, 'application/xml');
-  const lines: string[] = [];
+  const lines = extractWordXmlLines(docXml);
+  const seen = new Set(lines);
 
-  const getTextOfNode = (node: Element): string => {
-    const texts: string[] = [];
-    const walker = xml.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
-    let current = walker.currentNode as Element | null;
-    while (current) {
-      if (current.localName === 't') {
-        texts.push(current.textContent || '');
-      } else if (current.localName === 'tab') {
-        texts.push(' ');
-      } else if (current.localName === 'br') {
-        texts.push('\n');
-      }
-      current = walker.nextNode() as Element | null;
-    }
-    return texts.join('').replace(/\s+/g, ' ').trim();
-  };
-
-  const body = xml.getElementsByTagNameNS('*', 'body')[0] || xml.documentElement;
-  Array.from(body.children).forEach(child => {
-    if (child.localName === 'p') {
-      const text = getTextOfNode(child);
-      if (text) lines.push(text);
-    } else if (child.localName === 'tbl') {
-      const rows = Array.from(child.getElementsByTagNameNS('*', 'tr'));
-      rows.forEach(tr => {
-        const cells = Array.from(tr.getElementsByTagNameNS('*', 'tc'))
-          .map(tc => getTextOfNode(tc))
-          .filter(Boolean);
-        if (cells.length > 0) lines.push(cells.join(' | '));
-      });
-    }
-  });
-
-  const rawText = lines.join('\n').trim();
-  const images: Array<{ pageNumber: number; label?: string; dataUrl: string }> = [];
-
-  if (rawText.length < 80) {
-    const mediaEntries = Object.keys(zip.files)
-      .filter(name => /^word\/media\/.+\.(png|jpe?g|webp)$/i.test(name))
-      .slice(0, 6);
-    for (let i = 0; i < mediaEntries.length; i++) {
-      const entry = mediaEntries[i];
-      const base64 = await zip.file(entry)?.async('base64');
-      if (base64) {
-        const ext = entry.split('.').pop()?.toLowerCase() || 'jpeg';
-        const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-        images.push({
-          pageNumber: i + 1,
-          label: `${file.name} · Embedded Image ${i + 1}`,
-          dataUrl: `data:${mime};base64,${base64}`,
-        });
+  // Also include Word headers/footers (often hold package title, supplier contact, or pricing notes)
+  const extraParts = Object.keys(zip.files)
+    .filter(name => /^word\/(header|footer)\d*\.xml$/i.test(name))
+    .sort();
+  for (const partName of extraParts) {
+    const partXml = await zip.file(partName)?.async('string');
+    if (partXml) {
+      for (const extraLine of extractWordXmlLines(partXml)) {
+        if (!seen.has(extraLine)) {
+          seen.add(extraLine);
+          lines.push(extraLine);
+        }
       }
     }
   }
+
+  const rawText = lines.join('\n').trim();
+  const images = rawText.replace(/\s+/g, '').length < 80
+    ? await extractZipMediaImages(zip, /^word\/media\/.+\.(png|jpe?g|webp)$/i, file.name)
+    : [];
 
   return {
     fileKind: 'docx',
@@ -468,9 +658,12 @@ async function extractFromDocxFile(file: File): Promise<ExtractedProposalInput> 
 }
 
 async function extractFromSpreadsheetFile(file: File): Promise<ExtractedProposalInput> {
+  if (file.size === 0) {
+    throw new Error(`The spreadsheet "${file.name}" is empty (0 bytes).`);
+  }
   const lower = file.name.toLowerCase();
   if (lower.endsWith('.csv') || lower.endsWith('.txt')) {
-    const text = (await file.text()).trim();
+    const text = (await file.text()).replace(/^\uFEFF/, '').trim();
     return {
       fileKind: 'spreadsheet',
       fileName: file.name,
@@ -482,37 +675,51 @@ async function extractFromSpreadsheetFile(file: File): Promise<ExtractedProposal
     };
   }
 
+  const buffer = await file.arrayBuffer();
   const XLSX = await import('xlsx');
-  const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+  const wb = XLSX.read(buffer, { type: 'array' });
   const sheetTexts: string[] = [];
 
-  wb.SheetNames.slice(0, 6).forEach(sheetName => {
+  for (const sheetName of wb.SheetNames) {
+    if (sheetTexts.length >= 20) break;
     const sheet = wb.Sheets[sheetName];
-    if (!sheet) return;
-    const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '' });
+    if (!sheet) continue;
+    const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '', raw: false });
     const rowLines = rows
       .map(r => (Array.isArray(r) ? r.map(c => String(c ?? '').trim()).filter(Boolean).join(' | ') : ''))
       .filter(Boolean);
     if (rowLines.length > 0) {
       sheetTexts.push(`--- SHEET: ${sheetName} ---\n${rowLines.join('\n')}`);
     }
-  });
+  }
 
   const rawText = sheetTexts.join('\n\n').trim();
+  let images: Array<{ pageNumber: number; label?: string; dataUrl: string }> = [];
+
+  if (rawText.replace(/\s+/g, '').length < 80 && /\.(xlsx|xlsm)$/i.test(lower)) {
+    try {
+      const JSZip = (await import('jszip')).default;
+      const zip = await JSZip.loadAsync(buffer);
+      images = await extractZipMediaImages(zip, /^xl\/media\/.+\.(png|jpe?g|webp)$/i, file.name);
+    } catch {
+      images = [];
+    }
+  }
+
   return {
     fileKind: 'spreadsheet',
     fileName: file.name,
     rawText,
-    pageCount: wb.SheetNames.length,
+    pageCount: Math.max(1, wb.SheetNames.length),
     pages: [{
       pageNumber: 1,
       text: rawText,
       charCount: rawText.replace(/\s+/g, '').length,
-      imageCount: 0,
-      needsVisionOcr: false,
+      imageCount: images.length,
+      needsVisionOcr: images.length > 0 && rawText.length < 80,
     }],
-    images: [],
-    ocrPagesRendered: [],
+    images,
+    ocrPagesRendered: images.map(img => img.pageNumber),
   };
 }
 
@@ -550,15 +757,22 @@ async function extractSingleFileProposal(
     pages: [],
     fileName: input.name,
   };
+  let pdfExtractError: Error | null = null;
 
   try {
     extracted = await extractTextFromPdf(input, signal);
   } catch (extractErr: any) {
-    if (extractErr?.name === 'AbortError') throw extractErr;
-    console.warn('[Proposal Extractor] PDF text extraction warning:', extractErr);
+    if (extractErr?.name === 'AbortError' || signal?.aborted) throw extractErr;
+    if (isPasswordProtectedPdfError(extractErr)) throw extractErr;
+    pdfExtractError = extractErr instanceof Error ? extractErr : new Error(String(extractErr || 'Failed to read PDF'));
+    console.warn('[Proposal Extractor] PDF text extraction failed after local & fallback attempts:', extractErr);
   }
 
   throwIfAborted(signal);
+  if (pdfExtractError && extracted.pageCount === 0) {
+    throw pdfExtractError;
+  }
+
   const ocrPageNums = extracted.pages.filter(p => p.needsVisionOcr).map(p => p.pageNumber);
   const allCandidatePages = ocrPageNums.length > 0
     ? ocrPageNums

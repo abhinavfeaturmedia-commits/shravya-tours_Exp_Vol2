@@ -5,6 +5,7 @@ import { useData } from '../../../context/DataContext';
 import { LeadBriefContext } from '../ItineraryWizard';
 import BrandSelect from '../../ui/BrandSelect';
 import { toast } from 'sonner';
+import { GuestPreferencesDisplay } from '../../admin/GuestPreferencesDisplay';
 
 interface ClientLeadQuoteCardProps {
     leadBrief?: LeadBriefContext | null;
@@ -84,9 +85,9 @@ export const ClientLeadQuoteCard: React.FC<ClientLeadQuoteCardProps> = ({ leadBr
                         {leadBrief.startDate && <span>Preferred Dates: <strong>{leadBrief.startDate}{leadBrief.endDate ? ` → ${leadBrief.endDate}` : ''}</strong></span>}
                     </div>
                     {leadBrief.preferences && (
-                        <p className="text-[11px] text-indigo-800 bg-white/70 rounded-lg px-2.5 py-1.5 border border-indigo-100">
-                            Notes: {leadBrief.preferences}
-                        </p>
+                        <div className="bg-white/70 rounded-lg px-2.5 py-1.5 border border-indigo-100">
+                            <GuestPreferencesDisplay value={leadBrief.preferences} variant="compact" />
+                        </div>
                     )}
                 </div>
             )}

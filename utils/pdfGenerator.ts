@@ -1003,21 +1003,21 @@ export const generateTrueInvoicePDF = async (
     let tableColStyles: Record<number, any> = {};
     let bodyData: any[] = [];
 
-    // Helper to resolve accurate metrics for an item with robust fallback inference
+    // Helper to resolve accurate metrics for an item with robust fallback inference and locked-total preservation
     const resolveItemMetrics = (item: any) => {
-        const qty = Number(item.quantity) || 1;
+        const qty = Math.max(1, Number(item.quantity) || 1);
         let daysKmStr = item.total_days_km ? String(item.total_days_km).trim() : '';
         let daysKm = parseDaysKm(daysKmStr);
         const rate = Number(item.unit_price) || 0;
-        const taxRate = Number(item.tax_rate) || 0;
+        const taxRate = docData.is_gst === 1 ? (Number(item.tax_rate) || 0) : 0;
+        const storedTax = Number(item.tax_amount) || 0;
+        const storedTotal = Number(item.total) || 0;
 
         // Resilient inference: If daysKmStr is missing/defaulted to 1, but stored item.total or item.tax_amount
         // indicates multi-day/km fare (e.g. total = 26,775 while rate = 17)
-        if ((!daysKmStr || daysKm === 1) && Number(item.total) > 0 && rate > 0) {
-            const storedTax = Number(item.tax_amount) || 0;
-            const storedTotal = Number(item.total) || 0;
+        if ((!daysKmStr || daysKm === 1) && storedTotal > 0 && rate > 0) {
             const baseVal = storedTax > 0 ? (storedTotal - storedTax) : (taxRate > 0 ? (storedTotal / (1 + taxRate / 100)) : storedTotal);
-            const inferred = Math.round(baseVal / rate);
+            const inferred = Math.round(baseVal / (qty * rate));
             if (inferred > 1) {
                 daysKm = inferred;
                 const isKm = /km/i.test(item.description || '') || /km/i.test(daysKmStr);
@@ -1025,9 +1025,12 @@ export const generateTrueInvoicePDF = async (
             }
         }
 
-        const baseAmount = daysKm * rate;
-        const taxAmount = Number(item.tax_amount) > 0 ? Number(item.tax_amount) : baseAmount * (taxRate / 100);
-        const total = Number(item.total) > 0 ? Number(item.total) : baseAmount + taxAmount;
+        // Honor persisted line totals on locked/saved records before falling back to qty * daysKm * rate
+        const baseAmount = storedTotal > 0
+            ? (storedTax > 0 ? (storedTotal - storedTax) : (taxRate > 0 ? (storedTotal / (1 + taxRate / 100)) : storedTotal))
+            : (qty * daysKm * rate);
+        const taxAmount = storedTax > 0 ? storedTax : (baseAmount * (taxRate / 100));
+        const total = storedTotal > 0 ? storedTotal : (baseAmount + taxAmount);
 
         return {
             qty,

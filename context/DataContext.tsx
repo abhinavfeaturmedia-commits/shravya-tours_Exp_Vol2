@@ -347,6 +347,8 @@ const INITIAL_MEMBERSHIP_PLANS: MembershipPlan[] = [
 interface DataContextType {
   packages: Package[];
   bookings: Booking[];
+  unlinkedTransactions: any[];
+  isDataLoading: boolean;
   leads: Lead[];
   customers: Customer[];
   inventory: Record<string, DailySlot>;
@@ -553,6 +555,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Core Data (fetched from API)
   const [packages, setPackages] = useState<Package[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [unlinkedTransactions, setUnlinkedTransactions] = useState<any[]>([]);
+  const [isDataLoading, setIsDataLoading] = useState<boolean>(true);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -636,6 +640,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Load Real Data (Optimized via Bulk Fetch: 35+ HTTP calls reduced to 1 bulk call + parallel endpoints)
   const refreshData = useCallback(async () => {
     const hasToken = !!(localStorage.getItem('shravya_jwt') || localStorage.getItem('shrawello_partner_jwt'));
+    setIsDataLoading(true);
 
     try {
       // Build list of generic tables to bulk fetch in a single HTTP request
@@ -661,14 +666,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         api.getTrendingDestinations().catch(() => []),
         api.getOfferBanners().catch(() => []),
         hasToken ? Promise.all([
-          api.getBookings().catch(() => []),
+          api.getBookingsWithMeta().catch(() => ({ bookings: [], unlinkedTransactions: [] })),
           api.getLeads().catch(() => []),
           api.getCustomers().catch(() => []),
           api.getFollowUps().catch(() => []),
           api.getInventory().catch(() => ({})),
           api.getVendors().catch(() => []),
           api.getExpenses().catch(() => [])
-        ]) : Promise.resolve([[], [], [], [], {}, [], []])
+        ]) : Promise.resolve([{ bookings: [], unlinkedTransactions: [] }, [], [], [], {}, [], []])
       ]);
 
       const bulkRes: Record<string, any[]> = (bulkDataRaw || {}) as Record<string, any[]>;
@@ -702,8 +707,12 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       // 2. Populate Authenticated State
       if (hasToken) {
-        const [b, l, c, fups, inv, vends, exps] = specializedAuthData;
-        setBookings(b);
+        const [bookingMeta, l, c, fups, inv, vends, exps] = specializedAuthData as [
+          { bookings: Booking[]; unlinkedTransactions: any[] },
+          Lead[], Customer[], FollowUp[], Record<string, DailySlot>, Vendor[], Expense[]
+        ];
+        setBookings(bookingMeta.bookings || []);
+        setUnlinkedTransactions(bookingMeta.unlinkedTransactions || []);
         setLeads(l);
         setCustomers(c);
         setFollowUps(fups);
@@ -749,6 +758,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     } catch (e) {
       console.warn("Error refreshing data:", e);
+    } finally {
+      setIsDataLoading(false);
     }
   }, []);
 
@@ -797,8 +808,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setBookings(prev => prev.filter(b => b.id !== detail.id));
       }
       try {
-        const b = await api.getBookings();
-        setBookings(b);
+        const meta = await api.getBookingsWithMeta();
+        setBookings(meta.bookings);
+        setUnlinkedTransactions(meta.unlinkedTransactions);
       } catch (err) {
         console.warn("Failed to background refresh bookings on 'bookings-changed':", err);
       }
@@ -2501,7 +2513,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [bookings]);
 
   const value = useMemo(() => ({
-    packages, bookings, leads, inventory, vendors, accounts, campaigns, auditLogs, logAction, customers, expenses,
+    packages, bookings, unlinkedTransactions, isDataLoading, leads, inventory, vendors, accounts, campaigns, auditLogs, logAction, customers, expenses,
     masterLocations, masterHotels, masterActivities, masterTransports, masterPlans,
     masterRoomTypes, masterMealPlans, masterLeadSources, masterTermsTemplates,
     followUps, addFollowUp, updateFollowUp, deleteFollowUp, getFollowUpsByLeadId,
@@ -2591,7 +2603,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     },
     refreshData
   }), [
-    packages, bookings, leads, inventory, vendors, accounts, campaigns, customers,
+    packages, bookings, unlinkedTransactions, isDataLoading, leads, inventory, vendors, accounts, campaigns, customers,
     masterLocations, masterHotels, masterActivities, masterTransports, masterPlans,
     masterRoomTypes, masterMealPlans, masterLeadSources, masterTermsTemplates,
     proposals,

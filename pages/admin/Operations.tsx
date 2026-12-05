@@ -2,7 +2,7 @@ import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useData } from '../../context/DataContext';
 import { useAuth } from '../../context/AuthContext';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
     Map, Calendar, Users, Briefcase, CheckCircle,
     XCircle, AlertTriangle, LogOut, Car, RefreshCw,
@@ -84,6 +84,7 @@ export const Operations: React.FC = () => {
     const { bookings, packages, vendors, addSupplierBooking, updateSupplierBooking, updateBooking, refreshData } = useData() as any;
     const { staff, updateStaff, currentUser } = useAuth();
     const navigate = useNavigate();
+    const location = useLocation();
     const [isRefreshing, setIsRefreshing] = useState(false);
 
     // ─── Search & Filters ─────────────────────────────────────────────────────
@@ -510,6 +511,23 @@ export const Operations: React.FC = () => {
 
     // ─── Phase 1: Operational Extensions (Guest Program & Checklists) ────────
     const [operationsTab, setOperationsTab] = useState<'live' | 'guest-program' | 'pre-tour-checklists'>('live');
+
+    useEffect(() => {
+        const params = new URLSearchParams(location.search);
+        const tabParam = params.get('tab');
+        if (tabParam === 'guest-program') {
+            setOperationsTab('guest-program');
+        } else if (tabParam === 'checklist-hub' || tabParam === 'pre-tour-checklists') {
+            setOperationsTab('pre-tour-checklists');
+        } else if (tabParam === 'live') {
+            setOperationsTab('live');
+        }
+
+        const filterParam = params.get('filter');
+        if (filterParam && ['all', 'live', 'attention', 'unassigned', 'upcoming'].includes(filterParam)) {
+            setStatusFilter(filterParam as 'all' | 'live' | 'attention' | 'unassigned' | 'upcoming');
+        }
+    }, [location.search]);
     const [programDate, setProgramDate] = useState<string>(() => todayDateStr());
     const [selectedBookingForChecklistId, setSelectedBookingForChecklistId] = useState<string | null>(null);
     const selectedBookingForChecklist = useMemo(() => {

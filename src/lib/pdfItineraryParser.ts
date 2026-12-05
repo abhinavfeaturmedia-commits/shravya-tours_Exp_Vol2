@@ -7,6 +7,20 @@
 import { extractProposalInput, ExtractedProposalInput } from './pdfExtractor';
 import { robustParseJson } from './gemini';
 import { api } from './api';
+import { OPENROUTER_FREE_MODELS, DEFAULT_FREE_MODEL } from '../../backend/config/openrouterFreeModels.js';
+import {
+  ANTI_SLOP_COPY_RULES,
+  buildMasterItineraryFromParsed,
+  DayRole,
+  formatHotelTimelineTitle,
+  hasClicheSlop,
+  inferDayRole,
+  isNarrativeHotelFakeName,
+  isSupplierNoiseLine,
+  MasterItineraryRecord,
+  normalizeCleanHotelLabel,
+  scrubClicheSlop,
+} from './masterItinerarySchema';
 import { normalizeTimeTo24h, parseTimeToMinutes } from '../../utils/timeUtils';
 import { normalizeCurrencyCode } from '../../utils/currencyUtils';
 import {
@@ -47,13 +61,23 @@ export interface ParsedItineraryItem {
   flightNumber?: string;
   /** undefined = auto fuzzy-match, null = explicitly unlinked custom item, string = forced Master ID */
   masterId?: string | null;
+  sourceType?: 'supplier_provided' | 'ai_inferred' | 'ai_enriched';
+  sourceSnippet?: string;
+  pageNumber?: number;
+  confidence?: number;
 }
 
 export interface ParsedDayPlan {
   day: number;
   title: string;
+  dayRole?: DayRole;
+  startCity?: string;
+  endCity?: string;
   overnightCity?: string;
   notes?: string;
+  sourceSnippet?: string;
+  pageNumber?: number;
+  confidence?: number;
   items: ParsedItineraryItem[];
 }
 
@@ -141,9 +165,16 @@ export interface ParsedDmcPackage {
   ocrPagesRendered?: number[];
   sourceImages?: Array<{ pageNumber: number; label?: string; dataUrl: string }>;
   extractionWarnings?: string[];
+  supplierIdentity?: {
+    companyName?: string;
+    tagline?: string;
+    contactInfo?: string;
+    referenceCode?: string;
+  };
+  masterItinerary?: MasterItineraryRecord;
 }
 
-// ─── Available Models for Dropdown / Execution ───────────────────────────
+// ─── Available Free OpenRouter Models for Dropdown / Execution ────────────────
 
 export interface DmcAiModelOption {
   id: string;
@@ -159,54 +190,28 @@ export interface DmcAiModelOption {
 export const DMC_AI_MODELS: DmcAiModelOption[] = [
   {
     id: 'auto',
-    name: 'Auto Smart Router',
-    tag: 'Recommended',
-    context: 'Auto Load-Balance',
-    description: 'Automatically routes text or page images to the fastest healthy AI engine.',
+    name: 'Auto Free Smart Router',
+    tag: 'Recommended (Free)',
+    context: 'Free Cascade',
+    description: 'Uses Google Gemma 4 26B A4B Free first, cascading strictly across live free OpenRouter vision & reasoning models.',
     icon: '✨',
     badgeColor: 'bg-amber-100 text-amber-800 border-amber-300',
     supportsVision: true,
   },
-  {
-    id: 'openrouter/free',
-    name: 'OpenRouter Free Mesh',
-    tag: 'Fast & Dynamic',
-    context: '200k Context',
-    description: 'High-speed cluster with instant failover across available free models.',
-    icon: '⚡',
-    badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-300',
-    supportsVision: true,
-  },
-  {
-    id: 'nvidia/nemotron-3-ultra-550b-a55b:free',
-    name: 'NVIDIA Nemotron 3 Ultra 550B',
-    tag: 'Best Reasoning',
-    context: '1M Context',
-    description: 'Massive 550B text model for long supplier contracts, rate tables & multi-city routes.',
-    icon: '🧠',
-    badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-300',
-    supportsVision: false,
-  },
-  {
-    id: 'nvidia/nemotron-3.5-super-vl:free',
-    name: 'NVIDIA Nemotron 3.5 Super VL',
-    tag: 'Vision OCR',
-    context: '1M Context',
-    description: 'Vision-Language model built for scanned quotes, multi-column tables & WhatsApp screenshots.',
-    icon: '👁️',
-    badgeColor: 'bg-indigo-100 text-indigo-800 border-indigo-300',
-    supportsVision: true,
-  },
-  {
-    id: 'google/gemma-4-31b-it:free',
-    name: 'Google Gemma 4 31B',
-    tag: 'High Precision',
-    context: '262k Context',
-    description: 'Multimodal model with strict JSON adherence and strong Indian & global travel expertise.',
-    icon: '🌟',
-    badgeColor: 'bg-sky-100 text-sky-800 border-sky-300',
-    supportsVision: true,
-  },
+  ...OPENROUTER_FREE_MODELS.slice(0, 7).map((m, idx) => ({
+    id: m.id,
+    name: m.name,
+    tag: m.badge,
+    context: m.contextLength >= 1000000 ? '1M Context' : `${Math.round(m.contextLength / 1000)}k Context`,
+    description: m.description,
+    icon: idx === 0 ? '🏆' : m.supportsVision ? '👁️' : '🧠',
+    badgeColor: idx === 0
+      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+      : m.supportsVision
+        ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
+        : 'bg-sky-100 text-sky-800 border-sky-300',
+    supportsVision: Boolean(m.supportsVision),
+  })),
 ];
 
 export interface ParseDmcMasterContext {
@@ -400,21 +405,27 @@ EXTRACTION & QUALITY RULES:
    - "pricing": { "totalPackageCost", "costPerPerson", "currency", "pricingBasis", "vehicleCost", "hotelCostTotal", "childWithBedCost", "childNoBedCost", "taxStatus", "taxNotes" }.
    - "paxDetails": { "adults": number, "children": number }.
 
-4. DAY-BY-DAY ITINERARY ("daysPlan") & CHRONOLOGICAL ORDER:
+4. DAY-BY-DAY ITINERARY ("daysPlan") & GEOGRAPHIC CONTINUITY:
    - CRITICAL: Emit EVERY single day from Day 1 through Day N (never skip Day 3/4/5).
+   - For EVERY day include:
+     * "dayRole": "arrival" | "sightseeing" | "transfer" | "leisure" | "departure" (ONLY the final return day or actual trip-conclusion day should be "departure"; intermediate inter-city moves like "Morning departure for Prayagraj" are "transfer"!).
+     * "startCity": The city/airport where the traveler wakes up or arrives that morning (must equal Day N-1's "overnightCity").
+     * "endCity": The primary destination reached by afternoon/evening.
+     * "overnightCity": City where the traveler sleeps that night ("" ONLY on the final departure day).
+     * "pageNumber": Integer source page number where this day appeared (if identifiable), and "sourceSnippet": concise verbatim supplier excerpt (< 120 chars).
    - STRICT CHRONOLOGICAL SERVICE ORDER:
      * Arrival Day (Day 1): Flight/Train Arrival -> Airport/Station Pickup Transfer -> Hotel Check-in -> Local Sightseeing -> Evening Aarti/Cruise -> Dinner.
-     * Touring/Transit Days: Morning Breakfast -> Hotel Check-out (if changing cities) -> Inter-city Private Drive Transfer -> Landmark Sightseeing -> Evening Activity -> Hotel Check-in -> Dinner.
-     * Departure Day (Last Day): Morning Breakfast -> Hotel Check-out -> Brief En-route Visit (if quoted) -> Airport/Station Drop Transfer -> Return Flight.
-   - ZERO GARBAGE RULES:
-     * NEVER echo the Day heading itself as item #1!
-     * NEVER output a bare city name ("Varanasi", "Prayagraj") or generic words ("Sightseeing", "Explore City", "Departure & Arrival") as an activity title!
-     * NEVER write "Schedule for Day X" in "notes" — only put genuine practical travel notes (driving hours, dress code, boat timing, VIP pass tip), or "" if none.
+     * Touring/Transit Days: Morning Breakfast (08:00-09:30) -> Hotel Check-out (if switching cities) -> Inter-city Drive -> Lunch (strictly 12:30-14:30) -> Sightseeing -> Evening Activity (17:30-19:00) -> Hotel Check-in -> Dinner.
+     * Departure Day (Last Day): Morning Breakfast -> Hotel Check-out -> En-route Visit (if quoted) -> Airport/Station Drop -> Return Flight.
+   - ZERO GARBAGE, NO SUPPLIER LEAKS & ANTI-SLOP RULES:
+     * Strip supplier agency names, taglines, closing greetings, phone numbers, and signature lines ("DIVINE TOURS & TRAVELS", "Your Journey, Our Responsibility", "Tour Ends with Blessings...") from daysPlan — place them ONLY in "supplierIdentity": { "companyName", "tagline", "contactInfo" }.
+     * NEVER echo the Day heading itself as item #1, NEVER put narrative sentences ("Return to hotel for dinner and overnight stay") as hotel names, and NEVER repeat the same landmark twice on the same day.
+     * NEVER write generic template slop ("Immerse yourself in the captivating charm...", "scenic allure of...", "one of the standout highlights...", "memories that will linger fondly", "capture stunning keepsake photographs"). Write crisp, grounded, factual travel descriptions unique to each site.
      * NEVER truncate descriptions with "...".
    - Strict item "type":
      * "transport": Airport pickups/drops, inter-city transfers, sightseeing cabs (include "transportDetails": { "vehicleType", "serviceMode": "Private" | "SIC" | "Self-Drive" }).
-     * "hotel": Hotel/houseboat check-in & stay ONLY (never label breakfast or check-out as "hotel"). Include "hotelDetails": { "hotelName", "roomType", "mealPlan", "starRating" }.
-     * "activity": Sightseeing, temples, monuments, boat rides, cultural shows, meals.
+     * "hotel": Hotel/houseboat check-in & stay ONLY (at most 1 per overnight day; NEVER label breakfast, dinner returns, or check-out as "hotel"). Include "hotelDetails": { "hotelName", "roomType", "mealPlan", "starRating" }.
+     * "activity": Sightseeing, temples, monuments, boat rides, cultural shows, meals (mark "sourceType": "supplier_provided" if explicitly in supplier quote vs "ai_enriched" if added for clarity).
      * "flight" | "guide" | "visa" | "note".
 
 5. COMMERCIAL TERMS, HIGHLIGHTS & ADD-ONS:
@@ -484,11 +495,22 @@ Return ONLY valid raw JSON matching this schema (no markdown fences):
   "faqs": [
     { "q": "What should we carry for Kashi corridor darshan?", "a": "Carry original photo ID; mobile phones and bags are deposited in free lockers outside." }
   ],
+  "supplierIdentity": {
+    "companyName": "",
+    "tagline": "",
+    "contactInfo": ""
+  },
   "daysPlan": [
     {
       "day": 1,
       "title": "Arrival in Varanasi & Evening Ganga Aarti",
+      "dayRole": "arrival",
+      "startCity": "Varanasi Airport",
+      "endCity": "Varanasi",
       "overnightCity": "Varanasi",
+      "pageNumber": 1,
+      "sourceSnippet": "Day 1: Arrival in Varanasi & temple darshan",
+      "confidence": 0.92,
       "notes": "Wear modest attire for temple darshan; carry light shawl for evening ghat breeze.",
       "items": [
         {
@@ -636,35 +658,67 @@ async function callAiWithPrompt(
     images?: string[];
     forcedModel?: string;
     signal?: AbortSignal;
+    allowTextFallbackPrompt?: string;
   }
 ): Promise<{ text: string; modelUsed: string; fallbackNote?: string; usedFallback?: boolean }> {
   const forced = options?.forcedModel && options.forcedModel !== 'auto'
     ? options.forcedModel.replace(/^["']|["']$/g, '').trim()
-    : '';
+    : DEFAULT_FREE_MODEL;
   const imageList = (options?.images || []).filter(Boolean).slice(0, 12);
 
-  const res = await api.aiComplete({
-    prompt,
-    systemPrompt: 'You are an expert travel operations parser and itinerary curator. Follow CHRONOLOGY, HOTELS, NO-GENERIC-LABELS, and STRICT-JSON rules.',
-    model: forced,
-    jsonMode: true,
-    maxTokens: 8192,
-    timeoutMs: 55000,
-    totalDeadlineMs: 105000,
-    ...(imageList.length > 0
-      ? { images: imageList, imageBase64: imageList[0], mimeType: 'image/jpeg' }
-      : {}),
-  }, options?.signal ? { signal: options.signal } : undefined);
+  try {
+    const res = await api.aiComplete({
+      prompt,
+      systemPrompt: 'You are an expert travel operations parser and itinerary curator for SHRAWELLO. Strictly obey JSON schema, geographical continuity, hotel/activity separation, anti-slop factual writing, and chronological timings.',
+      model: forced,
+      taskType: 'dmc_proposal_import',
+      jsonMode: true,
+      maxTokens: 8192,
+      timeoutMs: imageList.length > 0 ? 24000 : 30000,
+      totalDeadlineMs: 95000,
+      ...(imageList.length > 0
+        ? { images: imageList, imageBase64: imageList[0], mimeType: 'image/jpeg' }
+        : {}),
+    }, options?.signal ? { signal: options.signal } : undefined);
 
-  if (!res?.text) {
-    throw new Error('AI parsing service unavailable. Please check your OpenRouter or Gemini configuration in Settings.');
+    if (!res?.text) {
+      throw new Error('Free OpenRouter AI parsing service unavailable. Please check OpenRouter configuration in Settings.');
+    }
+    return {
+      text: res.text,
+      modelUsed: res.model || forced || DEFAULT_FREE_MODEL,
+      fallbackNote: res.fallbackNote,
+      usedFallback: res.usedFallback,
+    };
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || options?.signal?.aborted) {
+      throw err;
+    }
+    // If Vision attempt hit 429/timeout AND we already extracted readable document text, escalate cleanly to Fast Free Text AI
+    if (imageList.length > 0 && options?.allowTextFallbackPrompt) {
+      console.warn('[DMC Parser] Vision AI attempt failed; escalating seamlessly to Free Text AI using extracted text:', err?.message);
+      const textRes = await api.aiComplete({
+        prompt: options.allowTextFallbackPrompt,
+        systemPrompt: 'You are an expert travel operations parser and itinerary curator for SHRAWELLO. Strictly obey JSON schema, geographical continuity, hotel/activity separation, anti-slop factual writing, and chronological timings.',
+        model: 'nvidia/nemotron-3.5-lightning:free',
+        taskType: 'dmc_proposal_text_fallback',
+        jsonMode: true,
+        maxTokens: 8192,
+        timeoutMs: 25000,
+        totalDeadlineMs: 65000,
+      }, options?.signal ? { signal: options.signal } : undefined);
+
+      if (textRes?.text) {
+        return {
+          text: textRes.text,
+          modelUsed: textRes.model || 'nvidia/nemotron-3.5-lightning:free',
+          usedFallback: true,
+          fallbackNote: 'Vision AI pool was temporarily rate-limited; extracted smoothly using Free Text AI on document text.',
+        };
+      }
+    }
+    throw err;
   }
-  return {
-    text: res.text,
-    modelUsed: res.model || forced || 'server-ai',
-    fallbackNote: res.fallbackNote,
-    usedFallback: res.usedFallback,
-  };
 }
 
 // ─── Shared Post-Parse Sanitizer & Chronological Sorter ──────────────────────
@@ -810,13 +864,15 @@ function getChronologicalSortProfile(
   totalDays: number
 ): { rank: number; defaultTime24: string } {
   const low = `${item.title || ''} ${item.description || ''}`.toLowerCase();
+  const titleLow = String(item.title || '').toLowerCase();
   const isLastDay = totalDays > 1 && dayNum === totalDays;
+  const isLunchItem = /\blunch\b/.test(titleLow) || /\blunch\s+(?:at|en[\s-]*route|break)\b/.test(low);
 
   if (dayNum === 1) {
     if (item.type === 'flight' || /\b(flight|boarding|land at)\b/.test(low)) return { rank: 10, defaultTime24: '09:00' };
     if (item.type === 'transport' || /\b(pickup|pick-up|airport|station|arrival|meet.*driver|transfer to hotel)\b/.test(low)) return { rank: 20, defaultTime24: '10:30' };
     if (item.type === 'hotel' || /\b(check[\-\s]?in)\b/.test(low)) return { rank: 30, defaultTime24: '13:00' };
-    if (/\blunch\b/.test(low)) return { rank: 40, defaultTime24: '13:45' };
+    if (isLunchItem) return { rank: 38, defaultTime24: '13:45' };
     if (/\b(evening|sunset|maha aarti|aarti|ghat|night market|cruise|sound & light|show)\b/.test(low)) return { rank: 60, defaultTime24: '18:00' };
     if (/\bdinner\b/.test(low)) return { rank: 70, defaultTime24: '20:00' };
     return { rank: 50, defaultTime24: '15:30' };
@@ -826,8 +882,8 @@ function getChronologicalSortProfile(
     if (/\bbreakfast\b/.test(low)) return { rank: 10, defaultTime24: '08:30' };
     if (/\b(check[\-\s]?out|formalities|luggage|pack)\b/.test(low)) return { rank: 20, defaultTime24: '10:00' };
     if (item.type === 'flight' || /\b(return flight|board flight|fly back)\b/.test(low)) return { rank: 50, defaultTime24: '16:30' };
-    if (item.type === 'transport' || /\b(airport|station|drop|departure|proceed to.*airport|railway)\b/.test(low)) return { rank: 40, defaultTime24: '14:00' };
-    return { rank: 30, defaultTime24: '11:30' };
+    if (item.type === 'transport' || /\b(airport|station|drop|departure|proceed to.*airport|railway)\b/.test(low)) return { rank: 40, defaultTime24: '13:30' };
+    return { rank: 30, defaultTime24: '11:15' };
   }
 
   // Touring / Transit middle days
@@ -835,11 +891,24 @@ function getChronologicalSortProfile(
   if (/\bbreakfast\b/.test(low)) return { rank: 10, defaultTime24: '08:30' };
   if (/\b(check[\-\s]?out)\b/.test(low)) return { rank: 15, defaultTime24: '09:30' };
   if (item.type === 'transport') return { rank: 25, defaultTime24: '10:00' };
-  if (/\blunch\b/.test(low)) return { rank: 45, defaultTime24: '13:30' };
+  if (isLunchItem) return { rank: 42, defaultTime24: '13:15' };
   if (/\b(evening|sunset|maha aarti|aarti|saryu|ghat|night|cruise|cultural show)\b/.test(low)) return { rank: 60, defaultTime24: '18:00' };
   if (item.type === 'hotel') return { rank: 70, defaultTime24: '19:30' };
   if (/\bdinner\b/.test(low)) return { rank: 80, defaultTime24: '20:30' };
   return { rank: 40, defaultTime24: '11:30' };
+}
+
+function extractCoreLandmarkKey(title: string): string {
+  const low = String(title || '').toLowerCase();
+  const knownLandmark = low.match(
+    /\b(kashi\s*vishwanath|ram\s*(?:janmabhoomi|mandir)|triveni\s*sangam|bade\s*hanuman|hanuman\s*garhi|dashashwamedh|saryu\s*(?:aarti|ghat)|kanak\s*bhawan|dashrath\s*mahal|annapurna\s*(?:devi|temple)|sankat\s*mochan|akshayavat|anand\s*bhavan|sarnath|taj\s*mahal|red\s*fort|hawa\s*mahal|amber\s*fort)\b/
+  );
+  if (knownLandmark) {
+    return knownLandmark[1].replace(/\s+/g, '');
+  }
+  return low
+    .replace(/^(?:visit|explore|afternoon|morning|evening|darshan|seek\s+blessings\s+at|tour\s+of)\b[\s:\-]*/gi, '')
+    .replace(/[^\w]/g, '');
 }
 
 function sanitizeAndOrderDayItems(
@@ -849,18 +918,26 @@ function sanitizeAndOrderDayItems(
   dayTitle: string,
   cityName: string,
   detectedVehicle: string,
-  extractionStyle: ExtractionStyleMode
+  extractionStyle: ExtractionStyleMode,
+  packageTitle = ''
 ): ParsedItineraryItem[] {
   const isLastDay = totalDays > 1 && dayNum === totalDays;
   const dayTitleNorm = dayTitle.toLowerCase().replace(/^[\s\-–—]+/, '').replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim();
 
   const cleaned: ParsedItineraryItem[] = [];
   const seenKeys = new Set<string>();
+  const seenLandmarkKeys = new Map<string, number>();
   let hasCheckoutItem = false;
+  let hasHotelItem = false;
 
   for (const item of rawItems) {
     let rawTitle = cleanEllipsisPrefix(String(item.title || ''));
     if (!rawTitle) continue;
+    if (isSupplierNoiseLine(rawTitle, packageTitle)) continue;
+    if (hasClicheSlop(rawTitle)) {
+      const targetMatch = `${rawTitle} ${item.description || ''}`.match(/(?:charm|allure)\s+(?:and\s+scenic\s+allure\s+)?of\s+([^,.;]+)/i);
+      rawTitle = targetMatch?.[1]?.trim() || `${cityName} Highlight Sightseeing`;
+    }
     if (isBareCityLabel(rawTitle) && (!item.description || cleanEllipsisPrefix(item.description).length < 10)) continue;
 
     // Drop pure header-echo lines ("- Arrival & Kashi Divine Darshan" copied inside Day 1)
@@ -877,7 +954,8 @@ function sanitizeAndOrderDayItems(
     }
 
     let normalizedType = item.type;
-    const low = `${rawTitle} ${item.description || ''}`.toLowerCase();
+    const rawDescScrubbed = scrubClicheSlop(item.description, rawTitle, cityName);
+    const low = `${rawTitle} ${rawDescScrubbed || ''}`.toLowerCase();
 
     // Never leave multiple redundant check-out items or tag check-out as a hotel stay
     if (/\b(check[\-\s]?out|formalities|collect luggage)\b/.test(low) && !/\b(airport|station|drop|drive to|proceed to)\b/.test(low)) {
@@ -886,25 +964,62 @@ function sanitizeAndOrderDayItems(
       normalizedType = normalizedType === 'hotel' || normalizedType === 'transport' ? 'note' : normalizedType;
     }
 
+    // Reclassify narrative hotel sentences ("Return to hotel for dinner and overnight stay") safely
+    if (normalizedType === 'hotel') {
+      if (/\b(?:return\s+to\s+hotel|dinner\s+and\s+overnight|wake\s+up|breakfast)\b/i.test(rawTitle)) {
+        normalizedType = 'activity';
+      } else if (isLastDay) {
+        // Departure day should never show an overnight hotel check-in entry
+        continue;
+      } else {
+        if (hasHotelItem) continue;
+        hasHotelItem = true;
+        const cleanHotel = normalizeCleanHotelLabel(item.hotelDetails?.hotelName || rawTitle, cityName);
+        rawTitle = formatHotelTimelineTitle(cleanHotel.hotelName, cityName, /\bcheck[\-\s]?in\b/i.test(rawTitle) ? 'checkin' : 'stay');
+      }
+    }
+
     const polished = polishThinGenericItem(
       rawTitle,
-      item.description || '',
+      rawDescScrubbed,
       dayTitle,
       cityName,
       isLastDay,
       detectedVehicle,
       extractionStyle
     );
+    const finalDesc = polished.description ? scrubClicheSlop(polished.description, polished.title, cityName) : '';
 
     const key = polished.title.toLowerCase().replace(/[^\w]/g, '');
     if (!key || seenKeys.has(key)) continue;
+
+    // Deduplicate same-day landmark sightseeing entries (e.g., two entries for Kashi Vishwanath / Ram Janmabhoomi on the same day)
+    if (normalizedType === 'activity' && !/\b(breakfast|lunch|dinner|transfer)\b/i.test(polished.title)) {
+      const lmKey = extractCoreLandmarkKey(polished.title);
+      if (lmKey && lmKey.length >= 8 && seenLandmarkKeys.has(lmKey)) {
+        const existingIdx = seenLandmarkKeys.get(lmKey)!;
+        const existingItem = cleaned[existingIdx];
+        if (existingItem && (finalDesc.length > (existingItem.description?.length || 0) || hasClicheSlop(existingItem.description))) {
+          cleaned[existingIdx] = {
+            ...existingItem,
+            title: polished.title.length >= existingItem.title.length ? polished.title : existingItem.title,
+            ...(finalDesc ? { description: finalDesc } : {}),
+          };
+        }
+        continue;
+      }
+      if (lmKey && lmKey.length >= 8) {
+        seenLandmarkKeys.set(lmKey, cleaned.length);
+      }
+    }
+
     seenKeys.add(key);
 
     cleaned.push({
       ...item,
       type: normalizedType,
       title: polished.title,
-      description: polished.description || undefined,
+      ...(finalDesc ? { description: finalDesc } : {}),
     });
   }
 
@@ -916,7 +1031,7 @@ function sanitizeAndOrderDayItems(
 
   withOrder.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx));
 
-  // Ensure non-decreasing valid HH:MM timestamps
+  // Ensure non-decreasing valid HH:MM timestamps while protecting meal windows (Breakfast/Lunch)
   let prevMins = -1;
   let sightIdx = 0;
   const result: ParsedItineraryItem[] = [];
@@ -924,9 +1039,11 @@ function sanitizeAndOrderDayItems(
   for (const entry of withOrder) {
     const it = entry.item;
     let candidateTime = entry.defaultTime24;
+    const isLunch = /\blunch\b/i.test(it.title || '');
+    const isBreakfast = /\bbreakfast\b/i.test(it.title || '');
 
     if (entry.rank === 40 && dayNum !== 1 && !isLastDay) {
-      const sightSlots = ['11:30', '14:30', '16:30'];
+      const sightSlots = ['11:15', '14:45', '16:30'];
       candidateTime = sightSlots[Math.min(sightIdx, sightSlots.length - 1)];
       sightIdx++;
     } else if (entry.rank === 50 && dayNum === 1) {
@@ -939,18 +1056,25 @@ function sanitizeAndOrderDayItems(
     const existingMins = existing24 ? parseTimeToMinutes(existing24) : -1;
     const candidateMins = parseTimeToMinutes(candidateTime);
 
-    // Keep explicit supplier clock time only if it isn't chronologically inverted against previous sorted block
+    // Keep explicit supplier clock time only if chronologically valid and realistic for meals
     let finalTime24 = existingMins >= 0 && existingMins >= prevMins ? existing24 : candidateTime;
+    if (isLunch && (parseTimeToMinutes(finalTime24) < 11 * 60 + 30 || parseTimeToMinutes(finalTime24) > 15 * 60)) {
+      finalTime24 = candidateTime;
+    }
+    if (isBreakfast && parseTimeToMinutes(finalTime24) > 10 * 60 + 30) {
+      finalTime24 = '08:30';
+    }
     let finalMins = parseTimeToMinutes(finalTime24);
 
     // Explicitly protect Day 1 pickup/check-in ordering against bogus 19:00 index times
-    if (dayNum === 1 && (entry.rank <= 30) && existingMins >= 17 * 60 && !withOrder.some(x => x.rank === 10 && parseTimeToMinutes(normalizeTimeTo24h(x.item.time || '', '')) >= 16 * 60)) {
+    if (dayNum === 1 && entry.rank <= 30 && existingMins >= 17 * 60 && !withOrder.some(x => x.rank === 10 && parseTimeToMinutes(normalizeTimeTo24h(x.item.time || '', '')) >= 16 * 60)) {
       finalTime24 = candidateTime;
       finalMins = candidateMins;
     }
 
     if (finalMins <= prevMins && prevMins >= 0) {
-      const bumpedMins = Math.min(22 * 60 + 30, prevMins + 60);
+      const maxForSlot = isLunch ? 14 * 60 + 30 : 22 * 60 + 30;
+      const bumpedMins = Math.min(maxForSlot, prevMins + (isLunch ? 30 : 60));
       const hh = String(Math.floor(bumpedMins / 60)).padStart(2, '0');
       const mm = String(bumpedMins % 60).padStart(2, '0');
       finalTime24 = `${hh}:${mm}`;
@@ -1126,28 +1250,42 @@ export function postProcessParsedPackage(
       cleanNotes = '';
     }
 
-    // Upgrade or link hotelDetails from hotelsList by city
+    // Declare effectiveCity and matchedHotel cleanly before item normalization
+    const effectiveCity = overnightCity || (isLastDay ? (rawPkg.destinationsList?.[0]?.name || rawPkg.destination) : '');
     const matchedHotel = (overnightCity && cityHotelLookup.get(overnightCity.toLowerCase())) || firstNamedHotel;
+
+    // Re-run hotel item sanitization using normalizeCleanHotelLabel to prevent narrative fake names or "Stay at Stay at"
     items = items.map(it => {
       if (it.type !== 'hotel') return it;
       const existingHotelName = it.hotelDetails?.hotelName?.trim() || '';
-      const hasGenericHotelName = !existingHotelName || /^(?:selected hotel|luxury hotel|deluxe hotel|3\/4-star)/i.test(existingHotelName);
-      if (matchedHotel?.hotelName && hasGenericHotelName) {
-        return {
-          ...it,
-          hotelDetails: {
-            hotelName: matchedHotel.hotelName,
-            roomType: it.hotelDetails?.roomType || matchedHotel.roomCategory || 'Deluxe Room',
-            mealPlan: it.hotelDetails?.mealPlan || rawPkg.mealPlanCode || 'CP',
-            starRating: it.hotelDetails?.starRating || matchedHotel.starRating || '4 Star',
-          },
-        };
-      }
-      return it;
+      const hasGenericHotelName = !existingHotelName || /^(?:selected hotel|luxury hotel|deluxe hotel|3\/4-star)/i.test(existingHotelName) || isNarrativeHotelFakeName(existingHotelName);
+      const targetName = (!hasGenericHotelName ? existingHotelName : matchedHotel?.hotelName) || '';
+      const cleanH = normalizeCleanHotelLabel(targetName, overnightCity || effectiveCity);
+      return {
+        ...it,
+        title: formatHotelTimelineTitle(cleanH.hotelName, overnightCity || effectiveCity, /\bcheck[\-\s]?in\b/i.test(it.title) ? 'checkin' : 'stay'),
+        hotelDetails: {
+          hotelName: cleanH.hotelName,
+          roomType: it.hotelDetails?.roomType || matchedHotel?.roomCategory || 'Deluxe Room',
+          mealPlan: it.hotelDetails?.mealPlan || rawPkg.mealPlanCode || 'CP',
+          starRating: it.hotelDetails?.starRating || matchedHotel?.starRating || '4 Star',
+        },
+      };
+    });
+
+    const startCity = String(day.startCity || (dayNum === 1 ? overnightCity || effectiveCity || rawPkg.destination : prevOvernightCity || rawPkg.destination)).trim();
+    const endCity = String(day.endCity || (isLastDay ? (rawPkg.destinationsList?.[0]?.name || rawPkg.destination || prevOvernightCity) : overnightCity || startCity)).trim();
+    const computedDayRole = inferDayRole({
+      dayNumber: dayNum,
+      totalDays,
+      explicitRole: day.dayRole,
+      title: day.title,
+      startCity,
+      endCity,
+      overnightCity,
     });
 
     // Auto-insert missing inter-city transport block whenever overnight city shifts
-    const effectiveCity = overnightCity || (isLastDay ? (rawPkg.destinationsList?.[0]?.name || rawPkg.destination) : '');
     if (
       dayNum > 1 &&
       prevOvernightCity &&
@@ -1181,16 +1319,16 @@ export function postProcessParsedPackage(
 
     // Ensure non-departure overnight days carry an explicit hotel check-in item
     if (!isLastDay && overnightCity && !items.some(it => it.type === 'hotel')) {
-      const targetHotelName = matchedHotel?.hotelName || `Verified ${overnightCity} Hotel`;
+      const targetHotel = normalizeCleanHotelLabel(matchedHotel?.hotelName || '', overnightCity);
       items.push({
         type: 'hotel',
-        title: `Check-in & Overnight Stay at ${targetHotelName}`,
+        title: formatHotelTimelineTitle(targetHotel.hotelName, overnightCity, dayNum === 1 ? 'checkin' : 'stay'),
         description: `Overnight accommodation in ${overnightCity} on ${rawPkg.roomSharing || 'Double'} Sharing with ${rawPkg.mealPlanCode || 'CP'} meal plan.`,
         time: dayNum === 1 ? '13:00' : '19:00',
         duration: 'Overnight',
         cost: 0,
         hotelDetails: {
-          hotelName: targetHotelName,
+          hotelName: targetHotel.hotelName,
           roomType: matchedHotel?.roomCategory || 'Deluxe Room',
           mealPlan: rawPkg.mealPlanCode || 'CP',
           starRating: matchedHotel?.starRating || '4 Star',
@@ -1205,7 +1343,8 @@ export function postProcessParsedPackage(
       day.title,
       overnightCity || effectiveCity || rawPkg.destination,
       primaryVehicle,
-      extractionStyle
+      extractionStyle,
+      rawPkg.title
     );
 
     if (overnightCity) {
@@ -1216,6 +1355,9 @@ export function postProcessParsedPackage(
       ...day,
       day: dayNum,
       title: cleanEllipsisPrefix(day.title).replace(/^[:\-\s]+|[:\-\s]+$/g, '').trim() || `Day ${dayNum}`,
+      dayRole: computedDayRole,
+      startCity,
+      endCity,
       overnightCity: overnightCity || undefined,
       notes: cleanNotes || undefined,
       items: sortedItems,
@@ -1239,15 +1381,26 @@ export function postProcessParsedPackage(
     ? normalizeCancellationTiers(rawPkg.cancellationTiers)
     : undefined;
 
-  return {
+  const cleanedHotelsList = Array.isArray(rawPkg.hotelsList)
+    ? rawPkg.hotelsList.map(h => {
+        const cleanH = normalizeCleanHotelLabel(h.hotelName, h.city || rawPkg.destination);
+        return { ...h, hotelName: cleanH.hotelName };
+      })
+    : undefined;
+
+  const finalPkg: ParsedDmcPackage = {
     ...rawPkg,
     title: sanitizedTitle,
     roomsCount: clampedRooms,
     extractionStyle,
+    ...(cleanedHotelsList ? { hotelsList: cleanedHotelsList } : {}),
     daysPlan: enhancedDays,
     ...(normalizedPayments ? { paymentSchedule: normalizedPayments } : {}),
     ...(normalizedCancellation ? { cancellationTiers: normalizedCancellation } : {}),
   };
+
+  finalPkg.masterItinerary = buildMasterItineraryFromParsed(finalPkg);
+  return finalPkg;
 }
 
 // ─── Deterministic Heuristic Regex Parser (Offline Fallback) ──────────────────
@@ -1561,7 +1714,12 @@ export function parseDmcItineraryFallback(
       }
 
       candidateName = candidateName.replace(/\([^)]*\)/g, '').trim();
-      if (candidateName && candidateName.length > 3 && !/check-in|check-out|transfer|vehicle|transport|driver|meal|breakfast|dinner|lunch|plan/i.test(candidateName)) {
+      if (
+        candidateName &&
+        candidateName.length > 3 &&
+        !isNarrativeHotelFakeName(candidateName) &&
+        !/check-in|check-out|transfer|vehicle|transport|driver|meal|breakfast|dinner|lunch|plan/i.test(candidateName)
+      ) {
         const matchedCity = findCitiesInText(cityPrefix)[0] || findCitiesInText(cleanH)[0];
         const starRating = /5\s*Star/i.test(cleanH) ? '5 Star' : /3\s*Star/i.test(cleanH) ? '3 Star' : '4 Star';
         const roomCategory = /suite/i.test(cleanH) ? 'Suite' : /super deluxe/i.test(cleanH) ? 'Super Deluxe' : 'Deluxe Room';
@@ -1592,7 +1750,10 @@ export function parseDmcItineraryFallback(
     let hMatch;
     while ((hMatch = hotelRegex.exec(cleanRaw)) !== null) {
       const fullName = hMatch[0].trim();
-      if (!/hotel\s+(?:check|transfer|booking|reservation|stay|pickup|drop|return)/i.test(fullName)) {
+      if (
+        !isNarrativeHotelFakeName(fullName) &&
+        !/hotel\s+(?:check|transfer|booking|reservation|stay|pickup|drop|return|tariff|details|category)/i.test(fullName)
+      ) {
         primaryHotelName = fullName;
         hotelsList.push({
           city: detectedDestination !== 'Custom Tour' ? detectedDestination : undefined,
@@ -1706,26 +1867,43 @@ export function parseDmcItineraryFallback(
       }
 
       const isDocumentSectionEnd = (rawCheck: string) =>
-        /^(?:(?:PACKAGE\s+|TOUR\s+|TRIP\s+)?(?:EXCLUSIONS?|INCLUSIONS?|COST\s*(?:INCLUDES|EXCLUDES)|PROPOSED\s+HOTELS?|HOTEL\s+(?:LIST|TARIFF|MATRIX|DETAILS)|ACCOMMODATION\s+(?:DETAILS|SUMMARY)|IMPORTANT\s+NOTES?|CANCELLATION\s*(?:POLICY|TERMS|CHARGES?)|PAYMENT\s*(?:POLICY|TERMS|SCHEDULE)|TERMS\s*(?:&|AND)\s*CONDITIONS|TOTAL\s+PACKAGE\s*(?:COST|VALUE)|NET\s+SUPPLIER\s+QUOTE)|SHORT\s+ITINERARY|OPTIONAL\s+(?:ADD[\-\s]?ONS?|UPGRADES?))\s*[:\-\|]*$/i.test(rawCheck);
+        /^(?:(?:PACKAGE\s+|TOUR\s+|TRIP\s+)?(?:EXCLUSIONS?|INCLUSIONS?|COST\s*(?:INCLUDES|EXCLUDES)|PROPOSED\s+HOTELS?|HOTEL\s+(?:LIST|TARIFF|MATRIX|DETAILS)|ACCOMMODATION\s*(?:&|AND|\s)?(?:DETAILS|SUMMARY|TRANSIT)?|IMPORTANT\s+(?:NOTES?|INFORMATION)|CANCELLATION\s*(?:POLICY|TERMS|CHARGES?)?|PAYMENT\s*(?:POLICY|TERMS|SCHEDULE)?|TERMS\s*(?:&|AND)\s*CONDITIONS|TOTAL\s+(?:PACKAGE|GROUP)\s*(?:COST|VALUE|PACKAGE)|NET\s+SUPPLIER\s+QUOTE)|WHAT['’]?S\s+(?:INCLUDED|EXCLUDED)|SHORT\s+ITINERARY|OPTIONAL\s+(?:ADD[\-\s]?ONS?|UPGRADES?)|HANDPICKED\s+STAYS?|ROUTE\s+DISTANCE|TRAVEL\s+ESSENTIALS|GOOD\s+TO\s+KNOW|FREQUENTLY\s+ASKED|FAQS?|OFFICIAL\s+BANK|INSTANT\s+BOOKING\s+STEPS|SIGNATURE\s+EXPERIENCE\s+ADD|BESPOKE\s+HOLIDAY\s+INVESTMENT|RESERVE\s+YOUR\s+JOURNEY|CURATED\s+BY\s+TRAVEL\s+SPECIALIST)\b/i.test(rawCheck.trim());
+
+      const isPdfMetaNoiseLine = (lineStr: string) =>
+        /^(?:---\s*PAGE\s+\d+\s*---|page\s+\d+\s+of\s+\d+|©\s*20\d{2}|ref:\s*#?shr|issued\s*:|\+?91[\s-]*\d{5}|\S+@\S+\.\S+|ifsc|upi\s*id|beneficiary|account\s*no|scan\s+via\s+upi|authorised?\s+signature|guest\s+name\s*:)/i.test(lineStr.trim());
 
       for (let i = 1; i < rawDayLines.length; i++) {
         const line = rawDayLines[i];
-        const cleanForHeaderCheck = line.replace(/^[•\-\*#\s]+/, '');
+        const cleanForHeaderCheck = line.replace(/^[•\-\*#♦✓✗\s]+/, '');
         if (isDocumentSectionEnd(cleanForHeaderCheck)) {
           break;
         }
+        if (isPdfMetaNoiseLine(cleanForHeaderCheck)) continue;
+
         // Split table pipe cells (" | ") inside a day into discrete readable fragments while ignoring standalone header echoes
         const segments = line.includes(' | ')
           ? line.split(/\s*\|\s*/).map(s => s.trim()).filter(Boolean)
           : [line];
 
         for (const seg of segments) {
+          const hadExplicitBulletOrTime = /^\s*(?:[•\-\*]|\d+[.)]|\d{1,2}:\d{2})/.test(seg);
           const cleanLine = cleanEllipsisPrefix(seg.replace(/^[•\-\*\d\.\)]+\s*/, ''));
           if (!cleanLine || isDateOrWeekday.test(cleanLine) || isDateOrWeekday.test(seg)) continue;
           if (/^(?:day itinerary remark|itinerary|remark|ticket included|sightseeing|leisure|meals?|hotel|date|day)$/i.test(cleanLine)) continue;
+          if (isPdfMetaNoiseLine(cleanLine) || isSupplierNoiseLine(cleanLine, detectedTitle)) continue;
           if (isBareCityLabel(cleanLine)) continue;
           if (cleanLine.length < 5) continue;
-          validTextLines.push(cleanLine);
+
+          // Coalesce PDF line wraps back into the previous line when no new bullet/clock starts
+          if (
+            !hadExplicitBulletOrTime &&
+            validTextLines.length > 0 &&
+            !/[.!?:]$/.test(validTextLines[validTextLines.length - 1])
+          ) {
+            validTextLines[validTextLines.length - 1] = `${validTextLines[validTextLines.length - 1]} ${cleanLine}`.replace(/\s+/g, ' ').trim();
+          } else {
+            validTextLines.push(cleanLine);
+          }
         }
       }
 
@@ -1760,23 +1938,32 @@ export function parseDmcItineraryFallback(
       }
 
       if (sentencePoints.length > 0) {
-        sentencePoints.forEach((pointRaw, pIdx) => {
+        sentencePoints.slice(0, 12).forEach((pointRaw, pIdx) => {
           const point = cleanEllipsisPrefix(pointRaw);
-          if (!point || isBareCityLabel(point)) return;
+          if (!point || isBareCityLabel(point) || isSupplierNoiseLine(point, detectedTitle)) return;
           const low = point.toLowerCase();
           let itemType: ParsedItineraryItem['type'] = 'activity';
           let time = '';
           let duration = '2 Hours';
+          let cleanPointTitle = '';
 
           if (/flight|fly to|boarding/i.test(low)) {
             itemType = 'flight';
             duration = '2 Hours';
+          } else if (/\b(?:return\s+to\s+hotel|dinner\s+and\s+overnight|overnight\s+rest)\b/i.test(low)) {
+            itemType = 'activity';
+            duration = '1.5 Hours';
+            cleanPointTitle = /dinner/i.test(low) ? 'Dinner & Overnight Rest at Hotel' : 'Return to Hotel for Overnight Rest';
           } else if (/transfer|pickup|pick-up|drop|drive|travel to|proceed to|airport|railway|station/i.test(low) && !/check[\-\s]?in/i.test(low)) {
             itemType = 'transport';
             duration = '2-3 Hours';
-          } else if (/check[\-\s]?in|checkin|overnight|hotel stay|stay\s*(?:at|in)|houseboat/i.test(low) && !/breakfast|check[\-\s]?out/i.test(low)) {
+          } else if (
+            (/check[\-\s]?in|checkin|hotel stay|stay\s*(?:at|in)|houseboat/i.test(low) || (!isNarrativeHotelFakeName(point) && /overnight/i.test(low))) &&
+            !/breakfast|check[\-\s]?out|dinner/i.test(low)
+          ) {
             itemType = 'hotel';
             duration = 'Overnight';
+            cleanPointTitle = formatHotelTimelineTitle(cityHotel.hotelName, overnightCity, 'checkin');
           } else if (/check[\-\s]?out|checkout|collect luggage/i.test(low)) {
             itemType = 'note';
             duration = '45 Mins';
@@ -1790,7 +1977,7 @@ export function parseDmcItineraryFallback(
             time = normalizeTimeTo24h(explicitTimeMatch[1], '');
           }
 
-          const itemTitle = buildSmartItemTitle(point, dayTitle, pIdx);
+          const itemTitle = cleanPointTitle || buildSmartItemTitle(point, dayTitle, pIdx);
           const itemDesc = deduplicateItemDescription(itemTitle, point);
 
           items.push({
@@ -1800,9 +1987,11 @@ export function parseDmcItineraryFallback(
             time,
             duration,
             cost: 0,
+            sourceType: 'supplier_provided',
+            sourceSnippet: point.slice(0, 140),
             ...(itemType === 'hotel' ? {
               hotelDetails: {
-                hotelName: cityHotel.hotelName,
+                hotelName: normalizeCleanHotelLabel(cityHotel.hotelName, overnightCity).hotelName,
                 roomType: cityHotel.roomCategory,
                 mealPlan: detectedMealPlanCode,
                 starRating: cityHotel.starRating,
@@ -1885,13 +2074,13 @@ export function parseDmcItineraryFallback(
               items: overnightCity
                 ? [{
                     type: 'hotel',
-                    title: `Stay at ${cityHotel.hotelName}`,
+                    title: formatHotelTimelineTitle(cityHotel.hotelName, overnightCity, 'stay'),
                     description: `Continuing stay in ${overnightCity}.`,
                     time: '14:00',
                     duration: 'Overnight',
                     cost: 0,
                     hotelDetails: {
-                      hotelName: cityHotel.hotelName,
+                      hotelName: normalizeCleanHotelLabel(cityHotel.hotelName, overnightCity).hotelName,
                       roomType: cityHotel.roomCategory,
                       mealPlan: detectedMealPlanCode,
                       starRating: cityHotel.starRating,
@@ -1991,7 +2180,10 @@ export function parseDmcItineraryFallback(
     warnings.push('No package pricing was detected automatically — please enter the supplier net cost manually.');
   }
 
-  return postProcessParsedPackage({
+    const supplierCompanyMatch = cleanRaw.match(/(?:^|\n)\s*([A-Z0-9][A-Za-z0-9\s&.,'()-]{3,60}\b(?:TOURS?\s*(?:&|AND)\s*TRAVELS?|HOLIDAYS?|TRAVELS?\s*(?:HUB|PVT|LLP)?))\s*(?:\n|$)/i);
+    const supplierTaglineMatch = cleanRaw.match(/(?:^|\n)\s*(Your\s+Journey,?\s+Our\s+Responsibility\.?|Service\s+with\s+a?\s*Smile)\s*(?:\n|$)/i);
+
+    return postProcessParsedPackage({
     title: detectedTitle,
     destination: destinationsList[0]?.name || detectedDestination,
     days: Math.max(daysCount, daysPlan.length),
@@ -2025,6 +2217,12 @@ export function parseDmcItineraryFallback(
     modelUsed: 'Offline Heuristic Backup Parser',
     rawTextPreview: cleanRaw.slice(0, 8000),
     extractionWarnings: warnings,
+    ...((supplierCompanyMatch || supplierTaglineMatch) ? {
+      supplierIdentity: {
+        ...(supplierCompanyMatch ? { companyName: supplierCompanyMatch[1].trim() } : {}),
+        ...(supplierTaglineMatch ? { tagline: supplierTaglineMatch[1].trim() } : {}),
+      },
+    } : {}),
   }, extractionStyle);
 }
 
@@ -2068,10 +2266,16 @@ export async function parseDmcItinerary(
       : 'Please read all attached DMC supplier quotation page image(s) thoroughly and extract the complete itinerary and pricing.';
 
     const prompt = buildPdfPrompt(promptText, masterContext, extractionStyle);
+    const hasReadableRawText = rawText.replace(/\s+/g, '').length >= 180;
+    const textOnlyFallbackPrompt = (imageDataUrls.length > 0 && hasReadableRawText)
+      ? buildPdfPrompt(rawText, masterContext, extractionStyle)
+      : undefined;
+
     const { text: aiResponseText, modelUsed, fallbackNote, usedFallback } = await callAiWithPrompt(prompt, {
       images: imageDataUrls,
       forcedModel,
       signal,
+      allowTextFallbackPrompt: textOnlyFallbackPrompt,
     });
 
     onProgress?.('Validating & structuring days, hotels, and rates...', 85);
@@ -2081,8 +2285,14 @@ export async function parseDmcItinerary(
       const normalizedDaysPlan: ParsedDayPlan[] = parsedJson.daysPlan.map((dp: any, idx: number) => ({
         day: Number(dp?.day) || idx + 1,
         title: String(dp?.title || `Day ${idx + 1}`).trim(),
+        ...(dp?.dayRole ? { dayRole: dp.dayRole } : {}),
+        ...(dp?.startCity ? { startCity: String(dp.startCity).trim() } : {}),
+        ...(dp?.endCity ? { endCity: String(dp.endCity).trim() } : {}),
         overnightCity: dp?.overnightCity ? String(dp.overnightCity).trim() : undefined,
         notes: dp?.notes ? String(dp.notes).trim() : undefined,
+        ...(dp?.sourceSnippet ? { sourceSnippet: String(dp.sourceSnippet).trim() } : {}),
+        ...(dp?.pageNumber ? { pageNumber: Number(dp.pageNumber) } : {}),
+        ...(typeof dp?.confidence === 'number' ? { confidence: dp.confidence } : {}),
         items: Array.isArray(dp?.items)
           ? dp.items.map((it: any) => ({
               ...it,
@@ -2200,6 +2410,7 @@ export async function parseDmcItinerary(
         ocrPagesRendered: extracted.ocrPagesRendered,
         sourceImages,
         extractionWarnings: warnings,
+        ...(parsedJson.supplierIdentity ? { supplierIdentity: parsedJson.supplierIdentity } : {}),
       }, extractionStyle);
     }
 

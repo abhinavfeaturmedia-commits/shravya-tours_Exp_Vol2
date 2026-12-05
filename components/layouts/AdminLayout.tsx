@@ -11,6 +11,7 @@ import { api } from '../../src/lib/api';
 import { InAppNotification } from '../../types';
 import { AttendanceTopWidget } from '../attendance/AttendanceTopWidget';
 import { AdminLiquidFab } from '../../src/components/ui/AdminLiquidFab';
+import { computeInitials, extractFirstName } from '../../utils/nameUtils';
 
 interface NavItem {
   name: string;
@@ -1001,7 +1002,7 @@ export const AdminLayout: React.FC = () => {
                 title={`${currentUser.name} (${currentUser.role})`}
               >
                 <div className="size-8 sm:size-9 lg:size-10 rounded-full bg-gradient-to-br from-indigo-500 to-purple-600 text-white font-bold flex items-center justify-center text-xs lg:text-sm shadow-md ring-2 ring-indigo-500/20 shrink-0">
-                  {currentUser.initials}
+                  {currentUser.initials || computeInitials(currentUser.name, currentUser.email)}
                 </div>
                 <div className="hidden 2xl:flex flex-col text-left leading-tight pr-1">
                   <span className="text-xs font-bold text-slate-900 dark:text-white truncate max-w-[120px]">{currentUser.name}</span>
@@ -1372,7 +1373,7 @@ export const AdminLayout: React.FC = () => {
                     <p className="text-[11px] font-bold text-slate-400 uppercase tracking-widest">
                       {new Date().getHours() < 12 ? 'Good morning' : new Date().getHours() < 18 ? 'Good afternoon' : 'Good evening'}
                     </p>
-                    <h3 className="text-xl font-black text-slate-900 dark:text-white">{currentUser.name.split(' ')[0]}! Here's your day ☀️</h3>
+                    <h3 className="text-xl font-black text-slate-900 dark:text-white">{extractFirstName(currentUser.name, currentUser.email)}! Here's your day ☀️</h3>
                   </div>
                   <button type="button" aria-label="Dismiss daily briefing" onClick={() => { setShowMorningBriefing(false); localStorage.setItem('morning_briefing_last_shown', new Date().toDateString()); }} className="size-8 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition-colors">
                     <span className="material-symbols-outlined text-[18px]">close</span>

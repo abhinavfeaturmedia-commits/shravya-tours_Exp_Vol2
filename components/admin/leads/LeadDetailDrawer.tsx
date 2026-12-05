@@ -16,6 +16,7 @@ import BrandDatePicker from '../../ui/BrandDatePicker';
 import { TripFormShareButton } from '../TripFormShareButton';
 import { TripDetailsRequirementsCard } from '../TripDetailsRequirementsCard';
 import { EntityAuditTimeline } from '../EntityAuditTimeline';
+import { GuestPreferencesDisplay } from '../GuestPreferencesDisplay';
 import {
   LEAD_STAGES,
   LeadStage,
@@ -824,14 +825,7 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
 
                 {/* Preferences & Collapsible Secondary Addresses */}
                 {selectedLead.preferences && (
-                  <div className="p-3.5 rounded-2xl bg-violet-50/70 dark:bg-violet-950/20 border border-violet-200/70 dark:border-violet-800/40">
-                    <h3 className="text-[10px] font-black uppercase text-violet-700 dark:text-violet-300 mb-1">
-                      Guest Preferences &amp; Notes
-                    </h3>
-                    <p className="text-xs text-slate-700 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
-                      {selectedLead.preferences}
-                    </p>
-                  </div>
+                  <GuestPreferencesDisplay value={selectedLead.preferences} />
                 )}
 
                 {(selectedLead.residentialAddress || selectedLead.officeAddress) && (
