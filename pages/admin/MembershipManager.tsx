@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { useData } from '../../context/DataContext';
 import { MembershipPlan, CustomerMembership } from '../../types';
 import { format } from 'date-fns';
@@ -99,7 +100,10 @@ export const MembershipManager: React.FC = () => {
 
   const filteredMembers = useMemo(() =>
     customerMemberships.filter(m => {
-      const cust = customers.find(c => c.id === m.customerId);
+      const cust = customers.find(
+        c => String(c.id) === String(m.customerId) ||
+          (m.customerEmail && c.email && c.email.trim().toLowerCase() === m.customerEmail.trim().toLowerCase())
+      );
       const name = m.customerName || cust?.name || '';
       const email = m.customerEmail || cust?.email || '';
       const matchSearch = name.toLowerCase().includes((memberSearch || '').toLowerCase()) ||
@@ -371,9 +375,17 @@ export const MembershipManager: React.FC = () => {
                     const planDef = membershipPlans.find(p => p.id === m.planId);
                     const tierColor = planDef?.color || '#CD7F32';
                     const expiryPill = getExpiryPill(m.expiresOn, m.status);
-                    const cust = customers.find(c => c.id === m.customerId);
+                    const cust = customers.find(
+                      c => String(c.id) === String(m.customerId) ||
+                        (m.customerEmail && c.email && c.email.trim().toLowerCase() === m.customerEmail.trim().toLowerCase())
+                    );
                     const name = m.customerName || cust?.name || 'Unnamed Member';
                     const email = m.customerEmail || cust?.email || '';
+                    const customerProfileLink = cust
+                      ? `/admin/customers?id=${encodeURIComponent(cust.id)}`
+                      : email
+                        ? `/admin/website-customers?search=${encodeURIComponent(email)}`
+                        : `/admin/website-customers`;
                     return (
                       <tr key={m.id} className={`hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors ${
                         m.status === 'Pending' ? 'bg-amber-500/5 dark:bg-amber-500/5 border-l-4 border-l-amber-500' : ''
@@ -389,12 +401,16 @@ export const MembershipManager: React.FC = () => {
                               {name.charAt(0).toUpperCase()}
                             </div>
                             <div>
-                              <div className="font-bold text-slate-900 dark:text-white leading-tight flex items-center gap-1.5">
+                              <Link
+                                to={customerProfileLink}
+                                className="font-bold text-slate-900 dark:text-white hover:text-primary leading-tight flex items-center gap-1.5 transition-colors"
+                                title="Open in Customer 360° Hub"
+                              >
                                 {name}
                                 {m.status === 'Pending' && (
                                   <span className="inline-block w-2 h-2 rounded-full bg-amber-500 animate-ping" />
                                 )}
-                              </div>
+                              </Link>
                               <div className="text-slate-400 dark:text-slate-500 text-xs mt-0.5">{email}</div>
                             </div>
                           </div>

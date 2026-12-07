@@ -5,6 +5,8 @@ import { toast } from 'sonner';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { INDIAN_GST_STATES, getIndianFinancialYear, DEFAULT_SAC_CODE, INDIAN_TOUR_TRAVEL_SAC_CODES, getSacDetails } from '../../utils/gstUtils';
 import { api } from '../../src/lib/api';
+import { whatsappApi } from '../../src/lib/whatsappApi';
+import { WhatsAppSetupGuide } from '../../components/admin/whatsapp/WhatsAppSetupGuide';
 import BrandSelect from '../../components/ui/BrandSelect';
 import {
   OPENROUTER_FREE_MODELS as CURATED_FREE_MODELS,
@@ -1021,11 +1023,61 @@ const IntegrationsSection: React.FC = () => {
 
   const [orModels, setOrModels] = useState<Array<{ id: string, name: string, isFree?: boolean, badge?: string }>>([]);
   const [loadingModels, setLoadingModels] = useState(false);
+  const [waExtra, setWaExtra] = useState({
+    verifyToken: 'shrawello_wa_verify_2026',
+    appSecret: '',
+    metaAppId: '',
+    autoCreateLeads: true,
+    aiAutoParseLeads: true,
+    hasAccessToken: false,
+    hasAppSecret: false,
+    accessTokenMasked: '',
+    appSecretMasked: '',
+    displayPhoneNumber: '',
+    verifiedName: '',
+    qualityRating: '',
+  });
+  const [waVerifying, setWaVerifying] = useState(false);
+  const [showWaGuide, setShowWaGuide] = useState(false);
   const [benchmarkRunning, setBenchmarkRunning] = useState(false);
   const [benchmarkResults, setBenchmarkResults] = useState<{
     recommendedModel: string;
     results: Array<{ model: string; ok: boolean; jsonValid: boolean; latencyMs: number; error?: string }>;
   } | null>(null);
+
+  useEffect(() => {
+    whatsappApi.getConfig()
+      .then(cfg => {
+        if (!cfg) return;
+        setWaExtra(prev => ({
+          ...prev,
+          verifyToken: cfg.verifyToken || prev.verifyToken,
+          metaAppId: cfg.metaAppId || '',
+          autoCreateLeads: cfg.autoCreateLeads !== false,
+          aiAutoParseLeads: cfg.aiAutoParseLeads !== false,
+          hasAccessToken: Boolean(cfg.hasAccessToken),
+          hasAppSecret: Boolean(cfg.hasAppSecret),
+          accessTokenMasked: cfg.accessTokenMasked || '',
+          appSecretMasked: cfg.appSecretMasked || '',
+          displayPhoneNumber: cfg.displayPhoneNumber || '',
+          verifiedName: cfg.verifiedName || '',
+          qualityRating: cfg.qualityRating || '',
+        }));
+        setForm(p => ({
+          ...p,
+          whatsapp: {
+            ...p.whatsapp,
+            enabled: Boolean(cfg.enabled),
+            provider: cfg.provider || 'meta',
+            metaPhoneNumberId: cfg.phoneNumberId || p.whatsapp.metaPhoneNumberId,
+            metaWabaId: cfg.wabaId || p.whatsapp.metaWabaId,
+            metaAccessToken: cfg.accessTokenMasked || '',
+            defaultGreeting: cfg.defaultGreeting || p.whatsapp.defaultGreeting,
+          },
+        }));
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     setLoadingModels(true);
@@ -1109,10 +1161,64 @@ const IntegrationsSection: React.FC = () => {
 
   const handleSave = async () => {
     try {
-      await updateIntegrations(form);
-      toast.success('Integration settings saved');
+      // Save encrypted WhatsApp Cloud API credentials securely on wa_configs (never store raw Meta tokens in plain settings)
+      await whatsappApi.saveConfig({
+        enabled: form.whatsapp.enabled,
+        provider: form.whatsapp.provider,
+        phoneNumberId: form.whatsapp.metaPhoneNumberId,
+        wabaId: form.whatsapp.metaWabaId,
+        metaAppId: waExtra.metaAppId,
+        verifyToken: waExtra.verifyToken,
+        accessToken: form.whatsapp.metaAccessToken,
+        appSecret: waExtra.appSecret,
+        defaultGreeting: form.whatsapp.defaultGreeting,
+        autoCreateLeads: waExtra.autoCreateLeads,
+        aiAutoParseLeads: waExtra.aiAutoParseLeads,
+      });
+      await updateIntegrations({
+        ...form,
+        whatsapp: {
+          ...form.whatsapp,
+          metaAccessToken: form.whatsapp.metaAccessToken?.includes('••••') ? form.whatsapp.metaAccessToken : '',
+        },
+      });
+      toast.success('Integration settings saved (WhatsApp tokens encrypted)');
       setIsDirty(false);
     } catch { toast.error('Failed to save integration settings'); }
+  };
+
+  const handleVerifyWhatsApp = async () => {
+    setWaVerifying(true);
+    try {
+      if (isDirty) {
+        await whatsappApi.saveConfig({
+          enabled: form.whatsapp.enabled,
+          provider: form.whatsapp.provider,
+          phoneNumberId: form.whatsapp.metaPhoneNumberId,
+          wabaId: form.whatsapp.metaWabaId,
+          metaAppId: waExtra.metaAppId,
+          verifyToken: waExtra.verifyToken,
+          accessToken: form.whatsapp.metaAccessToken,
+          appSecret: waExtra.appSecret,
+          defaultGreeting: form.whatsapp.defaultGreeting,
+          autoCreateLeads: waExtra.autoCreateLeads,
+          aiAutoParseLeads: waExtra.aiAutoParseLeads,
+        });
+      }
+      const res = await whatsappApi.verifyConfig();
+      const h = res?.health || {};
+      setWaExtra(p => ({
+        ...p,
+        displayPhoneNumber: h.display_phone_number || '',
+        verifiedName: h.verified_name || '',
+        qualityRating: h.quality_rating || '',
+      }));
+      toast.success(`Verified WhatsApp Number: ${h.display_phone_number || h.verified_name || 'Connected!'}`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Verification failed');
+    } finally {
+      setWaVerifying(false);
+    }
   };
 
   return (
@@ -1153,9 +1259,75 @@ const IntegrationsSection: React.FC = () => {
               <TextInput value={form.whatsapp.metaWabaId} onChange={v => setWA('metaWabaId', v)} placeholder="9876543210" />
             </Field>
             <div className="md:col-span-2">
-              <Field label="Permanent Access Token" hint="Create a System User in Meta Business Suite with WhatsApp permission">
-                <SecretInput value={form.whatsapp.metaAccessToken} onChange={v => setWA('metaAccessToken', v)} placeholder="EAAxxxxxxxx..." />
+              <Field label="Permanent Access Token" hint="Encrypted with AES-256-GCM on save. Leave masked value as-is to keep existing token.">
+                <SecretInput value={form.whatsapp.metaAccessToken} onChange={v => setWA('metaAccessToken', v)} placeholder={waExtra.accessTokenMasked || 'EAAxxxxxxxx...'} />
               </Field>
+            </div>
+            <Field label="Meta App Secret" hint="Used to verify X-Hub-Signature-256 on incoming webhooks">
+              <SecretInput value={waExtra.appSecret} onChange={v => { setWaExtra(p => ({ ...p, appSecret: v })); setIsDirty(true); }} placeholder={waExtra.appSecretMasked || 'app_secret_from_meta_settings'} />
+            </Field>
+            <Field label="Webhook Verify Token" hint="Paste this exact string into Meta → WhatsApp → Configuration → Verify Token">
+              <TextInput value={waExtra.verifyToken} onChange={v => { setWaExtra(p => ({ ...p, verifyToken: v })); setIsDirty(true); }} placeholder="shrawello_wa_verify_2026" />
+            </Field>
+            <div className="md:col-span-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div>
+                  <span className="font-bold text-slate-700 dark:text-slate-200">Webhook Callback URL: </span>
+                  <code className="text-primary font-mono break-all">{`${window.location.origin}/api/whatsapp/webhook`}</code>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={() => { navigator.clipboard.writeText(`${window.location.origin}/api/whatsapp/webhook`); toast.success('Webhook URL copied!'); }}
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-bold text-[11px]">
+                    Copy URL
+                  </button>
+                  <button type="button" onClick={handleVerifyWhatsApp} disabled={waVerifying}
+                    className="px-3 py-1 rounded-lg bg-[#25D366] text-white font-bold text-[11px] disabled:opacity-50">
+                    {waVerifying ? 'Checking...' : 'Verify & Test Connection'}
+                  </button>
+                </div>
+              </div>
+              {waExtra.displayPhoneNumber && (
+                <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-bold">
+                  ✓ Connected: {waExtra.displayPhoneNumber} ({waExtra.verifiedName}) · Quality: {waExtra.qualityRating || 'GREEN'}
+                </p>
+              )}
+            </div>
+            <div className="md:col-span-2">
+              <Toggle checked={waExtra.autoCreateLeads} onChange={v => { setWaExtra(p => ({ ...p, autoCreateLeads: v })); setIsDirty(true); }}
+                label="Auto-create CRM Leads from new WhatsApp inquiries"
+                description="Automatically extracts destination, travelers & budget into Leads CRM when unknown guests message" />
+            </div>
+            <div className="md:col-span-2 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  First time setting up Meta WhatsApp Cloud API? Follow our beginner-friendly walkthrough.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowWaGuide(v => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 text-xs font-bold transition-colors"
+                >
+                  <span className="material-symbols-outlined text-[16px]">menu_book</span>
+                  {showWaGuide ? 'Hide Setup Guide' : 'Open Beginner Setup Guide'}
+                </button>
+              </div>
+              {showWaGuide && (
+                <WhatsAppSetupGuide
+                  embeddedInSettings
+                  onVerifyConnection={handleVerifyWhatsApp}
+                  verifying={waVerifying}
+                  liveStatus={{
+                    enabled: form.whatsapp.enabled,
+                    phoneNumberId: form.whatsapp.metaPhoneNumberId,
+                    wabaId: form.whatsapp.metaWabaId,
+                    hasAccessToken: Boolean(waExtra.hasAccessToken || (form.whatsapp.metaAccessToken && !form.whatsapp.metaAccessToken.includes('••••'))),
+                    hasAppSecret: Boolean(waExtra.hasAppSecret || waExtra.appSecret),
+                    verifyToken: waExtra.verifyToken,
+                    displayPhoneNumber: waExtra.displayPhoneNumber,
+                    verifiedName: waExtra.verifiedName,
+                  }}
+                />
+              )}
             </div>
           </div>
         ) : (

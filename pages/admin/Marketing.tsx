@@ -6,10 +6,11 @@ import { generateMarketingContent } from '../../src/lib/gemini';
 import { Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import BrandSelect from '../../components/ui/BrandSelect';
+import { WhatsAppBroadcastsTab } from '../../components/admin/whatsapp/WhatsAppBroadcastsTab';
 
 export const Marketing: React.FC = () => {
     const { campaigns, addCampaign } = useData();
-    const [activeTab, setActiveTab] = useState<'Campaigns' | 'Templates' | 'Subscribers'>('Campaigns');
+    const [activeTab, setActiveTab] = useState<'Campaigns' | 'WhatsApp Broadcasts' | 'Templates' | 'Subscribers'>('Campaigns');
 
     // New Campaign Form
     const [isModalOpen, setIsModalOpen] = useState(false);
@@ -79,7 +80,7 @@ export const Marketing: React.FC = () => {
                 </div>
                 {/* Tabs */}
                 <div className="flex items-center gap-1 mt-6 border-b border-slate-100 dark:border-slate-800">
-                    {['Campaigns', 'Templates', 'Subscribers'].map(tab => (
+                    {['Campaigns', 'WhatsApp Broadcasts', 'Templates', 'Subscribers'].map(tab => (
                         <button
                             key={tab}
                             onClick={() => setActiveTab(tab as any)}
@@ -122,6 +123,10 @@ export const Marketing: React.FC = () => {
                             </div>
                         ))}
                     </div>
+                )}
+
+                {activeTab === 'WhatsApp Broadcasts' && (
+                    <WhatsAppBroadcastsTab />
                 )}
 
                 {activeTab === 'Templates' && (

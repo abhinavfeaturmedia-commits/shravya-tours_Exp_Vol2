@@ -48,10 +48,21 @@ function daysUntilAnnualMonthDay(ymd: string, todayYmd: string): number | null {
     return Math.round((targetUtc - todayUtc) / 86_400_000);
 }
 
+export interface PortalBirthdayCandidate {
+    id: number;
+    name: string;
+    email?: string;
+    phone?: string;
+    whatsapp?: string;
+    dob?: string;
+    crmCustomerId?: string | null;
+}
+
 export function buildCelebrationsList(
     customers: Customer[] = [],
     bookings: Booking[] = [],
-    windowDays = 7
+    windowDays = 7,
+    portalUsers: PortalBirthdayCandidate[] = []
 ): CelebrationReminder[] {
     const todayYmd = todayDateStr();
     const todayMonthIndex = Number(todayYmd.slice(5, 7)) - 1; // 0..11
@@ -131,6 +142,36 @@ export function buildCelebrationsList(
                 });
             }
         }
+    }
+
+    // 3b. Portal User Birthdays (deduplicated against CRM customers)
+    const seenCustomerIds = new Set(customers.map(c => String(c.id)));
+    const seenEmails = new Set(customers.map(c => c.email?.trim().toLowerCase()).filter(Boolean));
+    for (const pu of portalUsers || []) {
+        if (pu.crmCustomerId && seenCustomerIds.has(String(pu.crmCustomerId))) continue;
+        const puEmail = pu.email?.trim().toLowerCase();
+        if (puEmail && seenEmails.has(puEmail)) continue;
+        if (customers.some(c => phonesMatch(pu.phone, c.phone) || phonesMatch(pu.whatsapp, c.whatsapp))) continue;
+
+        const dobYmd = toPlainDateYMD(pu.dob);
+        if (!dobYmd) continue;
+        const daysAway = daysUntilAnnualMonthDay(dobYmd, todayYmd);
+        if (daysAway === null || daysAway < 0 || daysAway > windowDays) continue;
+
+        const contactPhone = pu.whatsapp || pu.phone || '';
+        const firstName = (pu.name || 'Friend').split(' ')[0];
+        pushItem({
+            id: `bday-portal-${pu.id}`,
+            kind: 'birthday',
+            customerId: pu.crmCustomerId || `portal-${pu.id}`,
+            customerName: pu.name,
+            phone: contactPhone,
+            daysAway,
+            title: `${pu.name}'s Birthday (Portal)`,
+            subtitle: daysAway === 0 ? 'Celebrating today! (BDAY15 active on portal)' : `In ${daysAway} day${daysAway === 1 ? '' : 's'} · Website User`,
+            badgeLabel: daysAway === 0 ? 'Birthday Today' : `In ${daysAway}d`,
+            suggestedWhatsAppText: `Happy Birthday ${firstName} ji! 🎂✨ Wishing you a joyful year ahead from Shrawello Travel Hub. Enjoy 15% off with code BDAY15 in your portal today!`,
+        });
     }
 
     // 4. 1-Year+ Trip Memories from Past Non-Cancelled Bookings

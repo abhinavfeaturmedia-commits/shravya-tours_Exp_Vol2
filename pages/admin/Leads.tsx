@@ -181,8 +181,8 @@ export const Leads: React.FC = () => {
                 paxChild: 0,
                 paxInfant: 0,
                 // Contact info — all fields from customer profile
-                customerId:                   customer.id,
-                isReturningCustomer:          true,
+                customerId:                   customer.id || undefined,
+                isReturningCustomer:          customer.isReturningCustomer !== undefined ? customer.isReturningCustomer : Boolean(customer.id),
                 matchedCustomerName:          customer.name,
                 matchedCustomerType:          customer.type,
                 matchedCustomerBookingsCount: customer.bookingsCount,
@@ -196,8 +196,12 @@ export const Leads: React.FC = () => {
                 location:                     customer.location || '',
                 residentialAddress:           customer.address || '',
                 officeAddress:                customer.officeAddress || '',
+                // Optional prefilled trip clues (e.g. from Website Wishlist / Portal Enquiry)
+                destination:                  customer.destination || '',
+                packageId:                    customer.packageId || undefined,
+                preferences:                  customer.preferences || '',
                 // Meta
-                source:                       'Existing Customer',
+                source:                       customer.source || 'Existing Customer',
                 // Auto-assign to the staff member creating this lead
                 assignedTo:                   myStaffId,
                 assignedStaffIds:             myStaffId ? [myStaffId] : [],
@@ -551,7 +555,7 @@ export const Leads: React.FC = () => {
         (leadForm.status === 'Converted' || Boolean((leadForm as any).convertedBookingId))
     );
 
-    const [leadModalTab, setLeadModalTab] = useState<'info' | 'tripForm' | 'tasks' | 'chat'>('info');
+    const [leadModalTab, setLeadModalTab] = useState<'info' | 'tripForm' | 'tasks' | 'chat' | 'whatsapp'>('info');
     const [chatInput, setChatInput] = useState('');
 
     const [manualTaskTitle, setManualTaskTitle] = useState('');

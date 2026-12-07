@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { Booking, SupplierBooking, BookingDailyDeliverable } from '../../types';
 import { api } from '../../src/lib/api';
+import { sendWhatsAppSmart } from '../../src/lib/whatsappApi';
 import { toast } from 'sonner';
 import { TourChecklistModal } from '../../components/admin/TourChecklistModal';
 import { confirmAction } from '../../components/ui/ConfirmDialog';
@@ -627,14 +628,12 @@ export const Operations: React.FC = () => {
         [guestProgramWithFlags, attentionOnly]
     );
 
-    const handleSendGuestBriefing = (item: any) => {
+    const handleSendGuestBriefing = async (item: any) => {
         const phone = item.booking.whatsapp || item.booking.phone;
         if (!phone) {
             toast.error('No contact phone/WhatsApp found for this customer');
             return;
         }
-        const cleanPhone = phone.replace(/\D/g, '');
-        const targetPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
         const clientName = item.booking.customer || 'Guest';
         const bRef = item.booking.bookingNumber ? `BK-${String(item.booking.bookingNumber).padStart(4, '0')}` : `#${item.booking.id.slice(0, 8)}`;
         const dateStr = formatLocalDate(programDate);
@@ -643,8 +642,18 @@ export const Operations: React.FC = () => {
 
         const message = `Namaste ${clientName}! ✨\n\nGood morning from Shrawello Travel Hub! Here is your daily tour program for Today (${dateStr}):\n\n📅 *Day ${item.currentDay} of ${item.totalDays}* (${item.booking.title} - ${bRef})\n📍 *Today's Highlights:* ${item.todayItineraryTitle}\n🏨 *Overnight Stay:* ${item.overnightHotel}\n🚗 *Transport:* ${driverDetails}\n\nOur 24/7 guest care helpline is active for any support. Wishing you a magnificent and memorable day! 🌴`;
 
-        const url = `https://wa.me/${targetPhone}?text=${encodeURIComponent(message)}`;
-        window.open(url, '_blank');
+        const res = await sendWhatsAppSmart({
+            toPhone: phone,
+            text: message,
+            customerName: clientName,
+            bookingId: item.booking.id,
+        });
+        if (res.sentViaCrm) {
+            toast.success(`Morning briefing sent to ${clientName} via Shrawello WhatsApp CRM!`);
+        } else if (res.fallbackUrl) {
+            toast.info('Opening WhatsApp Web fallback (Cloud API window closed or unconfigured).');
+            window.open(res.fallbackUrl, '_blank');
+        }
     };
 
     // Pre-Tour Checklists calculation (Screenshots 21 & 22)

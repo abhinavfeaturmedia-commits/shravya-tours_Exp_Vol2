@@ -11,3 +11,4 @@
 
 export { createAuthRoutes } from './auth.js';
 export { createIncentiveRoutes } from './incentives.js';
+export { createWhatsAppRoutes } from './whatsapp.js';

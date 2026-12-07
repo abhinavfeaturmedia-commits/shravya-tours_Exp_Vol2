@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useOutletContext } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
 import { api } from '../src/lib/api';
@@ -20,7 +20,8 @@ import {
     isVerifiedUnlinkedPayment,
 } from '../utils/financeMetrics';
 import BrandSelect from '../components/ui/BrandSelect';
-import { MorningHuddleCard } from '../components/admin/MorningHuddleCard';
+import { BriefingSummaryStrip } from '../components/admin/BriefingSummaryStrip';
+import { BriefingMode } from '../src/hooks/useDailyBriefing';
 import { CelebrationsCard } from '../components/admin/CelebrationsCard';
 import { buildFromCustomerLeadState } from '../utils/customerHistoryUtils';
 import { DashboardCommandHeader } from '../components/admin/dashboard/DashboardCommandHeader';
@@ -33,10 +34,22 @@ export const AdminDashboard: React.FC = () => {
     const navigate = useNavigate();
     const {
         bookings: globalBookings, packages, leads: globalLeads, masterLocations,
-        tasks, followUps, updateFollowUp, proposals = [], customers,
+        tasks, customers,
         getActiveMembershipForCustomer, expenses = [], vendors = [],
         unlinkedTransactions = [], isDataLoading = false,
     } = useData() as any;
+    const outletCtx = useOutletContext<{
+        briefingSummary?: {
+            morningCount: number;
+            eveningCount: number;
+            dueTasksCount: number;
+            departuresCount: number;
+            salesCount: number;
+            moneyCount: number;
+            recommendedMode: BriefingMode;
+            openBriefing: (mode: BriefingMode) => void;
+        };
+    } | null>();
     const { currentUser, staff, getModuleScope, canAccess, canViewCostMargins, hasPermission, refreshStaff } = useAuth();
     const [directoryStaff, setDirectoryStaff] = useState<StaffMember[]>([]);
 
@@ -415,7 +428,7 @@ export const AdminDashboard: React.FC = () => {
             .slice(0, 5);
     }, [bookings]);
 
-    // Personal Action Queue (Assigned Tasks — strict normalized ID, no hardcoded Admin '1' leak; follow-ups stay in MorningHuddleCard)
+    // Personal Action Queue (Assigned Tasks — strict normalized ID, no hardcoded Admin '1' leak)
     const myTaskQueue = useMemo(() => {
         return (tasks || [])
             .filter((t: any) => {
@@ -704,18 +717,21 @@ export const AdminDashboard: React.FC = () => {
             {/* 2. Monthly Target & Advance Next Month Quota Cockpit */}
             <MonthlyTargetCard incentiveSummary={incentiveSummary} isLoading={isLoadingIncentives} />
 
-            {/* 3. 60-Second Morning Huddle & Celebrate/Re-Book Daily Cards */}
-            <MorningHuddleCard
-                leads={leads}
-                bookings={bookings}
-                followUps={followUps || []}
-                proposals={proposals || []}
-                effectiveScope={effectiveScope}
-                currentStaffId={myId}
-                onMarkFollowUpDone={async (fuId) => {
-                    if (!updateFollowUp) return;
-                    await updateFollowUp(fuId, { status: 'Done', completedAt: new Date().toISOString() });
-                    toast.success('Follow-up marked done!');
+            {/* 3. 60-Second Morning & Evening Briefing Pop-Up Launcher + Celebrate/Re-Book */}
+            <BriefingSummaryStrip
+                morningCount={outletCtx?.briefingSummary?.morningCount ?? 0}
+                eveningCount={outletCtx?.briefingSummary?.eveningCount ?? 0}
+                dueTasksCount={outletCtx?.briefingSummary?.dueTasksCount ?? 0}
+                departuresCount={outletCtx?.briefingSummary?.departuresCount ?? 0}
+                salesCount={outletCtx?.briefingSummary?.salesCount ?? 0}
+                moneyCount={outletCtx?.briefingSummary?.moneyCount ?? 0}
+                recommendedMode={outletCtx?.briefingSummary?.recommendedMode ?? 'morning'}
+                onOpenBriefing={(mode) => {
+                    if (outletCtx?.briefingSummary?.openBriefing) {
+                        outletCtx.briefingSummary.openBriefing(mode);
+                    } else {
+                        window.dispatchEvent(new CustomEvent('shrawello:open-briefing', { detail: { mode } }));
+                    }
                 }}
             />
 
@@ -1101,7 +1117,7 @@ export const AdminDashboard: React.FC = () => {
                         </div>
                     )}
 
-                    {/* My Assigned Task Queue (Follow-ups stay in MorningHuddleCard to avoid duplication) */}
+                    {/* My Assigned Task Queue */}
                     <div className="bg-white dark:bg-slate-900 p-5 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs">
                         <div className="flex items-center justify-between mb-3.5">
                             <div className="flex items-center gap-2">

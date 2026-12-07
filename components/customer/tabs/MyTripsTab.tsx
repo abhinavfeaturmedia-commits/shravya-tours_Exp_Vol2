@@ -728,6 +728,7 @@ export const MyTripsTab: React.FC<MyTripsTabProps> = ({
 
       {/* Interactive India Circuit Explorer */}
       <InteractiveIndiaExplorer
+        packages={packages}
         wishlistedIds={wishlistPackageIds}
         onToggleWishlist={onToggleWishlist}
         onRequestQuote={(dest, pkgId) => onOpenQuoteModal(dest, pkgId)}

@@ -84,6 +84,7 @@ const TestimonialsManager = lazy(() => import('./pages/admin/TestimonialsManager
 const MembershipManager = lazy(() => import('./pages/admin/MembershipManager').then(module => ({ default: module.MembershipManager })));
 const CarRentalManager = lazy(() => import('./pages/admin/CarRentalManager').then(module => ({ default: module.CarRentalManager })));
 const SupportInbox = lazy(() => import('./pages/admin/SupportInbox').then(module => ({ default: module.SupportInbox })));
+const WhatsAppInbox = lazy(() => import('./pages/admin/WhatsAppInbox').then(module => ({ default: module.WhatsAppInbox })));
 const PartnerManager = lazy(() => import('./pages/admin/PartnerManager').then(module => ({ default: module.PartnerManager })));
 const CouponManager = lazy(() => import('./pages/admin/CouponManager').then(module => ({ default: module.CouponManager })));
 const MarketingLogs = lazy(() => import('./pages/admin/MarketingLogs').then(module => ({ default: module.MarketingLogs })));
@@ -211,6 +212,7 @@ const App: React.FC = () => {
                   <Route path="invoices/edit/:id" element={<DocumentEditor />} />
 
                   <Route path="customers" element={<AdminCustomers />} />
+                  <Route path="website-customers" element={<AdminCustomers defaultView="portal" />} />
                   <Route path="leads" element={<AdminLeads />} />
                   <Route path="audit" element={<AuditLogs />} />
                   <Route path="activity" element={<ActivityLogs />} />
@@ -225,6 +227,7 @@ const App: React.FC = () => {
                   <Route path="memberships" element={<MembershipManager />} />
                   <Route path="car-rental" element={<CarRentalManager />} />
                   <Route path="support-inbox" element={<SupportInbox />} />
+                  <Route path="whatsapp-inbox" element={<WhatsAppInbox />} />
                   <Route path="partners" element={<PartnerManager />} />
                   <Route path="kyc" element={<AdminKYCManager />} />
                   <Route path="coupons" element={<CouponManager />} />

@@ -31,6 +31,9 @@ import { createIncentiveRoutes } from './routes/incentives.js';
 import { createAvailabilityRfqRoutes } from './routes/availabilityRfq.js';
 import { createTripFormRoutes } from './routes/tripForms.js';
 import { createHierarchyRoutes } from './routes/hierarchy.js';
+import { createPortalCustomerRoutes } from './routes/portalCustomers.js';
+import { createWhatsAppRoutes } from './routes/whatsapp.js';
+import { processPendingWhatsAppJobs } from './services/whatsapp/broadcastWorker.js';
 import { getStaffDownline, isStaffInDownline } from './utils/hierarchyResolver.js';
 import { runStartupMigrations } from './migrations/startup.js';
 import {
@@ -84,7 +87,14 @@ app.use((req, res, next) => {
 // Restricted origin CORS
 app.use(configureCors());
 app.use(compression({ threshold: 1024 })); // Gzip responses > 1KB — reduces JSON payloads by 70-90%
-app.use(express.json({ limit: '20mb' }));
+app.use(express.json({
+    limit: '20mb',
+    verify: (req, _res, buf) => {
+        if (req.originalUrl && req.originalUrl.startsWith('/api/whatsapp/webhook')) {
+            req.rawBody = buf;
+        }
+    }
+}));
 
 // ─── KYC Document Privacy Gate (Anti-PII Exposure) ───
 // Intercepts /uploads/kyc/* before express.static to prevent unauthenticated access to passports & IDs
@@ -269,12 +279,35 @@ createIncentiveRoutes(app, pool, authMiddleware);
 createAvailabilityRfqRoutes(app, pool, authMiddleware);
 createTripFormRoutes(app, pool, authMiddleware);
 createHierarchyRoutes(app, pool, authMiddleware);
+createPortalCustomerRoutes(app, pool, authMiddleware, {
+    getStaffPermissionsAndScope,
+    auditLog,
+    normalisePhone,
+    customerDocsDir,
+    uploadsDir,
+    sendEmail,
+    sendOTPEmail,
+    wrapTemplate,
+    generateOTP,
+});
+createWhatsAppRoutes(app, pool, authMiddleware, {
+    getStaffPermissionsAndScope,
+    auditLog,
+    callAiCompletion,
+    eventBus,
+    backendRootDir: __dirname,
+});
 runStartupMigrations(pool).catch(e => console.error('[Startup Migrations Error]:', e.message));
 
 // Background cron: Auto-close orphan/inactive sessions (5-minute timeout) every 60 seconds
 setInterval(() => {
     autoCloseOrphanSessions(pool).catch(e => console.debug('[Attendance Cron Error]:', e.message));
 }, 60 * 1000);
+
+// Background cron: Dispatch scheduled WhatsApp broadcasts & resume wait_for_reply automations every 30 seconds
+setInterval(() => {
+    processPendingWhatsAppJobs(pool, { eventBus }).catch(e => console.debug('[WA Cron Error]:', e.message));
+}, 30 * 1000);
 
 // Note: Startup schema migrations are consolidated and executed via runStartupMigrations(pool) above.
 
@@ -3839,15 +3872,21 @@ app.get('/api/stream/events', (req, res) => {
         res.write(`data: ${JSON.stringify({ type: 'activity', data })}\n\n`);
     };
 
+    const handleWhatsApp = (data) => {
+        res.write(`data: ${JSON.stringify({ type: 'whatsapp', data })}\n\n`);
+    };
+
     eventBus.on('app-notification', handleNotification);
     eventBus.on('app-chat', handleChat);
     eventBus.on('app-activity', handleActivity);
+    eventBus.on('app-whatsapp', handleWhatsApp);
 
     req.on('close', () => {
         clearInterval(heartbeat);
         eventBus.off('app-notification', handleNotification);
         eventBus.off('app-chat', handleChat);
         eventBus.off('app-activity', handleActivity);
+        eventBus.off('app-whatsapp', handleWhatsApp);
     });
 });
 
@@ -4206,6 +4245,25 @@ app.post('/api/customer/auth/register', async (req, res) => {
             [name.trim(), trimmedEmail, phone || null, whatsapp || phone || null, hash, refCode, referrerId]
         );
 
+        // Auto-link to existing CRM customer if email or phone uniquely matches
+        try {
+            const [crmEmailMatch] = await pool.query(
+                'SELECT id FROM customers WHERE LOWER(TRIM(email)) = ? LIMIT 1',
+                [trimmedEmail]
+            );
+            let autoCrmId = crmEmailMatch[0]?.id || null;
+            if (!autoCrmId && phone) {
+                const normPh = normalisePhone(phone);
+                if (normPh && normPh.length >= 10) {
+                    const matchedByPhone = await findMatchingCustomer(normPh);
+                    autoCrmId = matchedByPhone?.id || null;
+                }
+            }
+            if (autoCrmId) {
+                await pool.query('UPDATE customer_users SET crm_customer_id = ? WHERE id = ?', [autoCrmId, insertRes.insertId]);
+            }
+        } catch (_) {}
+
         if (referrerId) {
             const [existingInv] = await pool.query(
                 'SELECT id FROM customer_referrals WHERE customer_id = ? AND LOWER(referred_email) = ? LIMIT 1',
@@ -4254,6 +4312,7 @@ app.post('/api/customer/auth/login', async (req, res) => {
             JWT_SECRET,
             { expiresIn: '30d' }
         );
+        await pool.query('UPDATE customer_users SET last_login_at = NOW() WHERE id = ?', [user.id]).catch(() => {});
         console.log(`[Customer Auth] Customer login: ${trimmedEmail}`);
         return res.json({
             token,
@@ -13103,9 +13162,10 @@ app.delete('/api/customers/:id', authMiddleware, async (req, res) => {
     }
 
     try {
-        // Nullify customer_id references on leads and bookings before deleting customer
+        // Nullify customer_id references on leads, bookings, and portal users before deleting customer
         await pool.query('UPDATE leads SET customer_id = NULL WHERE customer_id = ?', [id]).catch(() => {});
         await pool.query('UPDATE bookings SET customer_id = NULL WHERE customer_id = ?', [id]).catch(() => {});
+        await pool.query('UPDATE customer_users SET crm_customer_id = NULL WHERE crm_customer_id = ?', [id]).catch(() => {});
 
         const [result] = await pool.query('DELETE FROM customers WHERE id = ?', [id]);
         console.log(`[Customer Delete] Deleted ${result.affectedRows} customer record(s)`);

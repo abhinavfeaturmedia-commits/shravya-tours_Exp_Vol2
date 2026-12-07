@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Cake, Heart, History, Plane, MessageCircle, PlusCircle, Sparkles } from 'lucide-react';
 import { Booking, Customer } from '../../types';
-import { buildCelebrationsList, buildWhatsAppChatUrl, CelebrationKind, CelebrationReminder } from '../../utils/celebrationUtils';
+import { buildCelebrationsList, buildWhatsAppChatUrl, CelebrationKind, CelebrationReminder, PortalBirthdayCandidate } from '../../utils/celebrationUtils';
 
 export interface CelebrationsCardProps {
     customers: Customer[];
     bookings: Booking[];
+    portalUsers?: PortalBirthdayCandidate[];
     onQuickInquiry?: (customer: Customer) => void;
     compact?: boolean;
 }
@@ -36,14 +37,15 @@ const KIND_STYLES: Record<CelebrationKind, { Icon: React.FC<any>; chip: string; 
 export const CelebrationsCard: React.FC<CelebrationsCardProps> = ({
     customers,
     bookings,
+    portalUsers = [],
     onQuickInquiry,
     compact = false,
 }) => {
     const [showAllWindow, setShowAllWindow] = useState(false);
 
     const celebrations = useMemo(
-        () => buildCelebrationsList(customers, bookings, 7),
-        [customers, bookings]
+        () => buildCelebrationsList(customers, bookings, 7, portalUsers),
+        [customers, bookings, portalUsers]
     );
 
     const visibleItems = showAllWindow ? celebrations : celebrations.slice(0, compact ? 4 : 6);
@@ -58,7 +60,29 @@ export const CelebrationsCard: React.FC<CelebrationsCardProps> = ({
     const handleQuickLead = (item: CelebrationReminder) => {
         if (!onQuickInquiry) return;
         const cust = customers.find(c => String(c.id) === String(item.customerId));
-        if (cust) onQuickInquiry(cust);
+        if (cust) {
+            onQuickInquiry(cust);
+            return;
+        }
+        if (String(item.customerId).startsWith('portal-')) {
+            const pId = String(item.customerId).replace('portal-', '');
+            const portalUser = portalUsers.find(p => String(p.id) === pId);
+            if (portalUser) {
+                onQuickInquiry({
+                    id: '',
+                    name: portalUser.name,
+                    email: portalUser.email || '',
+                    phone: portalUser.phone || portalUser.whatsapp || '',
+                    whatsapp: portalUser.whatsapp || portalUser.phone || '',
+                    location: '',
+                    type: 'New',
+                    bookingsCount: 0,
+                    totalSpent: 0,
+                    joinedDate: '',
+                    status: 'Active',
+                });
+            }
+        }
     };
 
     return (

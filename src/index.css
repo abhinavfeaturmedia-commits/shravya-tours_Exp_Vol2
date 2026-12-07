@@ -86,7 +86,8 @@ dialog.confirm-dialog,
 dialog.search-dialog,
 dialog.selector-dialog,
 dialog.portal-dialog,
-dialog.issue-confirm-dialog {
+dialog.issue-confirm-dialog,
+dialog.briefing-dialog {
     opacity: 0;
     transition-property: opacity, transform, display, overlay;
     transition-duration: 0.22s;
@@ -96,17 +97,18 @@ dialog.issue-confirm-dialog {
 
 /* Zero-specificity layout defaults so Tailwind max-w-* classes on PortalDialog always win */
 :where(dialog.portal-dialog),
-:where(dialog.issue-confirm-dialog) {
+:where(dialog.issue-confirm-dialog),
+:where(dialog.briefing-dialog) {
     position: fixed;
     inset: 0;
     margin: auto;
     background: transparent;
     border: none;
     padding: 0;
-    width: calc(100% - 2rem);
-    max-width: 32rem;
+    width: calc(100% - 1.5rem);
+    max-width: 56rem;
     max-height: calc(100dvh - 2rem);
-    overflow: visible;
+    overflow: hidden;
     color: inherit;
 }
 
@@ -123,8 +125,9 @@ dialog::backdrop {
     dialog.confirm-dialog,
     dialog.search-dialog,
     dialog.selector-dialog,
-    dialog.issue-confirm-dialog {
-        transform: scale(0.96);
+    dialog.issue-confirm-dialog,
+    dialog.briefing-dialog {
+        transform: scale(0.96) translateY(8px);
     }
 }
 
@@ -132,7 +135,8 @@ dialog.confirm-dialog::backdrop,
 dialog.search-dialog::backdrop,
 dialog.selector-dialog::backdrop,
 dialog.portal-dialog::backdrop,
-dialog.issue-confirm-dialog::backdrop {
+dialog.issue-confirm-dialog::backdrop,
+dialog.briefing-dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
     background-color: rgba(15, 23, 42, 0);
@@ -147,7 +151,8 @@ dialog.confirm-dialog[open]:where(:not([data-closing])),
 dialog.search-dialog[open],
 dialog.selector-dialog[open],
 dialog.portal-dialog[open],
-dialog.issue-confirm-dialog[open] {
+dialog.issue-confirm-dialog[open],
+dialog.briefing-dialog[open]:where(:not([data-closing])) {
     opacity: 1;
     transform: none;
 }
@@ -157,7 +162,8 @@ dialog.issue-confirm-dialog[open] {
     dialog.search-dialog[open],
     dialog.selector-dialog[open],
     dialog.portal-dialog[open],
-    dialog.issue-confirm-dialog[open] {
+    dialog.issue-confirm-dialog[open],
+    dialog.briefing-dialog[open]:where(:not([data-closing])) {
         opacity: 0;
     }
 }
@@ -166,16 +172,18 @@ dialog.issue-confirm-dialog[open] {
     dialog.confirm-dialog[open]:where(:not([data-closing])),
     dialog.search-dialog[open],
     dialog.selector-dialog[open],
-    dialog.issue-confirm-dialog[open] {
-        transform: scale(1);
+    dialog.issue-confirm-dialog[open],
+    dialog.briefing-dialog[open]:where(:not([data-closing])) {
+        transform: scale(1) translateY(0);
     }
 
     @starting-style {
         dialog.confirm-dialog[open]:where(:not([data-closing])),
         dialog.search-dialog[open],
         dialog.selector-dialog[open],
-        dialog.issue-confirm-dialog[open] {
-            transform: scale(0.96);
+        dialog.issue-confirm-dialog[open],
+        dialog.briefing-dialog[open]:where(:not([data-closing])) {
+            transform: scale(0.96) translateY(8px);
         }
     }
 }
@@ -184,8 +192,9 @@ dialog.confirm-dialog[open]:where(:not([data-closing]))::backdrop,
 dialog.search-dialog[open]::backdrop,
 dialog.selector-dialog[open]::backdrop,
 dialog.portal-dialog[open]::backdrop,
-dialog.issue-confirm-dialog[open]::backdrop {
-    background-color: rgba(15, 23, 42, 0.58);
+dialog.issue-confirm-dialog[open]::backdrop,
+dialog.briefing-dialog[open]:where(:not([data-closing]))::backdrop {
+    background-color: rgba(15, 23, 42, 0.62);
     backdrop-filter: blur(5px);
 }
 
@@ -194,7 +203,8 @@ dialog.issue-confirm-dialog[open]::backdrop {
     dialog.search-dialog[open]::backdrop,
     dialog.selector-dialog[open]::backdrop,
     dialog.portal-dialog[open]::backdrop,
-    dialog.issue-confirm-dialog[open]::backdrop {
+    dialog.issue-confirm-dialog[open]::backdrop,
+    dialog.briefing-dialog[open]:where(:not([data-closing]))::backdrop {
         background-color: rgba(15, 23, 42, 0);
     }
 }
@@ -205,11 +215,13 @@ dialog.issue-confirm-dialog[open]::backdrop {
     dialog.selector-dialog,
     dialog.portal-dialog,
     dialog.issue-confirm-dialog,
+    dialog.briefing-dialog,
     dialog.confirm-dialog::backdrop,
     dialog.search-dialog::backdrop,
     dialog.selector-dialog::backdrop,
     dialog.portal-dialog::backdrop,
-    dialog.issue-confirm-dialog::backdrop {
+    dialog.issue-confirm-dialog::backdrop,
+    dialog.briefing-dialog::backdrop {
         transition-duration: 0.08s;
     }
 }
@@ -1263,5 +1275,282 @@ dialog.invoice-drawer-dialog[open]::backdrop {
 
     html.dark .invoices-responsive-table td[data-cell="select"] {
         border-bottom-color: #1e293b;
+    }
+}
+
+/* ─── Unified Customer 360° Hub: @container Table, Scrollable Tabs & Native Switch ─── */
+.customer-table-wrapper {
+    container-type: inline-size;
+    overflow: auto;
+    max-inline-size: 100%;
+    max-block-size: min(680px, 72dvh);
+}
+
+.customer-table-wrapper:focus-visible {
+    outline: 2px solid #C9732A;
+    outline-offset: -2px;
+}
+
+.customer-responsive-table {
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+.customer-responsive-table thead {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+}
+
+.customer-single-line {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+@container (width < 760px) {
+    .customer-table-wrapper {
+        max-block-size: none;
+    }
+
+    .customer-responsive-table {
+        border-collapse: separate;
+        border-spacing: 0 0.75rem;
+        padding-inline: 0.75rem;
+    }
+
+    .customer-responsive-table thead {
+        display: none;
+    }
+
+    .customer-responsive-table tbody,
+    .customer-responsive-table tr,
+    .customer-responsive-table th,
+    .customer-responsive-table td {
+        display: block;
+    }
+
+    .customer-responsive-table tbody.divide-y > :not([hidden]) ~ :not([hidden]) {
+        border-top-width: 0;
+    }
+
+    .customer-responsive-table tbody tr {
+        margin-bottom: 0.75rem;
+        border: 1px solid #e2e8f0;
+        border-radius: 1rem;
+        padding: 0.5rem 0.25rem;
+        background-color: #ffffff;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+    }
+
+    html.dark .customer-responsive-table tbody tr {
+        border-color: #1e293b;
+        background-color: #0f172a;
+    }
+
+    .customer-responsive-table tbody th[scope="row"],
+    .customer-responsive-table td {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        width: 100%;
+        padding: 0.55rem 0.875rem !important;
+        text-align: right;
+    }
+
+    .customer-responsive-table tbody th[scope="row"] {
+        text-align: left;
+        border-bottom: 1px solid #f1f5f9;
+    }
+
+    html.dark .customer-responsive-table tbody th[scope="row"] {
+        border-bottom-color: #1e293b;
+    }
+
+    .customer-responsive-table td[data-label]::before {
+        content: attr(data-label);
+        font-size: 0.6875rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #64748b;
+        text-align: left;
+        flex-shrink: 0;
+    }
+
+    html.dark .customer-responsive-table td[data-label]::before {
+        color: #94a3b8;
+    }
+
+    .customer-responsive-table td[data-cell="select"] {
+        border-bottom: 1px solid #f1f5f9;
+        justify-content: flex-start;
+    }
+
+    html.dark .customer-responsive-table td[data-cell="select"] {
+        border-bottom-color: #1e293b;
+    }
+}
+
+/* Accessible horizontal scrollable tablist with forced-colors-safe indicator */
+.customer-tablist {
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-snap-type: inline proximity;
+    gap: 0.25rem;
+}
+
+.customer-tablist::-webkit-scrollbar {
+    display: none;
+}
+
+.customer-tablist [role="tab"] {
+    position: relative;
+    flex: none;
+    scroll-snap-align: start;
+}
+
+.customer-tablist [role="tab"][aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 3px solid currentColor;
+}
+
+/* Native HTML switch control styling (with 3:1 focus ring) */
+input[type="checkbox"][switch].customer-native-switch {
+    accent-color: #10b981;
+    margin: 0;
+    cursor: pointer;
+    inline-size: 2.25rem;
+    block-size: 1.25rem;
+}
+
+input[type="checkbox"][switch].customer-native-switch:focus-visible {
+    outline: 3px solid #C9732A;
+    outline-offset: 3px;
+}
+
+/* ─── WhatsApp CRM Modern Web Standards (Container Queries, dvh, Popover, Scrollbar Stability) ─── */
+.wa-workspace-shell {
+    container: wa-shell / inline-size;
+    block-size: calc(100dvh - 4.25rem);
+    min-block-size: 520px;
+}
+
+.wa-thread-embedded {
+    container: wa-thread / inline-size;
+}
+
+.wa-scroll-region {
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+}
+
+.wa-flex-safe {
+    min-inline-size: 0;
+}
+
+/* Native HTML [popover] menus (Slash Quick Replies & Emoji Reactions) */
+[popover].wa-popover {
+    margin: auto;
+    inset: 0;
+    border-radius: 1rem;
+    padding: 0;
+    background: transparent;
+    border: none;
+    overflow: visible;
+}
+
+[popover].wa-popover:is(:popover-open, .\:popover-open) {
+    display: block;
+}
+
+@supports not selector(:popover-open) {
+    [popover].wa-popover:not(.\:popover-open) {
+        display: none;
+    }
+}
+
+@container wa-shell (inline-size < 760px) {
+    .wa-sidebar-collapse {
+        display: none;
+    }
+}
+
+/* Native <details> Accordion for WhatsApp Setup Guide (accessible marker & intrinsic transition) */
+.wa-guide-accordion details > summary {
+    list-style: none;
+    cursor: pointer;
+}
+
+.wa-guide-accordion details > summary::-webkit-details-marker {
+    display: none;
+}
+
+.wa-guide-accordion .wa-guide-chevron {
+    transition: transform 0.2s ease;
+    transform: rotate(-90deg);
+}
+
+.wa-guide-accordion details[open] > summary .wa-guide-chevron {
+    transform: rotate(0deg);
+}
+
+@supports (interpolate-size: allow-keywords) {
+    .wa-guide-accordion details::details-content {
+        interpolate-size: allow-keywords;
+        overflow: clip;
+        contain: layout;
+    }
+
+    .wa-guide-accordion details:not([open])::details-content {
+        block-size: 0;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+        .wa-guide-accordion details::details-content {
+            transition: block-size 0.28s ease-in-out, content-visibility 0.28s ease-in-out allow-discrete;
+        }
+    }
+}
+
+/* ─── India Circuit Explorer Modern Layout, Motion & High-Contrast Support ─── */
+.circuit-explorer-spotlight {
+    container: circuit-card / inline-size;
+}
+
+.circuit-filter-scroller {
+    display: flex;
+    overflow-x: auto;
+    scroll-snap-type: inline proximity;
+    min-inline-size: 0;
+}
+
+.circuit-filter-scroller > button {
+    flex: none;
+    scroll-snap-align: start;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    @keyframes circuit-dash-flow {
+        to {
+            stroke-dashoffset: -18;
+        }
+    }
+
+    .circuit-arc-flow {
+        animation: circuit-dash-flow 1.4s linear infinite;
+    }
+}
+
+@media (forced-colors: active) {
+    .circuit-filter-scroller > button[aria-pressed="true"],
+    .india-atlas-shell button[aria-pressed="true"] {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
     }
 }

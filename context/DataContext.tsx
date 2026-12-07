@@ -525,7 +525,7 @@ interface DataContextType {
   deleteMembership: (id: string) => Promise<void>;
   approveMembership: (id: string, notes?: string) => Promise<void>;
   rejectMembership: (id: string, reason?: string) => Promise<void>;
-  getActiveMembershipForCustomer: (customerId: string) => CustomerMembership | undefined;
+  getActiveMembershipForCustomer: (customerId: string, customerEmail?: string) => CustomerMembership | undefined;
 
   // Coupons
   coupons: Coupon[];
@@ -2374,8 +2374,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [customerMemberships, logAction]);
 
-  const getActiveMembershipForCustomer = useCallback((customerId: string) => {
-    return customerMemberships.find(m => m.customerId === customerId && m.status === 'Active');
+  const getActiveMembershipForCustomer = useCallback((customerId: string, customerEmail?: string) => {
+    const normEmail = customerEmail?.trim().toLowerCase();
+    return customerMemberships.find(m =>
+      m.status === 'Active' && (
+        (customerId && String(m.customerId) === String(customerId)) ||
+        (normEmail && m.customerEmail?.trim().toLowerCase() === normEmail)
+      )
+    );
   }, [customerMemberships]);
 
   // ─── Admin: Approve a Pending membership request ───

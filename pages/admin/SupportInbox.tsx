@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import { useData } from '../../context/DataContext';
 import { useAuth } from '../../context/AuthContext';
 import { format } from 'date-fns';
@@ -86,6 +87,7 @@ const API_BASE = '';
 export const SupportInbox: React.FC = () => {
   const { bookings } = useData();
   const { staff, currentUser } = useAuth();
+  const location = useLocation();
 
   // State
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -198,6 +200,20 @@ export const SupportInbox: React.FC = () => {
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [fetchConversations, fetchCannedReplies]);
+
+  // Deep-link ?customerId=<portalId> from Customer 360° Hub
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const cidParam = params.get('customerId');
+    if (!cidParam) return;
+    const cidNum = Number(cidParam);
+    if (!Number.isFinite(cidNum)) return;
+    setSelectedId(cidNum);
+    const match = conversations.find(c => c.customer_id === cidNum);
+    if (match && match.status !== 'Open') {
+      setStatusFilter('All');
+    }
+  }, [location.search, conversations]);
 
   useEffect(() => {
     setShowMobileProfile(false);
@@ -840,9 +856,16 @@ export const SupportInbox: React.FC = () => {
               <div className="size-11 rounded-xl bg-primary/10 text-primary border border-primary/20 font-black flex items-center justify-center text-sm shadow-sm shrink-0">
                 {selectedConversation.customer_name.charAt(0).toUpperCase()}
               </div>
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <h5 className="font-bold text-slate-800 dark:text-white text-xs truncate leading-tight">{selectedConversation.customer_name}</h5>
                 <p className="text-[9px] text-slate-400 font-bold truncate mt-0.5">Ref Code: {selectedConversation.referral_code ?? 'None'}</p>
+                <Link
+                  to={`/admin/customers?portalId=${selectedConversation.customer_id}`}
+                  className="inline-flex items-center gap-1 text-[10px] font-bold text-primary hover:underline mt-1"
+                >
+                  <span className="material-symbols-outlined text-[12px]">open_in_new</span>
+                  Open Customer 360°
+                </Link>
               </div>
             </div>
 

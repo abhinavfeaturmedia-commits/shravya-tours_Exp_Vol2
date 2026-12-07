@@ -276,8 +276,16 @@ export const AttendanceTopWidget: React.FC = () => {
 
     const handleClockOut = async () => {
         try {
-            setLoading(true);
             const staffId = currentAttendance?.staffId || currentUser?.id;
+            const clockOutCheck = new CustomEvent('shrawello:request-clockout-briefing', {
+                cancelable: true,
+                detail: { staffId },
+            });
+            if (!window.dispatchEvent(clockOutCheck)) {
+                setIsOpen(false);
+                return;
+            }
+            setLoading(true);
             const res = await api.clockOut({ staffId });
             toast.success(res.message || 'Clocked out successfully!');
             await activityTracker.endSession('manual_punch_out', true);

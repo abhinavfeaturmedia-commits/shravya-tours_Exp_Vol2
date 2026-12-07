@@ -11,7 +11,11 @@ import { api } from '../../src/lib/api';
 import { InAppNotification } from '../../types';
 import { AttendanceTopWidget } from '../attendance/AttendanceTopWidget';
 import { AdminLiquidFab } from '../../src/components/ui/AdminLiquidFab';
-import { computeInitials, extractFirstName } from '../../utils/nameUtils';
+import { computeInitials } from '../../utils/nameUtils';
+import { Moon, Sun } from 'lucide-react';
+import { DailyBriefingModal } from '../admin/DailyBriefingModal';
+import { BriefingMode, isEveningTimeWindow, useDailyBriefing } from '../../src/hooks/useDailyBriefing';
+import { activityTracker } from '../../src/lib/activityTracker';
 
 interface NavItem {
   name: string;
@@ -56,9 +60,11 @@ const TOP_NAV_CATEGORIES: NavCategory[] = [
     quickAction: { label: '+ Add Lead', icon: 'person_add', path: '/admin/leads', module: 'leads' },
     items: [
       { name: 'Leads CRM', path: '/admin/leads', icon: 'groups', module: 'leads', desc: 'Sales funnel, inquiries & follow-up reminders', tag: '#Pipeline' },
-      { name: 'Customers', path: '/admin/customers', icon: 'face', module: 'customers', desc: 'Traveler profiles, history & loyalty details', tag: '#Travelers' },
+      { name: 'Customers 360°', path: '/admin/customers', icon: 'face', module: 'customers', desc: 'Unified CRM & Website Portal directory, wishlists & docs', tag: '#360Hub' },
+      { name: 'Website Customers', path: '/admin/website-customers', icon: 'travel_explore', module: 'customers', desc: 'Logged-in portal accounts, wishlists, visa vault & loyalty', tag: '#Portal' },
       { name: 'Memberships', path: '/admin/memberships', icon: 'card_membership', module: 'memberships', desc: 'VIP membership & loyalty privileges', tag: '#VIP' },
       { name: 'Support Inbox', path: '/admin/support-inbox', icon: 'forum', module: 'support_inbox', desc: 'Customer support tickets & messaging', tag: '#Tickets' },
+      { name: 'WhatsApp CRM', path: '/admin/whatsapp-inbox', icon: 'chat', module: 'whatsapp_inbox', desc: 'Official WhatsApp inbox, flows, broadcasts & AI concierge', tag: '#WhatsApp' },
       { name: 'Associates / Partners', path: '/admin/partners', icon: 'handshake', module: 'partners', desc: 'B2B agent network & partner directory', tag: '#B2B' },
       { name: 'KYC Management', path: '/admin/kyc', icon: 'verified_user', module: 'kyc', desc: 'Document verification for partners & drivers', tag: '#Verification' },
       { name: 'Coupons', path: '/admin/coupons', icon: 'local_offer', module: 'coupons', desc: 'Discount vouchers, promo codes & deals', tag: '#Discounts' },
@@ -170,7 +176,7 @@ const getCategoryThemeStyles = (theme?: string) => {
 
 export const AdminLayout: React.FC = () => {
   const { currentUser, logout, isAuthenticated, isLoading, isMasquerading, stopMasquerading, hasPermission } = useAuth();
-  const { bookings, leads, followUps, updateFollowUp } = useData();
+  const { bookings, leads, followUps, isDataLoading = false } = useData() as any;
   const { settings } = useSettings();
   
   const [activeMegaCategory, setActiveMegaCategory] = useState<string | null>(null);
@@ -187,8 +193,12 @@ export const AdminLayout: React.FC = () => {
   
   const [notifiedIds, setNotifiedIds] = useState<Set<string>>(new Set());
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(new Set());
-  
-  const [showMorningBriefing, setShowMorningBriefing] = useState(false);
+
+  const briefing = useDailyBriefing(isAuthenticated);
+  const recommendedBriefingMode: BriefingMode = isEveningTimeWindow(briefing.shiftEndTime) ? 'evening' : 'morning';
+  const [briefingOpen, setBriefingOpen] = useState(false);
+  const [briefingMode, setBriefingMode] = useState<BriefingMode>(() => (isEveningTimeWindow() ? 'evening' : 'morning'));
+  const [briefingFromClockOut, setBriefingFromClockOut] = useState(false);
   const [vendorAlertIdx, setVendorAlertIdx] = useState(0);
   const [isUserIdle, setIsUserIdle] = useState(false);
   const [sessionBookingsProcessed, setSessionBookingsProcessed] = useState(0);
@@ -324,7 +334,7 @@ export const AdminLayout: React.FC = () => {
     setIsMobileDrawerOpen(false);
     setIsProfileMenuOpen(false);
     setIsNotificationsOpen(false);
-  }, [location.pathname, closeMegaMenu]);
+  }, [location.pathname, location.search, closeMegaMenu]);
 
   const fetchNotifications = useCallback(async () => {
     if (!currentUser?.staffId) return;
@@ -395,15 +405,140 @@ export const AdminLayout: React.FC = () => {
     return () => clearInterval(timer);
   }, [isAuthenticated, followUps, notifiedIds, navigate]);
 
+  const getBriefingShownKey = useCallback(
+    (m: BriefingMode) => `shrawello_briefing_${currentUser?.id || 'staff'}_${briefing.today}_${m}`,
+    [currentUser?.id, briefing.today]
+  );
+
+  const getBriefingSnoozeKey = useCallback(
+    (m: BriefingMode) => `shrawello_briefing_snooze_${currentUser?.id || 'staff'}_${m}`,
+    [currentUser?.id]
+  );
+
+  const isBriefingAutoBlocked = useCallback(
+    (m: BriefingMode) => {
+      try {
+        if (localStorage.getItem(getBriefingShownKey(m))) return true;
+        const snoozeUntil = Number(localStorage.getItem(getBriefingSnoozeKey(m)) || 0);
+        return snoozeUntil > Date.now();
+      } catch {
+        return false;
+      }
+    },
+    [getBriefingShownKey, getBriefingSnoozeKey]
+  );
+
+  const markBriefingSeen = useCallback(
+    (m: BriefingMode, value: 'shown' | 'silenced' = 'shown') => {
+      try {
+        localStorage.setItem(getBriefingShownKey(m), value);
+        localStorage.removeItem(getBriefingSnoozeKey(m));
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+    [getBriefingShownKey, getBriefingSnoozeKey]
+  );
+
+  const openBriefingModal = useCallback(
+    (requestedMode?: BriefingMode, fromClockOut = false) => {
+      const targetMode = requestedMode || recommendedBriefingMode;
+      setBriefingMode(targetMode);
+      setBriefingFromClockOut(fromClockOut);
+      setBriefingOpen(true);
+    },
+    [recommendedBriefingMode]
+  );
+
+  const handleSnoozeBriefing = useCallback(
+    (m: BriefingMode) => {
+      try {
+        localStorage.removeItem(getBriefingShownKey(m));
+        localStorage.setItem(getBriefingSnoozeKey(m), String(Date.now() + 60 * 60 * 1000));
+      } catch {
+        // ignore
+      }
+      setBriefingOpen(false);
+      setBriefingFromClockOut(false);
+      toast.info(`${m === 'morning' ? 'Morning' : 'Evening'} briefing snoozed for 1 hour`);
+    },
+    [getBriefingShownKey, getBriefingSnoozeKey]
+  );
+
+  const handleSilenceBriefingToday = useCallback(
+    (m: BriefingMode) => {
+      markBriefingSeen(m, 'silenced');
+      setBriefingOpen(false);
+      setBriefingFromClockOut(false);
+      toast.info(`${m === 'morning' ? 'Morning' : 'Evening'} auto-popup silenced for today`);
+    },
+    [markBriefingSeen]
+  );
+
+  const handleBriefingClockOut = useCallback(async () => {
+    const staffId = briefing.currentAttendance?.staffId || currentUser?.id;
+    await api.clockOut({ staffId });
+    await activityTracker.endSession('manual_punch_out', true);
+    markBriefingSeen('evening', 'shown');
+    window.dispatchEvent(new CustomEvent('shrawello:attendance-updated'));
+    toast.success('Clocked out cleanly! Have a great evening.');
+  }, [briefing.currentAttendance?.staffId, currentUser?.id, markBriefingSeen]);
+
+  // Smart auto-trigger: once in Morning window, once in Evening window (near shift_end)
   useEffect(() => {
-    if (!isAuthenticated) return;
-    const today = new Date().toDateString();
-    const lastShown = localStorage.getItem('morning_briefing_last_shown');
-    if (lastShown !== today) {
-      const t = setTimeout(() => setShowMorningBriefing(true), 1500);
-      return () => clearTimeout(t);
-    }
-  }, [isAuthenticated]);
+    if (!isAuthenticated || isDataLoading) return;
+
+    const maybeAutoOpen = () => {
+      if (briefingOpen) return;
+      const windowMode: BriefingMode = isEveningTimeWindow(briefing.shiftEndTime) ? 'evening' : 'morning';
+      if (isBriefingAutoBlocked(windowMode)) return;
+      const countForMode = windowMode === 'morning' ? briefing.morningTotalCount : briefing.eveningTotalCount;
+      if (countForMode <= 0) return;
+
+      markBriefingSeen(windowMode, 'shown');
+      openBriefingModal(windowMode, false);
+    };
+
+    const initialTimer = setTimeout(maybeAutoOpen, 1500);
+    const interval = setInterval(maybeAutoOpen, 60000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [
+    isAuthenticated,
+    isDataLoading,
+    briefingOpen,
+    briefing.shiftEndTime,
+    briefing.morningTotalCount,
+    briefing.eveningTotalCount,
+    isBriefingAutoBlocked,
+    markBriefingSeen,
+    openBriefingModal,
+  ]);
+
+  // Listen for dashboard launcher & pre-clock-out evening briefing checks
+  useEffect(() => {
+    const handleOpenEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ mode?: BriefingMode; fromClockOut?: boolean }>).detail;
+      openBriefingModal(detail?.mode, Boolean(detail?.fromClockOut));
+    };
+
+    const handleClockOutCheck = (e: Event) => {
+      if (!isBriefingAutoBlocked('evening') && briefing.eveningTotalCount > 0) {
+        e.preventDefault();
+        markBriefingSeen('evening', 'shown');
+        openBriefingModal('evening', true);
+      }
+    };
+
+    window.addEventListener('shrawello:open-briefing', handleOpenEvent);
+    window.addEventListener('shrawello:request-clockout-briefing', handleClockOutCheck);
+    return () => {
+      window.removeEventListener('shrawello:open-briefing', handleOpenEvent);
+      window.removeEventListener('shrawello:request-clockout-briefing', handleClockOutCheck);
+    };
+  }, [openBriefingModal, isBriefingAutoBlocked, briefing.eveningTotalCount, markBriefingSeen]);
 
   useEffect(() => {
     const interval = setInterval(() => setVendorAlertIdx(i => i + 1), 15000);
@@ -489,24 +624,41 @@ export const AdminLayout: React.FC = () => {
   const allNavItems = useMemo(() => visibleCategories.flatMap(c => c.items), [visibleCategories]);
   const ALL_POSSIBLE_NAV_ITEMS = useMemo(() => TOP_NAV_CATEGORIES.flatMap(c => c.items), []);
 
+  const isNavItemActive = useCallback((itemPath: string) => {
+    if (itemPath.includes('?')) {
+      return `${location.pathname}${location.search}` === itemPath;
+    }
+    if (itemPath === '/admin') {
+      return location.pathname === '/admin';
+    }
+    return location.pathname === itemPath || location.pathname.startsWith(itemPath + '/');
+  }, [location.pathname, location.search]);
+
   const activeCategoryInfo = useMemo(() => {
+    const currentFull = `${location.pathname}${location.search}`;
     for (const cat of visibleCategories) {
       for (const item of cat.items) {
-        const isMatch = item.path === '/admin'
-          ? location.pathname === '/admin'
-          : location.pathname === item.path || location.pathname.startsWith(item.path + '/');
-        if (isMatch) return { activeCat: cat, activeItem: item };
+        if (item.path.includes('?') && currentFull === item.path) {
+          return { activeCat: cat, activeItem: item };
+        }
+      }
+    }
+    for (const cat of visibleCategories) {
+      for (const item of cat.items) {
+        if (item.path.includes('?')) continue;
+        if (isNavItemActive(item.path)) return { activeCat: cat, activeItem: item };
       }
     }
     return { activeCat: visibleCategories[0] || TOP_NAV_CATEGORIES[0], activeItem: (visibleCategories[0] || TOP_NAV_CATEGORIES[0]).items[0] };
-  }, [visibleCategories, location.pathname]);
+  }, [visibleCategories, location.pathname, location.search, isNavItemActive]);
 
   useEffect(() => {
     if (!currentUser) return;
     const sortedRoutes = [...ALL_POSSIBLE_NAV_ITEMS].sort((a, b) => b.path.length - a.path.length);
-    const matchedRoute = sortedRoutes.find(route =>
-      route.path !== '/admin' && (location.pathname === route.path || location.pathname.startsWith(route.path + '/'))
-    );
+    const matchedRoute = sortedRoutes.find(route => {
+      const basePath = route.path.split('?')[0];
+      return basePath !== '/admin' && (location.pathname === basePath || location.pathname.startsWith(basePath + '/'));
+    });
     if (matchedRoute && !hasPermission(matchedRoute.module as any, 'view')) {
       toast.error(`Access Denied: You do not have permission to view ${matchedRoute.name}.`);
       navigate('/admin', { replace: true });
@@ -661,11 +813,7 @@ export const AdminLayout: React.FC = () => {
             onMouseLeave={handleNavMouseLeave}
           >
             {visibleCategories.map((category) => {
-              const isCategoryActive = category.items.some(item =>
-                item.path === '/admin'
-                  ? location.pathname === '/admin'
-                  : location.pathname === item.path || location.pathname.startsWith(item.path + '/')
-              );
+              const isCategoryActive = category.items.some(item => isNavItemActive(item.path));
               const isOpen = activeMegaCategory === category.key;
               const liveStatBadge = getCategoryStatBadge(category.key);
 
@@ -798,9 +946,7 @@ export const AdminLayout: React.FC = () => {
 
                       <div className="grid grid-cols-2 gap-2 max-h-[420px] overflow-y-auto overscroll-contain pr-1">
                         {activeCategory.items.map((item) => {
-                          const isItemActive = item.path === '/admin'
-                            ? location.pathname === '/admin'
-                            : location.pathname === item.path || location.pathname.startsWith(item.path + '/');
+                          const isItemActive = isNavItemActive(item.path);
 
                           return (
                             <Link
@@ -879,6 +1025,39 @@ export const AdminLayout: React.FC = () => {
                 <span>{leads.length} Leads</span>
               </div>
             </div>
+
+            {/* 60-Second Morning & Evening Briefing Trigger Pill */}
+            <button
+              type="button"
+              onClick={() => openBriefingModal(recommendedBriefingMode, false)}
+              aria-label={`Open 60-Second ${recommendedBriefingMode === 'morning' ? 'Morning' : 'Evening'} Briefing`}
+              title={`Open 60-Second ${recommendedBriefingMode === 'morning' ? 'Morning' : 'Evening'} Briefing`}
+              className={`flex items-center gap-1.5 h-8 sm:h-9 px-2.5 sm:px-3 rounded-full text-xs font-bold border transition-all duration-200 shadow-xs hover:scale-[1.02] cursor-pointer shrink-0 ${
+                recommendedBriefingMode === 'morning'
+                  ? 'bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-200 border-amber-200/80 dark:border-amber-800/50'
+                  : 'bg-indigo-50 dark:bg-indigo-950/35 text-indigo-800 dark:text-indigo-200 border-indigo-200/80 dark:border-indigo-800/50'
+              }`}
+            >
+              {recommendedBriefingMode === 'morning' ? (
+                <Sun size={15} className="text-amber-500 shrink-0" aria-hidden="true" />
+              ) : (
+                <Moon size={15} className="text-indigo-500 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden md:inline whitespace-nowrap">
+                {recommendedBriefingMode === 'morning' ? 'Morning' : 'Evening'}
+              </span>
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
+                  (recommendedBriefingMode === 'morning' ? briefing.morningTotalCount : briefing.eveningTotalCount) > 0
+                    ? recommendedBriefingMode === 'morning'
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-indigo-600 text-white'
+                    : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {recommendedBriefingMode === 'morning' ? briefing.morningTotalCount : briefing.eveningTotalCount}
+              </span>
+            </button>
 
             {/* Attendance Live Status Pill & Dropdown */}
             <AttendanceTopWidget />
@@ -1085,9 +1264,7 @@ export const AdminLayout: React.FC = () => {
                 className="flex items-center gap-1 p-0.5 sm:p-1 bg-slate-200/70 dark:bg-slate-800/80 rounded-xl sm:rounded-2xl border border-slate-200/80 dark:border-slate-700/60 overflow-x-auto no-scrollbar scrollbar-none shadow-inner"
               >
                 {activeCategoryInfo.activeCat.items.map((subItem) => {
-                  const isSubActive = subItem.path === '/admin'
-                    ? location.pathname === '/admin'
-                    : location.pathname === subItem.path || location.pathname.startsWith(subItem.path + '/');
+                  const isSubActive = isNavItemActive(subItem.path);
                   return (
                     <Link
                       key={subItem.path}
@@ -1264,7 +1441,20 @@ export const AdminLayout: React.FC = () => {
         }
       >
         <ErrorBoundary fallbackTitle="Page failed to load">
-          <Outlet />
+          <Outlet
+            context={{
+              briefingSummary: {
+                morningCount: briefing.morningTotalCount,
+                eveningCount: briefing.eveningTotalCount,
+                dueTasksCount: briefing.dueTasksAndFollowUps.length,
+                departuresCount: briefing.departures48h.length,
+                salesCount: briefing.salesAndQuotesMorning.length,
+                moneyCount: briefing.moneyAndApprovals.length,
+                recommendedMode: recommendedBriefingMode,
+                openBriefing: (mode: BriefingMode) => openBriefingModal(mode, false),
+              },
+            }}
+          />
         </ErrorBoundary>
       </main>
 
@@ -1358,92 +1548,22 @@ export const AdminLayout: React.FC = () => {
         <AdminLiquidFab actions={quickActions} />
       )}
 
-      {showMorningBriefing && (() => {
-        const overdueFollowUps = followUps.filter(f => f.status === 'Pending' && f.scheduledAt && new Date(f.scheduledAt) <= new Date()).length;
-        const todayDepartures = bookings.filter(b => b.date === new Date().toISOString().split('T')[0] && b.status === 'Confirmed').length;
-        const unpaidBookings = bookings.filter(b => b.payment === 'Unpaid').length;
-        const hotLeads = leads.filter(l => l.status === 'Hot').length;
-        return (
-          <div role="dialog" aria-modal="true" aria-label="Daily Briefing" className="fixed inset-0 z-[220] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
-            <div className="relative w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-100 dark:border-slate-700 overflow-hidden animate-in zoom-in-95">
-              <div className="h-1.5 bg-gradient-to-r from-indigo-500 to-purple-600" />
-              <div className="p-6">
-                <div className="flex items-start justify-between mb-5">
-                  <div>
-                    <p className="text-[11px] font-bold text-slate-400 uppercase tracking-widest">
-                      {new Date().getHours() < 12 ? 'Good morning' : new Date().getHours() < 18 ? 'Good afternoon' : 'Good evening'}
-                    </p>
-                    <h3 className="text-xl font-black text-slate-900 dark:text-white">{extractFirstName(currentUser.name, currentUser.email)}! Here's your day ☀️</h3>
-                  </div>
-                  <button type="button" aria-label="Dismiss daily briefing" onClick={() => { setShowMorningBriefing(false); localStorage.setItem('morning_briefing_last_shown', new Date().toDateString()); }} className="size-8 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition-colors">
-                    <span className="material-symbols-outlined text-[18px]">close</span>
-                  </button>
-                </div>
-                <div className="space-y-3 mb-6">
-                  {overdueFollowUps > 0 && (
-                    <div className="flex items-center gap-3 p-3 bg-red-50 dark:bg-red-900/10 rounded-xl border border-red-100 dark:border-red-800/30">
-                      <div className="size-9 rounded-lg bg-red-100 dark:bg-red-900/30 flex items-center justify-center text-red-600 dark:text-red-400 shrink-0">
-                        <span className="material-symbols-outlined text-[18px]">alarm</span>
-                      </div>
-                      <div>
-                        <p className="text-sm font-bold text-slate-900 dark:text-white">{overdueFollowUps} overdue follow-up{overdueFollowUps > 1 ? 's' : ''}</p>
-                        <p className="text-xs text-slate-500">Need immediate attention</p>
-                      </div>
-                    </div>
-                  )}
-                  {todayDepartures > 0 && (
-                    <div className="flex items-center gap-3 p-3 bg-blue-50 dark:bg-blue-900/10 rounded-xl border border-blue-100 dark:border-blue-800/30">
-                      <div className="size-9 rounded-lg bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0">
-                        <span className="material-symbols-outlined text-[18px]">flight_takeoff</span>
-                      </div>
-                      <div>
-                        <p className="text-sm font-bold text-slate-900 dark:text-white">{todayDepartures} booking{todayDepartures > 1 ? 's' : ''} departing today</p>
-                        <p className="text-xs text-slate-500 font-medium">Check itineraries are shared</p>
-                      </div>
-                    </div>
-                  )}
-                  {unpaidBookings > 0 && (
-                    <div className="flex items-center gap-3 p-3 bg-amber-50 dark:bg-amber-900/10 rounded-xl border border-amber-100 dark:border-amber-800/30">
-                      <div className="size-9 rounded-lg bg-amber-100 dark:bg-amber-900/30 flex items-center justify-center text-amber-600 dark:text-amber-400 shrink-0">
-                        <span className="material-symbols-outlined text-[18px]">payments</span>
-                      </div>
-                      <div>
-                        <p className="text-sm font-bold text-slate-900 dark:text-white">{unpaidBookings} unpaid booking{unpaidBookings > 1 ? 's' : ''}</p>
-                        <p className="text-xs text-slate-500">Collect payment before departure</p>
-                      </div>
-                    </div>
-                  )}
-                  {hotLeads > 0 && (
-                    <div className="flex items-center gap-3 p-3 bg-purple-50 dark:bg-purple-900/10 rounded-xl border border-purple-100 dark:border-purple-800/30">
-                      <div className="size-9 rounded-lg bg-purple-100 dark:bg-purple-900/30 flex items-center justify-center text-purple-600 dark:text-purple-400 shrink-0">
-                        <span className="material-symbols-outlined text-[18px]">local_fire_department</span>
-                      </div>
-                      <div>
-                        <p className="text-sm font-bold text-slate-900 dark:text-white">{hotLeads} hot lead{hotLeads > 1 ? 's' : ''} need a proposal</p>
-                        <p className="text-xs text-slate-500">Strike while the iron is hot!</p>
-                      </div>
-                    </div>
-                  )}
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => { navigate('/admin/leads'); setShowMorningBriefing(false); localStorage.setItem('morning_briefing_last_shown', new Date().toDateString()); }}
-                    className="flex-1 py-3 text-sm font-bold text-white rounded-2xl bg-gradient-to-r from-indigo-500 to-purple-600 shadow-lg hover:opacity-90 transition-opacity"
-                  >
-                    Start with Leads →
-                  </button>
-                  <button
-                    onClick={() => { setShowMorningBriefing(false); localStorage.setItem('morning_briefing_last_shown', new Date().toDateString()); }}
-                    className="px-4 py-3 text-sm font-bold text-slate-500 dark:text-slate-400 rounded-2xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
+      <DailyBriefingModal
+        isOpen={briefingOpen}
+        mode={briefingMode}
+        onModeChange={setBriefingMode}
+        onClose={() => {
+          setBriefingOpen(false);
+          setBriefingFromClockOut(false);
+        }}
+        onSnooze={handleSnoozeBriefing}
+        onSilenceToday={handleSilenceBriefingToday}
+        onClockOut={handleBriefingClockOut}
+        briefing={briefing}
+        userName={currentUser.name}
+        userEmail={currentUser.email}
+        isClockOutFlow={briefingFromClockOut}
+      />
 
       {isCommandPaletteOpen && (
         <div role="dialog" aria-modal="true" aria-label="Quick System Search" className="fixed inset-0 z-[200] flex items-start justify-center pt-[15vh]">

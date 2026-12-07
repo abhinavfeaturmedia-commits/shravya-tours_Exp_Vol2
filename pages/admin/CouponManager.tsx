@@ -6,6 +6,14 @@ import { format } from 'date-fns';
 import { toast } from 'sonner';
 import { Link } from 'react-router-dom';
 import { downloadCouponAsImage, downloadCouponAsPDF } from '../../utils/couponDownloader';
+import {
+  COUPON_FONT_STACK,
+  COUPON_PALETTE,
+  COUPON_TEMPLATES,
+  CouponDesignType,
+  getCouponCodeFontSizePx,
+  getDiscountNumberFontSizePx,
+} from '../../utils/couponTemplates';
 import { ActionMenu } from '../../components/ui/ActionMenu';
 import { BorderBeam } from 'border-beam';
 import { confirmAction } from '../../components/ui/ConfirmDialog';
@@ -53,7 +61,7 @@ export const CouponManager: React.FC = () => {
 
   // Download state
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const previewRef = useRef<HTMLDivElement>(null); // ref attached to the live preview card
+  const previewRef = useRef<HTMLElement>(null); // ref attached to the live preview card
 
   // Search & Filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -425,7 +433,7 @@ export const CouponManager: React.FC = () => {
                     <span className={`material-symbols-outlined text-2xl ${form.type === 'ToursOnly' ? 'text-teal-600 dark:text-teal-400' : 'text-slate-400'}`}>tour</span>
                     <div>
                       <span className="block font-bold text-sm text-slate-900 dark:text-white">Tours Exclusive Voucher</span>
-                      <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Classic ticket stub, Tours Only</span>
+                      <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Tour packages coupon, Tours Only</span>
                     </div>
                   </button>
 
@@ -441,7 +449,7 @@ export const CouponManager: React.FC = () => {
                     <span className={`material-symbols-outlined text-2xl ${form.type === 'MultiCategory' ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400'}`}>flight_takeoff</span>
                     <div>
                       <span className="block font-bold text-sm text-slate-900 dark:text-white">Multi-Category Pass</span>
-                      <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Neon transit pass, Cab/Train/Flight/Tours</span>
+                      <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">All services: Tours, Cab, Hotel, Corporate &amp; MICE</span>
                     </div>
                   </button>
                 </div>
@@ -630,314 +638,733 @@ export const CouponManager: React.FC = () => {
             <p className="text-xs text-slate-500 dark:text-slate-400">This demonstrates how the coupon behaves when generated or printed.</p>
           </div>
 
-          {/* Interactive Card Rendering — ref attached for html2canvas capture */}
-          <div className="w-full flex justify-center items-center overflow-hidden py-4 select-none">
-            <div className="origin-center scale-[0.45] sm:scale-[0.55] md:scale-[0.65] lg:scale-[0.75] xl:scale-[0.52] 2xl:scale-[0.68] my-[-100px] sm:my-[-80px] md:my-[-60px] xl:my-[-90px] 2xl:my-[-60px] shrink-0">
-              <div ref={previewRef} className="w-[880px] h-[375px] shrink-0 relative flex rounded-[32px] overflow-hidden shadow-2xl bg-white border border-slate-200 font-sans">
-                
-                {/* Notch cutouts — centered exactly on the 598px boundary (left: 582px, width: 32px) */}
-                <div style={{ position: 'absolute', top: '-16px', left: '582px', width: '32px', height: '32px', borderRadius: '50%', backgroundColor: '#ffffff', border: '1px solid #e2e8f0', zIndex: 30, boxSizing: 'border-box' }} />
-                <div style={{ position: 'absolute', bottom: '-16px', left: '582px', width: '32px', height: '32px', borderRadius: '50%', backgroundColor: '#ffffff', border: '1px solid #e2e8f0', zIndex: 30, boxSizing: 'border-box' }} />
+          {/* Interactive Card Rendering — fluid container-query layout matching 880×375 exports */}
+          <div className="w-full flex justify-center items-center py-2 select-none">
+            <div className="w-full max-w-[640px]" style={{ containerType: 'inline-size' }}>
+              {(() => {
+                const designKey: CouponDesignType =
+                  form.type === 'MultiCategory' ? 'MultiCategory' : 'ToursOnly';
+                const spec = COUPON_TEMPLATES[designKey];
+                const P = COUPON_PALETTE;
+                const cqi = (px: number) => `${((px / 880) * 100).toFixed(4)}cqi`;
 
-                {/* Perforated dashed separator — centered at 598px boundary */}
-                <div style={{ position: 'absolute', top: '16px', bottom: '16px', left: '597px', width: '2px', borderLeft: '2px dashed rgba(0,0,0,0.12)', zIndex: 30, pointerEvents: 'none' }} />
+                const isPct = form.discountType !== 'Price';
+                const discValNum = Number(form.discountValue) || 10;
+                const discValStr = isPct ? String(discValNum) : discValNum.toLocaleString('en-IN');
+                const discNumFs = getDiscountNumberFontSizePx(discValStr);
+                const code = (form.code || spec.defaultCode).toUpperCase();
+                const codeFs = getCouponCodeFontSizePx(code);
+                const expiry = safeFormatDate(form.validTo, 'dd MMM yyyy', '06 JAN 2027').toUpperCase();
+                const minSpend = Number(form.minBookingAmount) || 0;
+                const catTileWidth = spec.categories.length === 5 ? 82 : 102;
 
-                                {form.type === 'ToursOnly' ? (
-                  /* ─── TOURS EXCLUSIVE PREMIUM VOUCHER ─── */
-                  <>
-                    {/* Left Section */}
-                    <div style={{ width: '598px', height: '375px', backgroundColor: '#ffffff', position: 'relative', boxSizing: 'border-box', overflow: 'hidden' }}>
+                return (
+                  <article
+                    ref={previewRef}
+                    aria-label={`${designKey === 'ToursOnly' ? 'Tours Exclusive' : 'Multi-Category'} Coupon Preview`}
+                    style={{
+                      width: '100%',
+                      aspectRatio: '880 / 375',
+                      position: 'relative',
+                      overflow: 'hidden',
+                      borderRadius: cqi(26),
+                      backgroundColor: P.outerBg,
+                      border: `1px solid ${P.outerBorder}`,
+                      fontFamily: COUPON_FONT_STACK,
+                      boxShadow: '0 20px 45px -15px rgba(15, 23, 42, 0.16)',
+                      boxSizing: 'border-box',
+                    }}
+                  >
+                    {/* Left Subtle Misty Mountain Footer Silhouette */}
+                    <svg
+                      aria-hidden="true"
+                      style={{
+                        position: 'absolute',
+                        bottom: 0,
+                        left: 0,
+                        width: cqi(580),
+                        height: cqi(78),
+                        zIndex: 1,
+                        pointerEvents: 'none',
+                      }}
+                      viewBox="0 0 580 78"
+                      preserveAspectRatio="none"
+                    >
+                      <path
+                        d="M0 78 L0 58 Q75 44 135 55 T280 58 Q365 40 450 56 T580 50 L580 78 Z"
+                        fill={P.mistFill}
+                        opacity="0.72"
+                      />
+                      <path
+                        d="M0 78 L0 66 Q95 52 175 63 T345 64 Q440 48 580 62 L580 78 Z"
+                        fill={P.mistFillSecondary}
+                        opacity="0.55"
+                      />
+                    </svg>
 
-                      {/* Dotted Flight Path SVG */}
-                      <div style={{ position: 'absolute', top: '35px', right: '25px', pointerEvents: 'none', zIndex: 10 }}>
-                        <svg width="192px" height="48px" viewBox="0 0 200 50" style={{ opacity: 0.8 }}>
-                          <path d="M10 40 C 60 20, 110 5, 170 25" fill="none" stroke="#024430" strokeWidth={1.8} strokeDasharray="4,4" />
-                          <g transform="translate(170, 25) rotate(15) scale(0.9)">
-                            <path d="M12,0 L-4,-12 L-2,-3 L-14,0 L-2,3 L-4,12 Z" fill="#024430" />
-                          </g>
-                        </svg>
-                      </div>
-
-                      {/* Header Branding — flex row, no absolute text stacking */}
-                      <div style={{ position: 'absolute', left: '32px', top: '32px', height: '48px', display: 'flex', alignItems: 'center', boxSizing: 'border-box' }}>
-                        <img src="/logo.png" style={{ width: '48px', height: '48px', objectFit: 'contain', borderRadius: '12px', marginRight: '12px', flexShrink: 0 }} />
-                        <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-                          <span style={{ fontSize: '20px', fontWeight: 800, color: '#024430', lineHeight: 1.1, letterSpacing: '0.02em', display: 'block' }}>SHRAWELLO</span>
-                          <span style={{ fontSize: '14px', fontWeight: 800, color: '#E65F2B', lineHeight: 1.1, marginTop: '1px', display: 'block' }}>TravelHub</span>
-                          <span style={{ fontSize: '7.5px', fontWeight: 700, color: '#94a3b8', letterSpacing: '0.15em', textTransform: 'uppercase', lineHeight: 1.1, marginTop: '2px', display: 'block' }}>CORPORATE TRAVEL AND EVENTS —</span>
+                    {/* Left Canvas (0..571px reference) */}
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: cqi(571),
+                        height: '100%',
+                        zIndex: 5,
+                        boxSizing: 'border-box',
+                      }}
+                    >
+                      {/* Top Brand Header */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: cqi(48),
+                          top: cqi(24),
+                          display: 'flex',
+                          alignItems: 'center',
+                        }}
+                      >
+                        <img
+                          src="/suitcase-logo.png"
+                          alt="Shrawello TravelHub"
+                          style={{
+                            height: cqi(44),
+                            width: 'auto',
+                            objectFit: 'contain',
+                            flexShrink: 0,
+                          }}
+                        />
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            width: '1px',
+                            height: cqi(40),
+                            backgroundColor: P.dividerLight,
+                            marginLeft: cqi(14),
+                            marginRight: cqi(14),
+                            flexShrink: 0,
+                          }}
+                        />
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            justifyContent: 'center',
+                            lineHeight: 1,
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: cqi(17),
+                              fontWeight: 800,
+                              color: P.emeraldDark,
+                              letterSpacing: '0.02em',
+                              lineHeight: 1.08,
+                            }}
+                          >
+                            SHRAWELLO
+                          </span>
+                          <span
+                            style={{
+                              fontSize: cqi(13),
+                              fontWeight: 700,
+                              color: P.orangeAccent,
+                              marginTop: cqi(1),
+                              lineHeight: 1.12,
+                            }}
+                          >
+                            TravelHub
+                          </span>
+                          <span
+                            style={{
+                              fontSize: cqi(7.2),
+                              fontWeight: 600,
+                              color: P.slateMuted,
+                              letterSpacing: '0.14em',
+                              textTransform: 'uppercase',
+                              marginTop: cqi(3),
+                              lineHeight: 1,
+                            }}
+                          >
+                            CORPORATE TRAVEL AND EVENTS
+                          </span>
                         </div>
                       </div>
 
-                      {/* Slogan — flex-column stack (top: 82px, ends at 173px) */}
-                      <div style={{ position: 'absolute', left: '40px', top: '82px', width: '518px', display: 'flex', flexDirection: 'column' }}>
-                        <span style={{ fontSize: '28px', fontWeight: 800, color: '#024430', lineHeight: 1.1, letterSpacing: '-0.01em' }}>EXPLORE MORE.</span>
-                        <span style={{ fontSize: '28px', fontWeight: 800, color: '#E65F2B', lineHeight: 1.1, letterSpacing: '-0.01em', marginTop: '1px' }}>PAY LESS.</span>
-                        <div style={{ width: '44px', height: '3px', backgroundColor: '#E65F2B', marginTop: '6px', borderRadius: '2px' }}></div>
-                        <span style={{ fontSize: '13px', fontWeight: 600, color: '#024430', fontStyle: 'italic', lineHeight: 1.2, marginTop: '4px' }}>Create Memories That Last Forever</span>
+                      {/* Headline + Accent Bar + Italic Tagline */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: cqi(48),
+                          top: cqi(94),
+                          width: cqi(492),
+                          display: 'flex',
+                          flexDirection: 'column',
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: cqi(31),
+                            fontWeight: 800,
+                            color: P.emeraldDark,
+                            lineHeight: 1.12,
+                            letterSpacing: '-0.015em',
+                          }}
+                        >
+                          {spec.headlineLine1}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: cqi(31),
+                            fontWeight: 800,
+                            color: P.orangeAccent,
+                            lineHeight: 1.12,
+                            letterSpacing: '-0.015em',
+                          }}
+                        >
+                          {spec.headlineLine2}
+                        </span>
+                        <div
+                          aria-hidden="true"
+                          style={{
+                            width: cqi(34),
+                            height: cqi(2),
+                            backgroundColor: P.orangeAccent,
+                            marginTop: cqi(9),
+                            borderRadius: cqi(1),
+                          }}
+                        />
+                        <span
+                          style={{
+                            fontSize: cqi(spec.taglineSizePx),
+                            fontWeight: 500,
+                            fontStyle: 'italic',
+                            color: P.emeraldDark,
+                            marginTop: cqi(8),
+                            lineHeight: 1.25,
+                          }}
+                        >
+                          {spec.tagline}
+                        </span>
                       </div>
 
-                      {/* Category Badges — flex row, space-between (top: 194px, 21px clearance below slogan) */}
-                      <div style={{ position: 'absolute', left: '40px', top: '194px', width: '518px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                        {[
-                          { label: 'Customized Tours', color: '#024430', icon: <svg width="22" height="22" fill="none" stroke="#ffffff" strokeWidth={2.5} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" /></svg> },
-                          { label: 'Family Packages', color: '#E65F2B', icon: <svg width="20" height="20" fill="none" stroke="#ffffff" strokeWidth={2.5} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z" /></svg> },
-                          { label: 'Honeymoon Packages', color: '#024430', icon: <svg width="18" height="18" fill="#ffffff" viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg> },
-                          { label: 'Group Tours', color: '#E65F2B', icon: <svg width="20" height="20" fill="#ffffff" viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg> },
-                        ].map((cat, i) => (
-                          <div key={i} style={{ width: '110px', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center' }}>
-                            <div style={{ width: '44px', height: '44px', borderRadius: '22px', backgroundColor: cat.color, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 3px 5px rgba(0,0,0,0.08)', marginBottom: '5px', flexShrink: 0 }}>
-                              {cat.icon}
+                      {/* Service Category Tiles */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: cqi(48),
+                          top: cqi(210),
+                          width: cqi(486),
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          justifyContent: 'space-between',
+                        }}
+                      >
+                        {spec.categories.map((cat, idx) => (
+                          <React.Fragment key={cat.id}>
+                            {idx > 0 && (
+                              <div
+                                aria-hidden="true"
+                                style={{
+                                  width: '1px',
+                                  height: cqi(36),
+                                  backgroundColor: P.dividerFaint,
+                                  marginTop: cqi(8),
+                                  flexShrink: 0,
+                                }}
+                              />
+                            )}
+                            <div
+                              style={{
+                                width: cqi(catTileWidth),
+                                display: 'flex',
+                                flexDirection: 'column',
+                                alignItems: 'center',
+                                textAlign: 'center',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: cqi(40),
+                                  height: cqi(40),
+                                  borderRadius: cqi(11),
+                                  backgroundColor: P.mintBadgeBg,
+                                  border: `1px solid ${P.mintBadgeBorder}`,
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <svg
+                                  aria-hidden="true"
+                                  style={{ width: cqi(20), height: cqi(20) }}
+                                  fill="none"
+                                  stroke={P.emeraldIcon}
+                                  strokeWidth={1.75}
+                                  viewBox="0 0 24 24"
+                                  dangerouslySetInnerHTML={{ __html: cat.svgInner }}
+                                />
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: cqi(9.5),
+                                  fontWeight: 700,
+                                  color: P.emeraldDark,
+                                  lineHeight: 1.22,
+                                  marginTop: cqi(7),
+                                }}
+                              >
+                                <div>{cat.line1}</div>
+                                <div>{cat.line2}</div>
+                              </div>
                             </div>
-                            <span style={{ fontSize: '8.5px', fontWeight: 700, color: '#1e293b', lineHeight: 1.1, letterSpacing: '0.01em', whiteSpace: 'nowrap' }}>{cat.label}</span>
-                          </div>
+                          </React.Fragment>
                         ))}
                       </div>
 
-                      {/* Bottom Feature Pill Bar — flex space-between (top: 280px) */}
-                      <div style={{ position: 'absolute', left: '40px', top: '280px', width: '518px', height: '44px', backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', boxSizing: 'border-box', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 18px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <svg width="16" height="16" fill="none" stroke="#024430" strokeWidth={2} viewBox="0 0 24 24" style={{ flexShrink: 0 }}><path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
-                          <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
-                            <span style={{ fontSize: '10px', fontWeight: 700, color: '#334155', whiteSpace: 'nowrap' }}>Best Prices</span>
-                            <span style={{ fontSize: '8px', fontWeight: 600, color: '#94a3b8', whiteSpace: 'nowrap', marginTop: '1px' }}>Guaranteed</span>
-                          </div>
-                        </div>
-                        <div style={{ width: '1px', height: '16px', backgroundColor: '#e2e8f0', flexShrink: 0 }}></div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <svg width="16" height="16" fill="none" stroke="#E65F2B" strokeWidth={2} viewBox="0 0 24 24" style={{ flexShrink: 0 }}><path strokeLinecap="round" strokeLinejoin="round" d="M18 18h2a2 2 0 002-2v-3a2 2 0 00-2-2h-2m-12 7h-2a2 2 0 01-2-2v-3a2 2 0 012-2h2m12 5V9a6 6 0 00-12 0v8" /></svg>
-                          <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
-                            <span style={{ fontSize: '10px', fontWeight: 700, color: '#334155', whiteSpace: 'nowrap' }}>24/7 Support</span>
-                            <span style={{ fontSize: '8px', fontWeight: 600, color: '#94a3b8', whiteSpace: 'nowrap', marginTop: '1px' }}>We're Always Here</span>
-                          </div>
-                        </div>
-                        <div style={{ width: '1px', height: '16px', backgroundColor: '#e2e8f0', flexShrink: 0 }}></div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <svg width="16" height="16" fill="none" stroke="#024430" strokeWidth={2} viewBox="0 0 24 24" style={{ flexShrink: 0 }}><path strokeLinecap="round" strokeLinejoin="round" d="M20 7H4a2 2 0 00-2 2v10a2 2 0 002 2h16a2 2 0 002-2V9a2 2 0 00-2-2zM9 7V4a2 2 0 012-2h2a2 2 0 012 2v3" /></svg>
-                          <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
-                            <span style={{ fontSize: '10px', fontWeight: 700, color: '#334155', whiteSpace: 'nowrap' }}>Hassle Free</span>
-                            <span style={{ fontSize: '8px', fontWeight: 600, color: '#94a3b8', whiteSpace: 'nowrap', marginTop: '1px' }}>Travel Experience</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Right Section - Ticket Stub */}
-                    <div style={{ width: '282px', height: '375px', backgroundColor: '#024430', position: 'relative', boxSizing: 'border-box', overflow: 'hidden' }}>
-                      <div style={{ position: 'absolute', inset: 0, backgroundImage: 'radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px)', backgroundSize: '12px 12px', pointerEvents: 'none', zIndex: 1 }} />
-
-                      {/* ── ZONE 1: Offer Label (top: 24px) ── */}
-                      <div style={{ position: 'absolute', top: '24px', left: 0, width: '282px', textAlign: 'center', zIndex: 5 }}>
-                        <span style={{ color: '#fb923c', fontWeight: 800, fontSize: '11px', letterSpacing: '0.15em', textTransform: 'uppercase' }}>— SPECIAL OFFER —</span>
-                      </div>
-
-                      {/* ── ZONE 2: Discount Number + Subtitle (top: 54px) ── */}
-                      <div style={{ position: 'absolute', top: '54px', left: 0, width: '282px', display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 5 }}>
-                        <div style={{ display: 'flex', itemsCenter: 'center', justifyContent: 'center', height: '58px' }}>
-                          <span style={{ fontSize: '52px', fontWeight: 800, color: '#ffffff', lineHeight: 1, letterSpacing: '-0.03em', marginRight: '5px' }}>{form.discountValue}</span>
-                          <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-start', lineHeight: 1.1 }}>
-                            <span style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff', lineHeight: 1 }}>{form.discountType === 'Percentage' ? '%' : '₹'}</span>
-                            <span style={{ fontSize: '11px', fontWeight: 800, color: '#fb923c', textTransform: 'uppercase', marginTop: '2px', lineHeight: 1 }}>{form.discountType === 'Percentage' ? 'OFF' : 'FLAT'}</span>
-                          </div>
-                        </div>
-                        <span style={{ fontSize: '9.5px', fontWeight: 800, color: 'rgba(255,255,255,0.92)', letterSpacing: '0.1em', textTransform: 'uppercase', marginTop: '14px', textAlign: 'center', lineHeight: 1.2, whiteSpace: 'nowrap' }}>ON ALL TOUR PACKAGES</span>
-                      </div>
-
-                      {/* ── ZONE 3: Airplane Divider (top: 146px) ── */}
-                      <div style={{ position: 'absolute', top: '146px', left: '31px', width: '220px', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 5 }}>
-                        <div style={{ height: '1px', backgroundColor: 'rgba(251, 146, 60, 0.35)', flex: 1 }}></div>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="#fb923c" style={{ margin: '0 8px', flexShrink: 0 }}><path d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L14 19v-5.5L21 16z" transform="rotate(90 12 12)" /></svg>
-                        <div style={{ height: '1px', backgroundColor: 'rgba(251, 146, 60, 0.35)', flex: 1 }}></div>
-                      </div>
-
-                      {/* ── ZONE 4: Coupon Code Box (top: 196px) ── */}
-                      <div style={{ position: 'absolute', top: '196px', left: '24px', width: '234px', zIndex: 5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'center', position: 'relative', top: '7px', zIndex: 15 }}>
-                          <div style={{ backgroundColor: '#E65F2B', color: '#ffffff', fontWeight: 800, fontSize: '8px', textTransform: 'uppercase', letterSpacing: '0.14em', padding: '2px 14px', borderRadius: '10px', whiteSpace: 'nowrap', lineHeight: 1.2 }}>COUPON CODE</div>
-                        </div>
-                        <div style={{ width: '234px', height: '50px', backgroundColor: '#ffffff', borderRadius: '14px', padding: '2.5px', border: '2px solid #E65F2B', boxSizing: 'border-box' }}>
-                          <div style={{ border: '1px dashed #cbd5e1', borderRadius: '10px', width: '100%', height: '100%', backgroundColor: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box', overflow: 'hidden', padding: '0 6px' }}>
-                            <span style={{ fontFamily: "'Outfit', sans-serif", fontSize: form.code && form.code.length > 12 ? '12px' : '15px', fontWeight: 800, color: '#024430', letterSpacing: '0.06em', textTransform: 'uppercase', whiteSpace: 'nowrap', lineHeight: 1, display: 'inline-block', paddingBottom: '1px' }}>{form.code || 'TOUR15'}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* ── ZONE 5: Expiry Footer (bottom: 24px) ── */}
-                      <div style={{ position: 'absolute', bottom: '24px', left: 0, width: '282px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fb923c', fontWeight: 800, fontSize: '11px', letterSpacing: '0.08em', zIndex: 5 }}>
-                        <svg width="13" height="13" fill="none" stroke="#fb923c" strokeWidth="2.5" viewBox="0 0 24 24" style={{ marginRight: '6px', flexShrink: 0 }}>
-                          <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
-                          <line x1="16" y1="2" x2="16" y2="6" />
-                          <line x1="8" y1="2" x2="8" y2="6" />
-                          <line x1="3" y1="10" x2="21" y2="10" />
-                        </svg>
-                        <span style={{ whiteSpace: 'nowrap', lineHeight: 1 }}>VALID TILL: {safeFormatDate(form.validTo, 'dd MMM yyyy', '31 DEC 2026').toUpperCase()}</span>
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  /* ─── MULTI-CATEGORY PREMIUM PASS ─── */
-                  <>
-                    {/* Left Section */}
-                    <div style={{ width: '598px', height: '375px', backgroundColor: '#ffffff', position: 'relative', boxSizing: 'border-box', overflow: 'hidden' }}>
-
-                      {/* Dotted Flight Path SVG */}
-                      <div style={{ position: 'absolute', top: '35px', right: '25px', pointerEvents: 'none', zIndex: 10 }}>
-                        <svg width="192" height="48" viewBox="0 0 200 50" style={{ opacity: 0.8 }}>
-                          <path d="M 10 40 C 60 20, 110 5, 170 25" fill="none" stroke="#024430" strokeWidth={1.8} strokeDasharray="4,4" />
-                          <g transform="translate(170, 25) rotate(15) scale(0.9)">
-                            <path d="M 12 0 L -4 -12 L -2 -3 L -14 0 L -2 3 L -4 12 Z" fill="#024430" />
-                          </g>
-                        </svg>
-                      </div>
-
-                      {/* Header Logo — flex row */}
-                      <div style={{ position: 'absolute', left: '32px', top: '32px', height: '48px', display: 'flex', alignItems: 'center', boxSizing: 'border-box' }}>
-                        <img src="/logo.png" style={{ width: '48px', height: '48px', objectFit: 'contain', borderRadius: '12px', marginRight: '12px', flexShrink: 0 }} />
-                        <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-                          <span style={{ fontSize: '20px', fontWeight: 800, color: '#024430', lineHeight: 1.1, letterSpacing: '0.02em', display: 'block' }}>SHRAWELLO</span>
-                          <span style={{ fontSize: '14px', fontWeight: 800, color: '#E65F2B', lineHeight: 1.1, marginTop: '1px', display: 'block' }}>TravelHub</span>
-                          <span style={{ fontSize: '7.5px', fontWeight: 700, color: '#94a3b8', letterSpacing: '0.15em', textTransform: 'uppercase', lineHeight: 1.1, marginTop: '2px', display: 'block' }}>CORPORATE TRAVEL AND EVENTS —</span>
-                        </div>
-                      </div>
-
-                      {/* Slogan — flex-column stack */}
-                      <div style={{ position: 'absolute', left: '40px', top: '105px', width: '518px', display: 'flex', flexDirection: 'column' }}>
-                        <span style={{ fontSize: '30px', fontWeight: 800, color: '#024430', lineHeight: 1.1, letterSpacing: '-0.01em' }}>ONE PLATFORM.</span>
-                        <span style={{ fontSize: '30px', fontWeight: 800, color: '#E65F2B', lineHeight: 1.1, letterSpacing: '-0.01em', marginTop: '1px' }}>ALL YOUR JOURNEYS.</span>
-                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#94a3b8', lineHeight: 1.2, marginTop: '6px' }}>Smart bookings. Best prices. Hassle free travel.</span>
-                      </div>
-
-                      {/* 4 Categories — flex space-between */}
-                      <div style={{ position: 'absolute', left: '40px', top: '205px', width: '518px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                        {[
-                          { title: 'CAB BOOKING', sub1: 'Local • Outstation', sub2: 'Airport Transfers', icon: <svg width="20" height="20" fill="none" stroke="#E65F2B" strokeWidth={2} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M19 17h2a1 1 0 001-1v-3a1 1 0 00-1-1h-2.28a2 2 0 01-1.68-.9l-.96-1.44A2 2 0 0014.4 9H9.6a2 2 0 00-1.68.9l-.96 1.44a2 2 0 01-1.68.9H3a1 1 0 00-1 1v3a1 1 0 001 1h2" /><path d="M5 18h14M5 18v3h2v-3h10v3h2v-3M5 11h14v7H5v-7" strokeLinecap="round" strokeLinejoin="round" /></svg> },
-                          { title: 'TRAIN BOOKING', sub1: 'All Classes', sub2: 'Tatkal Booking', icon: <svg width="20" height="20" fill="none" stroke="#008060" strokeWidth={2} viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="15" rx="3" /><rect x="7" y="5" width="10" height="5" rx="1" /><circle cx="9" cy="14" r="1.5" fill="#008060" /><circle cx="15" cy="14" r="1.5" fill="#008060" /><path d="M7 21l2-3m6 3l-2-3" strokeLinecap="round" /></svg> },
-                          { title: 'FLIGHT BOOKING', sub1: 'Domestic • Intl', sub2: 'Best Fares', icon: <svg width="20" height="20" fill="none" stroke="#2563eb" strokeWidth={2} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M12 19l9 2-9-16-9 16 9-2zm0 0v-8" /></svg> },
-                          { title: 'TOUR PACKAGES', sub1: 'Honeymoon • Family', sub2: 'Group Tours', icon: <svg width="20" height="20" fill="none" stroke="#7c3aed" strokeWidth={2} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M12 22a10 10 0 006-7c0-2-1.5-4-3.5-4.5.5-1.5 0-3-1.5-4C12 5.5 10.5 6 9.5 7.5 9 6.5 8 6 7 6.5c-1.5.5-2 2-1.5 3.5C3.5 10.5 2.5 12 3 14c1.5 3.5 5 6 9 8zM12 12v10" /></svg> },
-                        ].map((cat, i) => (
-                          <div key={i} style={{ width: '110px', display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center' }}>
-                            <div style={{ width: '36px', height: '36px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 1px 2px rgba(0,0,0,0.05)', marginBottom: '6px', flexShrink: 0 }}>
-                              {cat.icon}
+                      {/* Bottom Trust Feature Pill */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: cqi(48),
+                          top: cqi(300),
+                          width: cqi(486),
+                          height: cqi(42),
+                          borderRadius: '999px',
+                          backgroundColor: 'rgba(255, 255, 255, 0.9)',
+                          border: `1px solid ${P.dividerFaint}`,
+                          boxSizing: 'border-box',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          paddingInline: cqi(12),
+                        }}
+                      >
+                        {spec.trustItems.map((item, idx) => (
+                          <React.Fragment key={item.id}>
+                            {idx > 0 && (
+                              <div
+                                aria-hidden="true"
+                                style={{
+                                  width: '1px',
+                                  height: cqi(20),
+                                  backgroundColor: P.dividerFaint,
+                                  flexShrink: 0,
+                                }}
+                              />
+                            )}
+                            <div
+                              style={{
+                                flex: 1,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                paddingInline: cqi(6),
+                              }}
+                            >
+                              <svg
+                                aria-hidden="true"
+                                style={{
+                                  width: cqi(17),
+                                  height: cqi(17),
+                                  flexShrink: 0,
+                                  marginRight: cqi(8),
+                                }}
+                                fill="none"
+                                stroke={P.emeraldIcon}
+                                strokeWidth={1.8}
+                                viewBox="0 0 24 24"
+                                dangerouslySetInnerHTML={{ __html: item.svgInner }}
+                              />
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  lineHeight: 1.15,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontSize: cqi(9.5),
+                                    fontWeight: 700,
+                                    color: P.emeraldDark,
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {item.title}
+                                </span>
+                                <span
+                                  style={{
+                                    fontSize: cqi(7.5),
+                                    fontWeight: 500,
+                                    color: P.slateMuted,
+                                    whiteSpace: 'nowrap',
+                                    marginTop: cqi(1),
+                                  }}
+                                >
+                                  {item.subtitle}
+                                </span>
+                              </div>
                             </div>
-                            <span style={{ fontSize: '9px', fontWeight: 800, color: '#1e293b', letterSpacing: '0.01em', display: 'block', lineHeight: 1.1, whiteSpace: 'nowrap' }}>{cat.title}</span>
-                            <span style={{ fontSize: '7.5px', color: '#94a3b8', fontWeight: 700, display: 'block', lineHeight: 1.2, marginTop: '3px', whiteSpace: 'nowrap' }}>{cat.sub1}</span>
-                            <span style={{ fontSize: '7.5px', color: '#94a3b8', fontWeight: 700, display: 'block', lineHeight: 1.2, whiteSpace: 'nowrap' }}>{cat.sub2}</span>
-                          </div>
+                          </React.Fragment>
                         ))}
                       </div>
-
-                      {/* Bottom Feature Bar — flex space-between */}
-                      <div style={{ position: 'absolute', left: '40px', top: '302px', width: '518px', height: '48px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '16px', boxSizing: 'border-box', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 12px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <svg width="14" height="14" fill="none" stroke="#008060" strokeWidth={2.5} viewBox="0 0 24 24" style={{ flexShrink: 0 }}><path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-                          <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
-                            <span style={{ color: '#334155', fontWeight: 800, fontSize: '8.5px', whiteSpace: 'nowrap' }}>TRUSTED & SAFE</span>
-                            <span style={{ color: '#94a3b8', fontWeight: 600, fontSize: '7.5px', whiteSpace: 'nowrap', marginTop: '1px' }}>Verified Partners</span>
-                          </div>
-                        </div>
-                        <div style={{ width: '1px', height: '16px', backgroundColor: '#e2e8f0', flexShrink: 0 }}></div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <svg width="14" height="14" fill="none" stroke="#E65F2B" strokeWidth={2.5} viewBox="0 0 24 24" style={{ flexShrink: 0 }}><path strokeLinecap="round" strokeLinejoin="round" d="M7 7h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
-                          <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
-                            <span style={{ color: '#334155', fontWeight: 800, fontSize: '8.5px', whiteSpace: 'nowrap' }}>BEST PRICES</span>
-                            <span style={{ color: '#94a3b8', fontWeight: 600, fontSize: '7.5px', whiteSpace: 'nowrap', marginTop: '1px' }}>Guaranteed</span>
-                          </div>
-                        </div>
-                        <div style={{ width: '1px', height: '16px', backgroundColor: '#e2e8f0', flexShrink: 0 }}></div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <svg width="14" height="14" fill="none" stroke="#008060" strokeWidth={2.5} viewBox="0 0 24 24" style={{ flexShrink: 0 }}><path strokeLinecap="round" strokeLinejoin="round" d="M18 18h2a2 2 0 002-2v-3a2 2 0 00-2-2h-2m-12 7h-2a2 2 0 01-2-2v-3a2 2 0 012-2h2m12 5V9a6 6 0 00-12 0v8" /></svg>
-                          <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
-                            <span style={{ color: '#334155', fontWeight: 800, fontSize: '8.5px', whiteSpace: 'nowrap' }}>24/7 SUPPORT</span>
-                            <span style={{ color: '#94a3b8', fontWeight: 600, fontSize: '7.5px', whiteSpace: 'nowrap', marginTop: '1px' }}>Always Here</span>
-                          </div>
-                        </div>
-                        <div style={{ width: '1px', height: '16px', backgroundColor: '#e2e8f0', flexShrink: 0 }}></div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <svg width="14" height="14" fill="none" stroke="#E65F2B" strokeWidth={2.5} viewBox="0 0 24 24" style={{ flexShrink: 0 }}><path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r={9} /></svg>
-                          <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.1 }}>
-                            <span style={{ color: '#334155', fontWeight: 800, fontSize: '8.5px', whiteSpace: 'nowrap' }}>EASY BOOKING</span>
-                            <span style={{ color: '#94a3b8', fontWeight: 600, fontSize: '7.5px', whiteSpace: 'nowrap', marginTop: '1px' }}>Quick & Free</span>
-                          </div>
-                        </div>
-                      </div>
                     </div>
 
-                    {/* Right Section - Coupon Stub */}
-                    <div style={{ width: '282px', height: '375px', backgroundColor: '#024430', position: 'relative', boxSizing: 'border-box', overflow: 'hidden' }}>
-                      <div style={{ position: 'absolute', inset: 0, backgroundImage: 'radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px)', backgroundSize: '12px 12px', pointerEvents: 'none', zIndex: 1 }} />
-
-                      {/* ── ZONE 1: Offer Label (top: 24px) ── */}
-                      <div style={{ position: 'absolute', top: '24px', left: 0, width: '282px', textAlign: 'center', zIndex: 5 }}>
-                        <span style={{ color: '#fb923c', fontWeight: 800, fontSize: '11px', letterSpacing: '0.15em', textTransform: 'uppercase' }}>★ EXCLUSIVE OFFER ★</span>
-                      </div>
-
-                      {/* ── ZONE 2: Discount Number + Subtitle (top: 54px) ── */}
-                      <div style={{ position: 'absolute', top: '54px', left: 0, width: '282px', display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 5 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '58px' }}>
-                          <span style={{ fontSize: '52px', fontWeight: 800, color: '#ffffff', lineHeight: 1, letterSpacing: '-0.03em', marginRight: '5px' }}>{form.discountValue}</span>
-                          <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-start', lineHeight: 1.1 }}>
-                            <span style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff', lineHeight: 1 }}>{form.discountType === 'Percentage' ? '%' : '₹'}</span>
-                            <span style={{ fontSize: '11px', fontWeight: 800, color: '#fb923c', textTransform: 'uppercase', marginTop: '2px', lineHeight: 1 }}>{form.discountType === 'Percentage' ? 'OFF' : 'FLAT'}</span>
-                          </div>
-                        </div>
-                        <span style={{ fontSize: '9.5px', fontWeight: 800, color: 'rgba(255,255,255,0.92)', letterSpacing: '0.1em', textTransform: 'uppercase', marginTop: '14px', textAlign: 'center', lineHeight: 1.2, whiteSpace: 'nowrap' }}>ON ALL BOOKINGS</span>
-                        <span style={{ fontSize: '7.5px', fontWeight: 800, color: '#5eead4', letterSpacing: '0.05em', textTransform: 'uppercase', marginTop: '3px', textAlign: 'center', lineHeight: 1.2, whiteSpace: 'nowrap' }}>CAB | TRAIN | FLIGHTS | TOURS</span>
-                      </div>
-
-                      {/* ── ZONE 3: Airplane Divider (top: 146px) ── */}
-                      <div style={{ position: 'absolute', top: '146px', left: '31px', width: '220px', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 5 }}>
-                        <div style={{ height: '1px', backgroundColor: 'rgba(251, 146, 60, 0.35)', flex: 1 }}></div>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="#fb923c" style={{ margin: '0 8px', flexShrink: 0 }}><path d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L14 19v-5.5L21 16z" transform="rotate(90 12 12)" /></svg>
-                        <div style={{ height: '1px', backgroundColor: 'rgba(251, 146, 60, 0.35)', flex: 1 }}></div>
-                      </div>
-
-                      {/* ── ZONE 4: Coupon Code Box (top: 196px) ── */}
-                      <div style={{ position: 'absolute', top: '196px', left: '24px', width: '234px', zIndex: 5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'center', position: 'relative', top: '7px', zIndex: 15 }}>
-                          <div style={{ backgroundColor: '#E65F2B', color: '#ffffff', fontWeight: 800, fontSize: '8px', textTransform: 'uppercase', letterSpacing: '0.14em', padding: '2px 14px', borderRadius: '10px', whiteSpace: 'nowrap', lineHeight: 1.2 }}>COUPON CODE</div>
-                        </div>
-                        <div style={{ width: '234px', height: '50px', backgroundColor: '#ffffff', borderRadius: '14px', padding: '2.5px', border: '2px solid #E65F2B', boxSizing: 'border-box' }}>
-                          <div style={{ border: '1px dashed #cbd5e1', borderRadius: '10px', width: '100%', height: '100%', backgroundColor: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box', overflow: 'hidden', padding: '0 6px' }}>
-                            <span style={{ fontFamily: "'Outfit', sans-serif", fontSize: form.code && form.code.length > 12 ? '12px' : '15px', fontWeight: 800, color: '#024430', letterSpacing: '0.06em', textTransform: 'uppercase', whiteSpace: 'nowrap', lineHeight: 1, display: 'inline-block', paddingBottom: '1px' }}>{form.code || 'SHRAWELLO15'}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* ── ZONE 5: Expiry Footer (bottom: 24px) ── */}
-                      <div style={{ position: 'absolute', bottom: '24px', left: 0, width: '282px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fb923c', fontWeight: 800, fontSize: '11px', letterSpacing: '0.08em', zIndex: 5 }}>
-                        <svg width="13" height="13" fill="none" stroke="#fb923c" strokeWidth="2.5" viewBox="0 0 24 24" style={{ marginRight: '6px', flexShrink: 0 }}>
-                          <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
-                          <line x1="16" y1="2" x2="16" y2="6" />
-                          <line x1="8" y1="2" x2="8" y2="6" />
-                          <line x1="3" y1="10" x2="21" y2="10" />
+                    {/* Right Floating Inset Dark Emerald Card (Adjacent masked backdrop + unmasked text) */}
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: cqi(8),
+                        bottom: cqi(10),
+                        right: cqi(8),
+                        width: cqi(301),
+                        zIndex: 10,
+                        boxSizing: 'border-box',
+                      }}
+                    >
+                      {/* Masked decorative backdrop layer — keeps foreground text unmasked */}
+                      <div
+                        aria-hidden="true"
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          borderRadius: cqi(21),
+                          overflow: 'hidden',
+                          background: `linear-gradient(160deg, ${P.emeraldTop} 0%, ${P.emeraldMid} 48%, ${P.emeraldDeep} 100%)`,
+                          WebkitMaskImage: `radial-gradient(circle at 0% 33.3%, transparent ${cqi(16.8)}, black ${cqi(17.5)})`,
+                          maskImage: `radial-gradient(circle at 0% 33.3%, transparent ${cqi(16.8)}, black ${cqi(17.5)})`,
+                        }}
+                      >
+                        <svg
+                          style={{
+                            position: 'absolute',
+                            bottom: 0,
+                            right: 0,
+                            width: '100%',
+                            height: cqi(145),
+                            pointerEvents: 'none',
+                          }}
+                          viewBox="0 0 301 145"
+                          preserveAspectRatio="none"
+                        >
+                          <path
+                            d="M120 145 L252 38 L301 76 L301 145 Z"
+                            fill={P.emeraldMountainHighlight}
+                          />
+                          <path
+                            d="M40 145 L195 72 L301 118 L301 145 Z"
+                            fill="rgba(0,0,0,0.12)"
+                          />
                         </svg>
-                        <span style={{ whiteSpace: 'nowrap', lineHeight: 1 }}>VALID TILL: {safeFormatDate(form.validTo, 'dd MMM yyyy', '31 DEC 2026').toUpperCase()}</span>
+                      </div>
+
+                      {/* Unmasked foreground content container */}
+                      <div
+                        style={{
+                          position: 'relative',
+                          width: '100%',
+                          height: '100%',
+                          zIndex: 10,
+                        }}
+                      >
+                        {/* Zone 1: Offer Header */}
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: cqi(34),
+                            left: 0,
+                            width: '100%',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <div
+                            aria-hidden="true"
+                            style={{
+                              width: cqi(28),
+                              height: '1px',
+                              backgroundColor: 'rgba(255,255,255,0.42)',
+                            }}
+                          />
+                          <span
+                            style={{
+                              fontSize: cqi(10.5),
+                              fontWeight: 500,
+                              color: P.stubTextLight,
+                              letterSpacing: '0.18em',
+                              textTransform: 'uppercase',
+                              marginInline: cqi(12),
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {spec.offerHeader}
+                          </span>
+                          <div
+                            aria-hidden="true"
+                            style={{
+                              width: cqi(28),
+                              height: '1px',
+                              backgroundColor: 'rgba(255,255,255,0.42)',
+                            }}
+                          />
+                        </div>
+
+                        {/* Zone 2: Discount Hero + Subtitle */}
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: cqi(72),
+                            left: 0,
+                            width: '100%',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              height: cqi(68),
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: cqi(discNumFs),
+                                fontWeight: 800,
+                                color: '#ffffff',
+                                lineHeight: 0.95,
+                                letterSpacing: '-0.03em',
+                                marginRight: cqi(7),
+                              }}
+                            >
+                              {discValStr}
+                            </span>
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                alignItems: 'flex-start',
+                                justifyContent: 'center',
+                                lineHeight: 1,
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: cqi(25),
+                                  fontWeight: 700,
+                                  color: '#ffffff',
+                                  lineHeight: 1,
+                                }}
+                              >
+                                {isPct ? '%' : '₹'}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: cqi(13.5),
+                                  fontWeight: 700,
+                                  color: '#ffffff',
+                                  letterSpacing: '0.05em',
+                                  textTransform: 'uppercase',
+                                  marginTop: cqi(3),
+                                  lineHeight: 1,
+                                }}
+                              >
+                                {isPct ? 'OFF' : 'FLAT'}
+                              </span>
+                            </div>
+                          </div>
+                          <span
+                            style={{
+                              fontSize: cqi(10.2),
+                              fontWeight: 500,
+                              color: P.stubTextLight,
+                              letterSpacing: '0.14em',
+                              textTransform: 'uppercase',
+                              marginTop: cqi(12),
+                              textAlign: 'center',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {spec.discountSubtitle}
+                          </span>
+                        </div>
+
+                        {/* Zone 3: White Stadium Coupon Code Pill */}
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: cqi(210),
+                            left: cqi(36),
+                            width: cqi(229),
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: '100%',
+                              height: cqi(54),
+                              borderRadius: '999px',
+                              backgroundColor: P.pillWhite,
+                              boxShadow: '0 4px 12px rgba(0, 0, 0, 0.12)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              paddingBlock: cqi(6),
+                              paddingInline: cqi(14),
+                              boxSizing: 'border-box',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                width: '100%',
+                              }}
+                            >
+                              <div
+                                aria-hidden="true"
+                                style={{
+                                  width: cqi(24),
+                                  height: '1px',
+                                  backgroundColor: P.pillDivider,
+                                }}
+                              />
+                              <span
+                                style={{
+                                  fontSize: cqi(7.5),
+                                  fontWeight: 600,
+                                  color: P.pillLabelText,
+                                  letterSpacing: '0.18em',
+                                  textTransform: 'uppercase',
+                                  marginInline: cqi(8),
+                                  whiteSpace: 'nowrap',
+                                  lineHeight: 1,
+                                }}
+                              >
+                                COUPON CODE
+                              </span>
+                              <div
+                                aria-hidden="true"
+                                style={{
+                                  width: cqi(24),
+                                  height: '1px',
+                                  backgroundColor: P.pillDivider,
+                                }}
+                              />
+                            </div>
+                            <span
+                              style={{
+                                fontSize: cqi(codeFs),
+                                fontWeight: 800,
+                                color: P.emeraldPillCode,
+                                letterSpacing: '0.06em',
+                                textTransform: 'uppercase',
+                                marginTop: cqi(4),
+                                lineHeight: 1.1,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {code}
+                            </span>
+                          </div>
+                          {minSpend > 0 && (
+                            <div style={{ textAlign: 'center', marginTop: cqi(6) }}>
+                              <span
+                                style={{
+                                  fontSize: cqi(7.5),
+                                  fontWeight: 600,
+                                  color: 'rgba(226, 238, 234, 0.85)',
+                                  letterSpacing: '0.08em',
+                                  textTransform: 'uppercase',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                MIN. SPEND: ₹{minSpend.toLocaleString('en-IN')}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Zone 4: Valid Till Footer */}
+                        <div
+                          style={{
+                            position: 'absolute',
+                            bottom: cqi(28),
+                            left: 0,
+                            width: '100%',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <svg
+                            aria-hidden="true"
+                            style={{
+                              width: cqi(12),
+                              height: cqi(12),
+                              flexShrink: 0,
+                              marginRight: cqi(7),
+                            }}
+                            fill="none"
+                            stroke={P.stubFooterLight}
+                            strokeWidth={1.9}
+                            viewBox="0 0 24 24"
+                          >
+                            <rect x="3" y="4" width="18" height="18" rx="2.5" ry="2.5" />
+                            <line x1="16" y1="2" x2="16" y2="6" />
+                            <line x1="8" y1="2" x2="8" y2="6" />
+                            <line x1="3" y1="10" x2="21" y2="10" />
+                          </svg>
+                          <span
+                            style={{
+                              fontSize: cqi(9.5),
+                              fontWeight: 500,
+                              color: P.stubFooterLight,
+                              letterSpacing: '0.13em',
+                              textTransform: 'uppercase',
+                              whiteSpace: 'nowrap',
+                              lineHeight: 1,
+                            }}
+                          >
+                            VALID TILL: {expiry}
+                          </span>
+                        </div>
                       </div>
                     </div>
-                  </>
-                )}
 
-                {/* Expired / Used glassmorphic live watermark overlay */}
-                {(form.isUsed || (form.validTo && new Date(form.validTo) < new Date())) && (
-                  <div className="absolute inset-0 bg-black/60 backdrop-blur-[2px] z-50 flex items-center justify-center pointer-events-none select-none">
-                    <div className={`border-4 border-dashed px-8 py-3 rounded-2xl transform -rotate-12 bg-black/35 shadow-2xl animate-pulse ${form.isUsed ? 'border-amber-500/40' : 'border-red-500/40'}`}>
-                      <span className="text-4xl font-black tracking-widest uppercase text-center block">
-                        {form.isUsed ? (
-                          <span className="text-amber-500 flex items-center gap-2">
-                            <span className="material-symbols-outlined text-[36px]">lock</span>
-                            LOCKED / USED
+                    {/* Expired / Used glassmorphic live watermark overlay */}
+                    {(form.isUsed || (form.validTo && new Date(form.validTo) < new Date())) && (
+                      <div className="absolute inset-0 bg-black/60 backdrop-blur-[2px] z-50 flex items-center justify-center pointer-events-none select-none">
+                        <div
+                          className={`border-4 border-dashed px-6 py-2.5 rounded-2xl transform -rotate-12 bg-black/35 shadow-2xl animate-pulse ${
+                            form.isUsed ? 'border-amber-500/40' : 'border-red-500/40'
+                          }`}
+                        >
+                          <span className="text-2xl sm:text-3xl font-black tracking-widest uppercase text-center block">
+                            {form.isUsed ? (
+                              <span className="text-amber-500 flex items-center gap-2">
+                                <span className="material-symbols-outlined text-[28px]">lock</span>
+                                LOCKED / USED
+                              </span>
+                            ) : (
+                              <span className="text-red-500 flex items-center gap-2">
+                                <span className="material-symbols-outlined text-[28px]">event_busy</span>
+                                EXPIRED
+                              </span>
+                            )}
                           </span>
-                        ) : (
-                          <span className="text-red-500 flex items-center gap-2">
-                            <span className="material-symbols-outlined text-[36px]">event_busy</span>
-                            EXPIRED
-                          </span>
-                        )}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-              </div>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })()}
             </div>
           </div>
 

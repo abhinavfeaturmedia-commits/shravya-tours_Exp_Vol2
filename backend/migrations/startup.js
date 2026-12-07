@@ -9,6 +9,8 @@
  *   await runStartupMigrations(pool);
  */
 
+import { runWhatsAppMigrations } from './whatsappSchema.js';
+
 export async function runStartupMigrations(pool) {
     try {
         // ─── Multi-Staff Assignment for Leads & Bookings ───
@@ -1021,6 +1023,62 @@ export async function runStartupMigrations(pool) {
             console.warn('[Migration Misc Notice]', errMisc.message);
         }
 
+        // ─── Unified Customer 360° Hub (Portal ↔ CRM Bridge & Visa Review Audit) ───
+        try {
+            await pool.query(`
+                CREATE TABLE IF NOT EXISTS customer_users (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    name VARCHAR(255) NOT NULL,
+                    email VARCHAR(255) UNIQUE NOT NULL,
+                    phone VARCHAR(50) DEFAULT NULL,
+                    whatsapp VARCHAR(50) DEFAULT NULL,
+                    address TEXT DEFAULT NULL,
+                    dob VARCHAR(50) DEFAULT NULL,
+                    password_hash VARCHAR(255) NOT NULL,
+                    is_active BOOLEAN DEFAULT true,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                )
+            `);
+            try {
+                await pool.query(`ALTER TABLE customer_users ADD COLUMN IF NOT EXISTS crm_customer_id VARCHAR(64) DEFAULT NULL`);
+                await pool.query(`ALTER TABLE customer_users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP NULL DEFAULT NULL`);
+            } catch (_) {
+                try { await pool.query(`ALTER TABLE customer_users ADD COLUMN crm_customer_id VARCHAR(64) DEFAULT NULL`); } catch (_) {}
+                try { await pool.query(`ALTER TABLE customer_users ADD COLUMN last_login_at TIMESTAMP NULL DEFAULT NULL`); } catch (_) {}
+            }
+            try {
+                await pool.query(`ALTER TABLE customer_users ADD INDEX IF NOT EXISTS idx_cu_crm_customer_id (crm_customer_id)`);
+            } catch (_) {
+                try { await pool.query(`ALTER TABLE customer_users ADD INDEX idx_cu_crm_customer_id (crm_customer_id)`); } catch (_) {}
+            }
+
+            await pool.query(`
+                UPDATE customer_users cu
+                JOIN (
+                    SELECT LOWER(TRIM(email)) AS norm_email, MIN(id) AS crm_id, COUNT(*) AS cnt
+                    FROM customers
+                    WHERE email IS NOT NULL AND TRIM(email) != ''
+                    GROUP BY LOWER(TRIM(email))
+                    HAVING cnt = 1
+                ) c ON LOWER(TRIM(cu.email)) = c.norm_email
+                SET cu.crm_customer_id = c.crm_id
+                WHERE cu.crm_customer_id IS NULL OR cu.crm_customer_id = ''
+            `).catch(() => {});
+
+            try {
+                await pool.query(`ALTER TABLE visa_application_documents ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(255) DEFAULT NULL`);
+                await pool.query(`ALTER TABLE visa_application_documents ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMP NULL DEFAULT NULL`);
+            } catch (_) {
+                try { await pool.query(`ALTER TABLE visa_application_documents ADD COLUMN reviewed_by VARCHAR(255) DEFAULT NULL`); } catch (_) {}
+                try { await pool.query(`ALTER TABLE visa_application_documents ADD COLUMN reviewed_at TIMESTAMP NULL DEFAULT NULL`); } catch (_) {}
+            }
+            console.log('[Migration] Unified Customer 360 bridge & visa document review columns verified');
+        } catch (errPortalBridge) {
+            console.warn('[Migration Portal Bridge Notice]', errPortalBridge.message);
+        }
+
+        await runWhatsAppMigrations(pool);
         console.log('[Migration] All consolidated startup migrations completed successfully.');
     } catch (err) {
         console.error('[Migration Error]', err.message);

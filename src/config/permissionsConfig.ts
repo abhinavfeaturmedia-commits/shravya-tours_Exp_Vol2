@@ -195,6 +195,22 @@ export const ALL_MODULE_DEFINITIONS: ModuleDefinition[] = [
     ]
   },
   {
+    key: 'whatsapp_inbox',
+    name: 'WhatsApp Business CRM',
+    category: 'crm',
+    path: '/admin/whatsapp-inbox',
+    icon: 'chat',
+    description: 'Official WhatsApp shared inbox, auto-leads, broadcasts, button flows & AI concierge',
+    hasScope: true,
+    defaultScope: 'all',
+    subFeatures: [
+      { key: 'reply_whatsapp', name: 'Reply to WhatsApp Chats', description: 'Send text, media, and template replies to travelers', risk: 'low', defaultStaff: true, defaultAdmin: true },
+      { key: 'assign_whatsapp', name: 'Assign & Manage Conversations', description: 'Reassign chats, update status, and toggle AI auto-reply', risk: 'medium', defaultStaff: true, defaultAdmin: true },
+      { key: 'send_broadcast', name: 'Launch WhatsApp Broadcasts', description: 'Create and send template broadcasts to tagged contacts', risk: 'high', defaultStaff: false, defaultAdmin: true },
+      { key: 'manage_flows_ai', name: 'Configure Flows, Automations & AI', description: 'Edit automated flows, rules, and AI knowledge base', risk: 'high', defaultStaff: false, defaultAdmin: true },
+    ]
+  },
+  {
     key: 'partners',
     name: 'Associates & B2B Partners',
     category: 'crm',

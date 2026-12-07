@@ -17,6 +17,7 @@ import { TripFormShareButton } from '../TripFormShareButton';
 import { TripDetailsRequirementsCard } from '../TripDetailsRequirementsCard';
 import { EntityAuditTimeline } from '../EntityAuditTimeline';
 import { GuestPreferencesDisplay } from '../GuestPreferencesDisplay';
+import { LeadWhatsAppPanel } from '../whatsapp/LeadWhatsAppPanel';
 import {
   LEAD_STAGES,
   LeadStage,
@@ -78,8 +79,8 @@ export interface LeadDetailDrawerProps {
   onUpdateLog: (logId: string) => void;
   onDeleteLog: (logId: string) => void;
   // Tasks & Playbook controls
-  leadModalTab: 'info' | 'tripForm' | 'tasks' | 'chat';
-  setLeadModalTab: (tab: 'info' | 'tripForm' | 'tasks' | 'chat') => void;
+  leadModalTab: 'info' | 'tripForm' | 'tasks' | 'chat' | 'whatsapp';
+  setLeadModalTab: (tab: 'info' | 'tripForm' | 'tasks' | 'chat' | 'whatsapp') => void;
   taskFilter: 'all' | 'pending' | 'inprogress' | 'completed' | 'overdue';
   setTaskFilter: (f: 'all' | 'pending' | 'inprogress' | 'completed' | 'overdue') => void;
   showOnlyMine: boolean;
@@ -405,6 +406,19 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                 </button>
               </div>
 
+              <Link
+                to={
+                  selectedLead.customerId
+                    ? `/admin/customers?id=${encodeURIComponent(selectedLead.customerId)}`
+                    : `/admin/customers?search=${encodeURIComponent(selectedLead.email || selectedLead.phone || selectedLead.name)}`
+                }
+                onClick={onClose}
+                title="Open in Customer 360° Hub"
+                className="px-2.5 py-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-primary hover:text-primary rounded-xl inline-flex items-center gap-1 transition-colors"
+              >
+                <Users size={13} aria-hidden="true" />
+                <span className="hidden sm:inline">Customer 360°</span>
+              </Link>
               <button
                 type="button"
                 onClick={() => onOpenEmailModal(selectedLead)}
@@ -579,6 +593,19 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                 Partner Chat
               </button>
             )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leadModalTab === 'whatsapp'}
+              onClick={() => setLeadModalTab('whatsapp')}
+              className={`text-xs font-bold pb-3 border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1 ${
+                leadModalTab === 'whatsapp'
+                  ? 'border-[#25D366] text-[#25D366]'
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              WhatsApp
+            </button>
           </div>
         </header>
 
@@ -1360,6 +1387,11 @@ export const LeadDetailDrawer: React.FC<LeadDetailDrawerProps> = ({
                 </button>
               </form>
             </div>
+          )}
+
+          {/* TAB 5: WhatsApp CRM Thread */}
+          {leadModalTab === 'whatsapp' && (
+            <LeadWhatsAppPanel lead={selectedLead} />
           )}
         </div>
       </div>

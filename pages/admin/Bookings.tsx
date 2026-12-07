@@ -3,6 +3,7 @@ import { useData } from '../../context/DataContext';
 import { useBookings } from '../../src/hooks/useBookings';
 import { BookingStatus, Booking, BookingType, BookingNote, Task, BookingDailyDeliverable } from '../../types';
 import { api } from '../../src/lib/api';
+import { sendWhatsAppSmart } from '../../src/lib/whatsappApi';
 import { generateReceiptPDF } from '../../utils/pdfGenerator';
 import { SupplierManagementModal } from '../../components/admin/SupplierManagementModal';
 import { BookingAvailabilityModal } from '../../components/admin/BookingAvailabilityModal';
@@ -3217,17 +3218,19 @@ export const Bookings: React.FC = () => {
                                                                                     </button>
 
                                                                                     <div className="flex gap-1.5">
-                                                                                        <a 
-                                                                                            href={`https://wa.me/${(booking.phone || '').replace(/\D/g, '')}?text=${encodeURIComponent(
-                                                                                                `Hi ${booking.customer},\n\nThis is a friendly reminder from Shrawello Travel Hub regarding your booking for "${booking.title}".\n\nA pending balance of ${formatPrice(booking.amount - net)} is due.\n\nYou can view details and make the payment online here: ${window.location.origin}/my-account/booking/${booking.id}\n\nThank you!`
-                                                                                            )}`}
-                                                                                            target="_blank"
-                                                                                            rel="noreferrer"
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            onClick={async () => {
+                                                                                                const msg = `Hi ${booking.customer},\n\nThis is a friendly reminder from Shrawello Travel Hub regarding your booking for "${booking.title}".\n\nA pending balance of ${formatPrice(booking.amount - net)} is due.\n\nYou can view details and make the payment online here: ${window.location.origin}/my-account/booking/${booking.id}\n\nThank you!`;
+                                                                                                const res = await sendWhatsAppSmart({ toPhone: booking.whatsapp || booking.phone || '', text: msg, customerName: booking.customer, bookingId: booking.id });
+                                                                                                if (res.sentViaCrm) toast.success('Payment reminder sent via CRM WhatsApp!');
+                                                                                                else if (res.fallbackUrl) window.open(res.fallbackUrl, '_blank');
+                                                                                            }}
                                                                                             className="flex-1 py-1.5 bg-green-500 hover:bg-green-600 text-white font-bold text-[10px] rounded-lg transition-colors flex items-center justify-center gap-1 uppercase tracking-wider"
                                                                                         >
                                                                                             <span className="material-symbols-outlined text-[14px]">chat</span>
                                                                                             WhatsApp
-                                                                                        </a>
+                                                                                        </button>
                                                                                         <a 
                                                                                             href={`mailto:${booking.email}?subject=${encodeURIComponent(
                                                                                                 `Payment Reminder: Booking for ${booking.title}`
@@ -3570,17 +3573,19 @@ export const Bookings: React.FC = () => {
                                                                         </button>
 
                                                                         <div className="flex gap-1.5">
-                                                                            <a 
-                                                                                href={`https://wa.me/${(booking.phone || '').replace(/\D/g, '')}?text=${encodeURIComponent(
-                                                                                    `Hi ${booking.customer},\n\nThis is a friendly reminder from Shrawello Travel Hub regarding your booking for "${booking.title}".\n\nA pending balance of ${formatPrice(booking.amount - net)} is due.\n\nYou can view details and make the payment online here: ${window.location.origin}/my-account/booking/${booking.id}\n\nThank you!`
-                                                                                )}`}
-                                                                                target="_blank"
-                                                                                rel="noreferrer"
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={async () => {
+                                                                                    const msg = `Hi ${booking.customer},\n\nThis is a friendly reminder from Shrawello Travel Hub regarding your booking for "${booking.title}".\n\nA pending balance of ${formatPrice(booking.amount - net)} is due.\n\nYou can view details and make the payment online here: ${window.location.origin}/my-account/booking/${booking.id}\n\nThank you!`;
+                                                                                    const res = await sendWhatsAppSmart({ toPhone: booking.whatsapp || booking.phone || '', text: msg, customerName: booking.customer, bookingId: booking.id });
+                                                                                    if (res.sentViaCrm) toast.success('Payment reminder sent via CRM WhatsApp!');
+                                                                                    else if (res.fallbackUrl) window.open(res.fallbackUrl, '_blank');
+                                                                                }}
                                                                                 className="flex-1 py-1.5 bg-green-500 hover:bg-green-600 text-white font-bold text-[10px] rounded-lg transition-colors flex items-center justify-center gap-1 uppercase tracking-wider"
                                                                             >
                                                                                 <span className="material-symbols-outlined text-[14px]">chat</span>
                                                                                 WhatsApp
-                                                                            </a>
+                                                                            </button>
                                                                             <a 
                                                                                 href={`mailto:${booking.email}?subject=${encodeURIComponent(
                                                                                     `Payment Reminder: Booking for ${booking.title}`
